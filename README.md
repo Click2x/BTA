@@ -6,7 +6,7 @@ A standalone project built on **Leonida**, the static recompilation of the title
 Windows, which is itself a continuation of an earlier project (see Credits). This repository adds a guided Windows menu that finds your
 own copy of the game, checks your PC, offers the tools the build needs (asking first) and starts the build.
 
-> Status: **early, the game does not play yet.** On the author's PC the title now runs steadily with a window and records about 9,000 draw calls a minute (every graphics pipeline it asks for is created), and after about a minute of loading it draws its own sign-in screen (dark background, button prompts at the bottom right) with real shaders and fonts, then waits there; the day-by-day facts, measurements and mistakes are in **[PROGRESS.md](PROGRESS.md)**. New helper? Start with **[docs/PARTNER_ONBOARDING.md](docs/PARTNER_ONBOARDING.md)**. The menu makes the toolchain easier to set up and run; it does not
+> Status: **early, the game does not play yet.** On the author's PC the title now runs steadily with a window and records about 9,000 draw calls a minute (every graphics pipeline it asks for is created), and after loading (more than 100 s here) it draws its own sign-in screen (dark background, button prompts at the bottom right) with real shaders and fonts, then waits there; the day-by-day facts, measurements and mistakes are in **[PROGRESS.md](PROGRESS.md)**. New helper? Start with **[docs/PARTNER_ONBOARDING.md](docs/PARTNER_ONBOARDING.md)**. The menu makes the toolchain easier to set up and run; it does not
 > change what the build produces. It does not contain, download or share any game files.
 
 ## What this repository adds
