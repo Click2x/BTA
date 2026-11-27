@@ -1,0 +1,54 @@
+# 🍌 BTA announcements
+
+What we've posted to the community, newest first. Status only: what changed and what's next.
+
+💬 Join the Part Time Heroes on Discord: https://discord.gg/ppNRZDSda
+📂 Code: https://github.com/Click2x/BTA · How we got here: [DEVLOG.md](DEVLOG.md)
+
+---
+
+## 27 Nov 2026: Project update
+
+<p align="center"><img src="docs/updates/2026-11-27-update-card.png" width="80%" alt="Project update card, 27 November 2026"></p>
+
+**Status:** First world render ✅. Now testing water and ground.
+
+**This week's milestones**
+- ✅ The game boots, gets through its menus and loading screens, and plays its opening cinematic
+- ✅ First real 3D scene: sky, clouds, the sun and the city lights on the horizon
+- ✅ A new loading screen prepares shaders up front, so no more long black waits
+- ✅ Far fewer crashes: runs now last 15–30 minutes without stopping
+- ✅ A much bigger share of the game's drawing now gets through
+
+**Working on now**
+- 🔧 Water and ground in the opening scene
+- 🔧 Frames that flash white or black
+
+**Next up:** a fully drawn opening scene, then speed. The goal is 30 fps.
+
+---
+
+## 27 Nov 2026: Testing a big drawing fix
+
+We're past the first world render: the opening cinematic is drawing a full sky, clouds, the sun and the city lights on
+the horizon, and the image is much cleaner now. Tonight's fixes also unlocked a huge chunk of the game's drawing that
+was being skipped before, and we're testing it right now. Water and ground are next on the list. Still slow and still
+rough, but every run gets further.
+
+---
+
+## 26 Nov 2026: First world render!
+
+Tonight the game drew its first real 3D scene: the opening cinematic, with a night city skyline across the water and
+the credits rolling. It's still rough. Some frames blow out to white or go black, and it runs slowly, but the world is
+on screen now. Shaders also load up front behind a new loading screen, so the long black waits are gone.
+
+<p align="center"><img src="docs/screenshots/2026-11-26-first-world.png" width="80%" alt="First world render: the opening skyline"></p>
+
+---
+
+## 26 Nov 2026: Past the loading stalls
+
+Big push today. We found what was causing the long load stalls that stopped the game, and we've been fixing it all
+day. A fresh test run is going right now. If it holds up, we should get further past the loading screens than ever
+before.
