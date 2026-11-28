@@ -33,29 +33,43 @@ def _spirv_ok(path):
     return len(head) == 20 and struct.unpack_from("<I", head)[0] == SPIRV_MAGIC
 
 
-def leftovers(*folders, check_spirv=True, limit=200000):
+def leftovers(*folders, check_spirv=True, limit=200000, progress=None):
     """Files an interrupted run leaves: temporary and partial files, and empty or cut-off .spv files.
-    Returns [(path, bytes, why)]."""
+    Returns [(path, bytes, why)].
+
+    Fast on a hard drive: sizes come from the directory listing (os.scandir has them on Windows without a call per
+    file) and no file is opened. A .spv is cut off when it is shorter than its 20-byte header or not a whole number of
+    32-bit words. `progress(seen)` is called every 5,000 files, for a counter on screen (a full work folder holds tens
+    of thousands of files; opening each .spv used to take minutes with an antivirus scanning every open)."""
     found = []
     seen = 0
-    for top in folders:
-        if not top or not os.path.isdir(top):
+    stack = [top for top in folders if top and os.path.isdir(top)]
+    while stack:
+        here = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError:
             continue
-        for root, _dirs, files in os.walk(top):
-            for name in files:
-                seen += 1
-                if seen > limit:
-                    return found
-                path = os.path.join(root, name)
-                low = name.lower()
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
                     continue
-                if low.endswith(TEMP_SUFFIXES):
-                    found.append((path, size, "temporary file from a run that stopped"))
-                elif check_spirv and low.endswith(".spv") and (size == 0 or not _spirv_ok(path)):
-                    found.append((path, size, "shader file cut off part-way"))
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                size = e.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            seen += 1
+            if progress and seen % 5000 == 0:
+                progress(seen)
+            if seen > limit:
+                return found
+            low = e.name.lower()
+            if low.endswith(TEMP_SUFFIXES):
+                found.append((e.path, size, "temporary file from a run that stopped"))
+            elif check_spirv and low.endswith(".spv") and (size < 20 or size % 4):
+                found.append((e.path, size, "shader file cut off part-way"))
     return found
 
 
