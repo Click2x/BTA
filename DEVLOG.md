@@ -73,16 +73,46 @@ internals) stay private, and nothing from the game is published.
     and the run went past that point.
 14. **The "assertion" that wasn't.** A new stop looked like a failed check in the game. Reading the game's code showed it's
     the game's reaction to **the graphics card hanging**. The driver's fault report pointed at a short chain of compute
-    shaders that run when the world starts. Upstream lists the same stop as unsolved. **This is what we're working on now.**
+    shaders that run when the world starts. Upstream listed the same stop as unsolved. **Solved the next day**, and the
+    world loads.
+
+## 2026-11-27: The first world picture, then speed
+
+15. **Into the world.** With every world shader the game asks for in place, the game drew **its first in-game view**: the
+    player in a daytime street. A 30-minute run with all shaders on had no crash.
+16. **World geometry shaders up to 5× faster.** GPU timing per draw showed one family of geometry shaders taking most of
+    the GPU's time. Changing how our translator runs them cut the heaviest from about 12 ms to about 0.3 ms per draw, and
+    geometry from most of the GPU time to about a sixth of it.
+17. **Menus faster.** A per-frame check of descriptor memory was repeated thousands of times a frame. Caching it took the
+    menus **from 12-14 fps to about 18.7 fps**.
+18. **Tracing what the frame waits on.** We timed what the game's main and render threads wait for. The answer wasn't a
+    late signal from the GPU (it was about 10% busy): it was our own runtime's work before each batch of GPU commands.
+    - The descriptor refresh before each batch went **from about 50 ms to about 14 ms**, and was then checked against the
+      old full scan: 0 differences in 449 checks.
+    - The copy of game memory the GPU reads went **from about 95 ms to about 45 ms** per batch.
+    - **Wrong turn:** the first version of the descriptor fix didn't help at all. The slow part was reading GPU-visible
+      memory, not the work we had skipped. Measuring the second version is what found it.
+19. **Measuring frame rate fairly.** The world frame rate swings a lot between runs because scenes differ (29 vs 38 batches
+    per frame). We now compare matching windows of a run rather than averages.
+
+## 2026-11-28: Upstream tried, two fixes taken
+
+20. **Game time at low frame rates.** Below 15 fps the game slowed its own clock, so at under 1 fps the world ran at a
+    few percent of real speed. Upstream's fix makes game time follow the real frame time, and it's in this update.
+21. **A faster texture check.** A per-frame check of video textures read slow memory directly. Upstream's fix reads it
+    through a faster copy (from tens of milliseconds to about one).
+22. **The rest of upstream, held back for now.** Upstream had moved on by more than a thousand changes. We merged its
+    whole runtime and tested it: it runs, but on its first start every player would rebuild all shaders from scratch
+    (hours of black screens), and it made a rare startup crash happen every time. It's kept aside until the shaders can
+    be prebuilt and that crash is fixed properly.
 
 ---
 
 ## Where it stands
 
-- **Works:** boot, all screens up to the loading art, controller input, 15-minute runs, getting into the world load.
-- **Working on:** the graphics card hang at the start of the world load.
-- **Next:** the first world picture, then speed. The menus run at about 8.5 fps, the world load at well under 1 fps, and the
-  goal is 30.
+- **Works:** boot, all screens, controller input, 30-minute runs, the world drawing.
+- **Working on:** one scene where the picture washes out to white, and frame rate (the world runs at about 0.4-0.8 fps).
+- **Next:** more speed, then fixing the remaining picture faults.
 
 ## Lessons so far
 
@@ -90,6 +120,8 @@ internals) stay private, and nothing from the game is published.
 - When the game "crashes", find out why it stopped. It's often the game stopping itself on purpose.
 - A shader cache must match the game's own requests exactly.
 - Save long jobs' progress in pieces, so an interruption costs minutes, not hours.
+- Measure the fix, not just the code it removed: the first version of a speed fix can skip the wrong work.
+- Compare like with like: one scene's frame rate says little about another's.
 
 *the title and all related names are trademarks of their owners. Unofficial fan project, not affiliated with the developer
 Games or the publisher.*
