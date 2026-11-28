@@ -1358,7 +1358,11 @@ def check_build(st):
     line(tone[sh], "Shaders: " + sh, sh_why)
     line(tone[rt], "Game runtime: " + rt, rt_why)
     line(tone[ca], "Shader cache: " + ca, ca_why)
-    junk = bta_buildcheck.leftovers(out, work)
+    def counted(n):
+        sys.stdout.write("\r   " + paint("Looking for leftovers: %d files checked ..." % n, 245))
+        sys.stdout.flush()
+    junk = bta_buildcheck.leftovers(out, work, progress=counted)
+    sys.stdout.write("\r" + " " * 70 + "\r")
     junk_bytes = sum(b for _, b, _ in junk)
     if junk:
         line("warn", "%d leftover file(s) from an interrupted run (%s)" % (len(junk), bta_buildcheck.gb(junk_bytes)),
