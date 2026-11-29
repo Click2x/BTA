@@ -138,6 +138,11 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// With --used: only the first N pipelines earlier runs drew with, in
+        /// the order the title first asked for them (BTA staged prebuild: the
+        /// opening before the title starts, the rest beside it).
+        #[arg(long)]
+        first: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -233,7 +238,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, first } => warm::run(jobs, limit, again, used, these, first),
         Command::Run {
             exe,
             unimplemented,

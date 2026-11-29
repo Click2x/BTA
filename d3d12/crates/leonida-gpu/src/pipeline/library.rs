@@ -706,7 +706,13 @@ pub(crate) fn save(now: bool) {
     };
     // Through `used`: a process that asked for none yet (`leonida shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let used: Vec<String> = {
+        let run = RUN_ORDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let in_run: HashSet<&str> = run.iter().map(String::as_str).collect();
+        let rest: Vec<String> =
+            used().iter().flat_map(|u| u.order.iter()).filter(|k| !in_run.contains(k.as_str())).cloned().collect();
+        run.into_iter().chain(rest).collect()
+    };
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -829,22 +835,79 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     }
 }
 
-/// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Title pipeline keys requested by draws or dispatches (this run and the last), in the order the
+/// title first asked for them: the earlier runs' list as it was saved, then this run's new keys as
+/// they come. `leonida warm --used --first N` makes them in this order (BTA staged prebuild).
+#[derive(Default)]
+struct Used {
+    order: Vec<String>,
+    set: HashSet<String>,
+}
+
+impl Used {
+    fn insert(&mut self, key: &str) -> bool {
+        if self.set.len() >= EARLY_MAX || self.set.contains(key) {
+            return false;
+        }
+        self.set.insert(key.to_owned());
+        self.order.push(key.to_owned());
+        true
+    }
+}
+
+static USED: Mutex<Option<Used>> = Mutex::new(None);
+/// This run's title pipelines in the order the title first asked for them (BTA): saved ahead of
+/// the earlier runs' keys this run did not reach, so the list's order follows the latest run.
+static RUN_ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
         let listed = DIR
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
-        *used = Some(set);
+        let mut list = Used::default();
+        for line in listed.lines().filter(|l| !l.is_empty()) {
+            list.insert(line);
+        }
+        tracing::info!(pipelines = list.order.len(), "title pipelines to start early");
+        *used = Some(list);
     }
     used
+}
+
+/// BTA first-use log: every title pipeline a draw or dispatch asks for the first time in this run,
+/// as `<seconds since the run started> <key>` lines appended to `first-use.txt` beside the library
+/// (a header line `# run <unix seconds>` starts each run). The stage map of what the title needs
+/// where is read from it.
+fn note_first_use(key: &str) {
+    use std::io::Write as _;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    let start = *START.get_or_init(std::time::Instant::now);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.get_or_insert_with(HashSet::new).insert(key.to_owned()) {
+            return;
+        }
+        RUN_ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
+    }
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if file.is_none() {
+        let Some(dir) = DIR.get() else { return };
+        let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("first-use.txt")) else {
+            return;
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "# run {now}");
+        *file = Some(f);
+    }
+    if let Some(f) = file.as_mut() {
+        let _ = writeln!(f, "{:.3} {key}", start.elapsed().as_secs_f64());
+    }
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -857,14 +920,14 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("LEONIDA_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    used().as_ref().is_some_and(|s| s.set.contains(key))
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
+    note_first_use(key);
     let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    if used.get_or_insert_with(Used::default).insert(key) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }
