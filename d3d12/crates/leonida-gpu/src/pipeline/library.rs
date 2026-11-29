@@ -706,12 +706,17 @@ pub(crate) fn save(now: bool) {
     };
     // Through `used`: a process that asked for none yet (`leonida shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = {
+    // The order: earlier runs' list as it was, new keys appended as this run met them. Only a run that started at
+    // the beginning of the game (`LEONIDA_RUN_START=new`) puts its own order first: a run from a save mid-story
+    // must not move its scenes ahead of the opening.
+    let used: Vec<String> = if run_start_is_new() {
         let run = RUN_ORDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let in_run: HashSet<&str> = run.iter().map(String::as_str).collect();
         let rest: Vec<String> =
             used().iter().flat_map(|u| u.order.iter()).filter(|k| !in_run.contains(k.as_str())).cloned().collect();
         run.into_iter().chain(rest).collect()
+    } else {
+        used().iter().flat_map(|u| u.order.iter()).cloned().collect()
     };
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
@@ -878,6 +883,12 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     used
 }
 
+/// Whether this run started at the beginning of the game (`LEONIDA_RUN_START=new`), so its first-use order may
+/// reorder the saved list (see the library's save).
+fn run_start_is_new() -> bool {
+    std::env::var("LEONIDA_RUN_START").is_ok_and(|v| v.eq_ignore_ascii_case("new"))
+}
+
 /// BTA first-use log: every title pipeline a draw or dispatch asks for the first time in this run,
 /// as `<seconds since the run started> <key>` lines appended to `first-use.txt` beside the library
 /// (a header line `# run <unix seconds>` starts each run). The stage map of what the title needs
@@ -902,7 +913,10 @@ fn note_first_use(key: &str) {
             return;
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let _ = writeln!(f, "# run {now}");
+        // Where the run started (`LEONIDA_RUN_START`: `new` for the beginning of the game, or a label such as
+        // `save: after Lucia's robbery`): the stage map is read against it.
+        let start = std::env::var("LEONIDA_RUN_START").unwrap_or_else(|_| "unknown".to_owned());
+        let _ = writeln!(f, "# run {now} start={start}");
         *file = Some(f);
     }
     if let Some(f) = file.as_mut() {
