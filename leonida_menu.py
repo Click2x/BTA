@@ -51,6 +51,8 @@ WINGET = {
             "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"],
            "runtime", "winget (Microsoft)", "the C++ compiler for the runtime; asks for administrator rights"),
     "ffmpeg": ("ffmpeg", ["--id", "Gyan.FFmpeg", "-e"], "wav", "winget (Gyan)", "only for decoding audio to WAV"),
+    "rust": ("Rust (rustup)", ["--id", "Rustlang.Rustup", "-e"], "d3d12", "winget (Rust project)",
+             "builds the Direct3D 12 runtime; the version it needs is picked by itself"),
 }
 
 
@@ -1308,7 +1310,15 @@ def screen_update(st):
             pause()
             return
         steps = [x for x in ("shaders", "runtime") if x in steps or x in s["steps"]]
+        if s.get("d3d12"):
+            note("The Direct3D 12 runtime changed: Play rebuilds it by itself the next time you start the game.")
         note("The menu itself may have changed: close it and start Leonida.bat again when you are done here.")
+    if not st.get("built"):
+        # Only the Direct3D 12 runtime is in use here: Play builds it, and there is no Vulkan port to bring up to date.
+        if not s["behind"]:
+            note("Nothing to update.")
+        pause()
+        return
     # The build on this PC: current, out of date or interrupted (a power cut, a crash), and leftovers to clean up.
     for step in check_build(st):
         if step not in steps:
@@ -1525,12 +1535,93 @@ def help_screen():
     pause()
 
 
-HOME = [[("1", "Start", "your game, then build"), ("s", "Shaders only", "run just the shader step"),
-         ("r", "Run the game", "start the built port and log it")],
+HOME = [[("p", "Play", "Direct3D 12: builds what it needs, then starts the game")],
+        [("1", "Build the Vulkan port", "the older runtime: your game, then build"), ("s", "Shaders only", "Vulkan port"),
+         ("r", "Run the Vulkan port", "start the built port and log it")],
         [("u", "Update", "new version, or after a power cut or crash"), ("2", "Check this PC", "hardware, drives, tools"),
          ("3", "Find my game copy", "I look for it for you")],
         [("4", "What can be installed", "every tool and its source"), ("5", "Settings", "folders and speed"), ("6", "Help", "")],
         [("q", "Quit", "")]]
+
+
+def cargo_path():
+    """cargo, on PATH or where rustup puts it (a fresh install is not on this process's PATH yet)."""
+    found = shutil.which("cargo")
+    if found:
+        return found
+    home_cargo = os.path.join(os.path.expanduser("~"), ".cargo", "bin", "cargo.exe")
+    return home_cargo if os.path.isfile(home_cargo) else None
+
+
+def screen_play(st):
+    heading("Play (Direct3D 12)")
+    for text in ("This runs the game on Leonida's Direct3D 12 runtime (d3d12/), the one that plays: it builds the runtime "
+                 "from this folder's code (a few minutes the first time, seconds after; an update is rebuilt here too), "
+                 "translates the game's shaders once (about 8 minutes), then starts the game.",
+                 "Shaders the game used before are prepared ahead: the opening before the window opens, the rest beside "
+                 "the game while you play. The first time through a place it can still stutter while it prepares.",
+                 "In the game: F1 = settings, F3 = the numbers panel. Keyboard and mouse or a controller both work."):
+        for i, l in enumerate(wrap(text, T.width() - 8)):
+            p("   " + (paint(T.s["dot"], FRAME) + " " if i == 0 else "  ") + l)
+    p()
+    if os.name != "nt":
+        line("bad", "The Direct3D 12 runtime is for Windows.", "Linux: scripts/play-linux.sh (docs/linux.md)")
+        pause()
+        return
+    game = st.get("game")
+    if not (game and os.path.isdir(game) and mg.match_version(game)):
+        game = step_game(st, 1, 1)
+        if not game:
+            return
+        st["game"] = game
+        save(st)
+    line("ok", "Game copy", game)
+    cargo = cargo_path()
+    if not cargo:
+        line("warn", "Rust is not installed.", "the Direct3D 12 runtime is built with it")
+        if yesno("Install Rust now (winget, from the Rust project)", True):
+            run_install("rust")
+            cargo = cargo_path()
+        if not cargo:
+            note("Install Rust from https://rustup.rs, then choose Play again.")
+            pause()
+            return
+    line("ok", "Rust", cargo)
+    if not mg.visual_cpp_tools_ok():
+        line("warn", "The Visual Studio C++ build tools are missing.", "Rust needs them to build on Windows")
+        if yesno("Install them now (winget, asks for administrator rights)", True):
+            run_install("vs")
+        if not mg.visual_cpp_tools_ok():
+            note("Install the Visual Studio 2022 Build Tools (C++ workload), then choose Play again.")
+            pause()
+            return
+    line("ok", "C++ build tools", "found")
+    series_x = yesno("Use the Series X profile (sharper, much slower) instead of Series S", st.get("d3d12_series_x", False))
+    st["d3d12_series_x"] = series_x
+    save(st)
+    env = os.environ.copy()
+    env["PATH"] = os.path.dirname(cargo) + os.pathsep + env.get("PATH", "")
+    ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+    note("Building the runtime (seconds when it is up to date) ...")
+    try:
+        code = subprocess.call(ps + [os.path.join(ROOT, "d3d12", "scripts", "build-nvidia.ps1")], env=env, cwd=ROOT)
+    except KeyboardInterrupt:
+        code = 130
+    if code != 0:
+        line("bad", "The build stopped with code %s." % code, "read the message above it")
+        pause()
+        return
+    note("Starting the game. This window shows its progress; closing the game brings you back here.")
+    cmd = ps + [os.path.join(ROOT, "scripts", "play-d3d12.ps1"), "-Game", game, "-Log", "-SeriesX" if series_x else "-SeriesS"]
+    try:
+        code = subprocess.call(cmd, env=env, cwd=ROOT)
+    except KeyboardInterrupt:
+        code = 130
+    p()
+    if code != 0:
+        line("warn", "The game stopped with code %s." % code, "read the message above it")
+    note(r"Logs: %LOCALAPPDATA%\Leonida\logs (the newest play-... file). Share only summary lines, never game files.")
+    pause()
 
 
 def home():
@@ -1542,9 +1633,11 @@ def home():
         if st.get("game") and shutil.get_terminal_size((90, 40)).lines >= 34:
             p("   " + paint("Game: ", 245) + tail(st["game"], T.width() - 12))
         p()
-        k = select_menu("Welcome to Leonida. Please select an option.", HOME, "1")
+        k = select_menu("Welcome to Leonida. Please select an option.", HOME, "p")
         try:
-            if k == "1":
+            if k == "p":
+                screen_play(st)
+            elif k == "1":
                 install_flow(st)
             elif k == "s":
                 install_flow(st, preset="3")

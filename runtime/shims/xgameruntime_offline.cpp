@@ -107,14 +107,22 @@ constexpr char kEventName[] = "XGameEventImpl";
 constexpr GUID kEventClass = {0xbbfbdcc7, 0xbfe7, 0x409b, {0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d}};
 std::atomic<long> g_events{0};
 
-bool log_every_event() {
-    static const bool on = [] {
+// "=1" exactly. Read on the first call, which is on a title thread: the answer is kept in a namespace-scope atomic, not
+// a block-scope static, whose guard has been seen to skip the initializer on such a thread under Wine (old upstream
+// 7599).
+bool env_is_one(const char* name, std::atomic<int>& cached) {
+    int on = cached.load(std::memory_order_relaxed);
+    if (on < 0) {
         char value[4] = {};
         size_t length = 0;
-        return getenv_s(&length, value, "LEONIDA_LOG_GAME_EVENTS") == 0 && length == 2 && value[0] == '1';
-    }();
-    return on;
+        on = getenv_s(&length, value, name) == 0 && length == 2 && value[0] == '1';
+        cached.store(on, std::memory_order_relaxed);
+    }
+    return on != 0;
 }
+
+std::atomic<int> g_log_every_event{-1};
+bool log_every_event() { return env_is_one("LEONIDA_LOG_GAME_EVENTS", g_log_every_event); }
 
 // 3: HRESULT XGameEventWrite(XUserHandle user, const char* serviceConfigId, const char* playSessionId,
 //                            const char* eventName, const char* dimensionsJson, const char* measurementsJson)
@@ -221,56 +229,6 @@ HRESULT STDMETHODCALLTYPE ui_error_dialog_result(void*, XAsyncBlock* async) {
     return XAsyncGetResult(async, &kErrorDialogIdentity, 0, nullptr, nullptr);
 }
 
-// 7: HRESULT XGameUiShowPlayerProfileCardAsync(XAsyncBlock* async, XUserHandle requestingUser, uint64_t targetPlayer)
-// 8: HRESULT XGameUiShowPlayerProfileCardResult(XAsyncBlock* async)
-// Ported from VIctory victory-hle src/modules/xgameui.rs (GPL-3.0-or-later): there is no card to show offline, so
-// the call completes at once with S_OK, as when the user closes the card.
-const char kProfileCardIdentity = 0, kTextEntryIdentity = 0;
-HRESULT STDMETHODCALLTYPE ui_profile_card_async(void*, XAsyncBlock* async, void*, uint64_t) {
-    if (!async) return E_POINTER;
-    return XAsyncBegin(async, nullptr, &kProfileCardIdentity, "XGameUiShowPlayerProfileCardAsync", error_dialog_provider);
-}
-HRESULT STDMETHODCALLTYPE ui_profile_card_result(void*, XAsyncBlock* async) {
-    return XAsyncGetResult(async, &kProfileCardIdentity, 0, nullptr, nullptr);
-}
-
-// 17: HRESULT XGameUiShowTextEntryAsync(XAsyncBlock* async, const char* titleText, const char* descriptionText,
-//         const char* defaultText, XGameUiTextEntryInputScope inputScope, uint32_t maxTextLength)
-// 18: HRESULT XGameUiShowTextEntryResultSize(XAsyncBlock* async, uint32_t* resultTextBufferSize)
-// 19: HRESULT XGameUiShowTextEntryResult(XAsyncBlock* async, uint32_t resultTextBufferSize, char* resultTextBuffer,
-//         uint32_t* resultTextBufferUsed)
-// The entry is dismissed: it completes with E_ABORT, which the title treats as cancelled and goes on (VIctory
-// xgameui.rs, measured on the same title; any other failure it treats as an error). VIctory shows a host dialog to
-// type into; that part is not ported.
-HRESULT CALLBACK cancelled_provider(XAsyncOp op, const XAsyncProviderData* data) {
-    if (op == XAsyncOp::Begin) return XAsyncSchedule(data->async, 0);
-    if (op == XAsyncOp::DoWork) XAsyncComplete(data->async, E_ABORT, 0);
-    return S_OK;
-}
-HRESULT STDMETHODCALLTYPE ui_text_entry_async(void*, XAsyncBlock* async, const char* title, const char*, const char*,
-                                              uint32_t, uint32_t max_length) {
-    if (!async) return E_POINTER;
-    std::fprintf(stderr, "[rt] game text entry: \"%s\" (up to %u characters) [cancelled offline]\n", title ? title : "",
-                 max_length);
-    return XAsyncBegin(async, nullptr, &kTextEntryIdentity, "XGameUiShowTextEntryAsync", cancelled_provider);
-}
-HRESULT STDMETHODCALLTYPE ui_text_entry_size(void*, XAsyncBlock* async, uint32_t* size) {
-    if (!size) return E_POINTER;
-    *size = 0;
-    size_t bytes = 0;
-    const HRESULT hr = XAsyncGetResultSize(async, &bytes);
-    if (SUCCEEDED(hr)) *size = static_cast<uint32_t>(bytes);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE ui_text_entry_result(void*, XAsyncBlock* async, uint32_t size, char* buffer, uint32_t* used) {
-    if (used) *used = 0;
-    if (buffer && size) buffer[0] = '\0';
-    size_t written = 0;
-    const HRESULT hr = XAsyncGetResult(async, &kTextEntryIdentity, size, buffer, &written);
-    if (SUCCEEDED(hr) && used) *used = static_cast<uint32_t>(written);
-    return hr;
-}
-
 // 16: XGameUiSetNotificationPositionHint(position): there are no notifications to place.
 HRESULT STDMETHODCALLTYPE ui_set_notification_hint(void*) { return S_OK; }
 
@@ -284,8 +242,8 @@ const void* const kUiVtable[] = {
     FN(ui_message_dialog_result),      // 4  XGameUiShowMessageDialogResult
     FN(ui_offline<5>),                 // 5  XGameUiShowSendGameInviteAsync
     FN(ui_offline<6>),                 // 6  XGameUiShowSendGameInviteResult
-    FN(ui_profile_card_async),         // 7  XGameUiShowPlayerProfileCardAsync
-    FN(ui_profile_card_result),        // 8  XGameUiShowPlayerProfileCardResult
+    FN(ui_offline<7>),                 // 7  XGameUiShowPlayerProfileCardAsync
+    FN(ui_offline<8>),                 // 8  XGameUiShowPlayerProfileCardResult
     FN(ui_offline<9>),                 // 9  XGameUiShowAchievementsAsync
     FN(ui_offline<10>),                // 10 XGameUiShowAchievementsResult
     FN(ui_offline<11>),                // 11 XGameUiShowPlayerPickerAsync
@@ -294,9 +252,9 @@ const void* const kUiVtable[] = {
     FN(ui_error_dialog_async),         // 14 XGameUiShowErrorDialogAsync
     FN(ui_error_dialog_result),        // 15 XGameUiShowErrorDialogResult
     FN(ui_set_notification_hint),      // 16 XGameUiSetNotificationPositionHint
-    FN(ui_text_entry_async),           // 17 XGameUiShowTextEntryAsync
-    FN(ui_text_entry_size),            // 18 XGameUiShowTextEntryResultSize
-    FN(ui_text_entry_result),          // 19 XGameUiShowTextEntryResult
+    FN(ui_offline<17>),                // 17 XGameUiShowTextEntryAsync
+    FN(ui_offline<18>),                // 18 XGameUiShowTextEntryResultSize
+    FN(ui_offline<19>),                // 19 XGameUiShowTextEntryResult
     FN(ui_unknown<20>),                // 20 (unknown in the docs)
     FN(ui_unknown<21>),                // 21 (unknown in the docs)
     FN(ui_unknown<22>),                // 22 (unknown in the docs)
@@ -449,14 +407,8 @@ struct XDisplayHdrModeInfo {
     float maxFullFrameToneMapLuminance;
 };
 
-bool hdr_requested() {
-    static const bool on = [] {
-        char value[4] = {};
-        size_t length = 0;
-        return getenv_s(&length, value, "LEONIDA_HDR") == 0 && length == 2 && value[0] == '1';
-    }();
-    return on;
-}
+std::atomic<int> g_hdr_requested{-1};
+bool hdr_requested() { return env_is_one("LEONIDA_HDR", g_hdr_requested); }
 
 // 4: XDisplayHdrModeResult XDisplayTryEnableHdrMode(XDisplayHdrModePreference preference, XDisplayHdrModeInfo* info)
 // The host swapchain is SDR, so HDR stays off unless LEONIDA_HDR=1; then it is "enabled" with the documented
@@ -652,6 +604,7 @@ struct HostSpeechProvider {
     HMODULE module=nullptr;
     IUnknown* base=nullptr;
     IUnknown* extended=nullptr;
+    HostSpeechProvider(IUnknown* given_base, IUnknown* given_extended) : base(given_base), extended(given_extended) {}
     HostSpeechProvider() {
         char enabled[4]{};
         if(GetEnvironmentVariableA("LEONIDA_LOCAL_SPEECH",enabled,sizeof(enabled))!=1 || enabled[0]!='1') return;
@@ -665,7 +618,18 @@ struct HostSpeechProvider {
     }
     ~HostSpeechProvider(){if(extended)extended->Release();if(base)base->Release();if(module)FreeLibrary(module);}
 };
-HostSpeechProvider& host_speech_provider(){static HostSpeechProvider host;return host;}
+// Made on the first speech call, which is on a title thread: kept in a namespace-scope atomic, not a block-scope
+// static, whose guard has been seen to skip the initializer on such a thread under Wine (see env_is_one). Two threads
+// that race both make one; the loser's is released. Never destroyed: the host runtime stays loaded until exit.
+std::atomic<HostSpeechProvider*> g_host_speech{nullptr};
+HostSpeechProvider& host_speech_provider() {
+    if (HostSpeechProvider* const host = g_host_speech.load(std::memory_order_acquire)) return *host;
+    auto* const made = new HostSpeechProvider;
+    HostSpeechProvider* expected = nullptr;
+    if (g_host_speech.compare_exchange_strong(expected, made, std::memory_order_acq_rel)) return *made;
+    delete made;
+    return *expected;
+}
 template<unsigned Slot,typename... Args>
 bool call_host_speech(HRESULT& result,Args... args) {
     auto& host=host_speech_provider();
@@ -795,7 +759,8 @@ HRESULT STDMETHODCALLTYPE speech_stream_size(void*, void* stream, size_t* size) 
 // 16: HRESULT XSpeechSynthesizerGetStreamData(stream, size_t size, void* buffer, size_t* used)
 HRESULT STDMETHODCALLTYPE speech_stream_data(void*, void* stream, size_t size, void* buffer, size_t* used) {
     HRESULT host_result;
-    if (stream && stream != &g_speech_stream_handle && buffer && used && call_host_speech<16>(host_result, stream, size, buffer, used)) return host_result;
+    // `used` is optional (_Out_opt_): a host stream is forwarded without it too.
+    if (stream && stream != &g_speech_stream_handle && buffer && call_host_speech<16>(host_result, stream, size, buffer, used)) return host_result;
     if (used) *used = 0;
     if (stream != &g_speech_stream_handle) return E_INVALIDARG;
     if (!buffer || size < sizeof(kSilentWave)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
@@ -928,6 +893,11 @@ bool xgameruntime_offline_query(const GUID& class_id, REFIID interface_id, void*
 
 // For tests: how many game events were written.
 long xgameruntime_offline_game_events() { return g_events.load(); }
+// Tests: the speech calls go to these objects as to the host runtime's (LEONIDA_LOCAL_SPEECH=1). Set before the first
+// speech call; the provider it replaces, if any, is not released.
+void xgameruntime_offline_set_host_speech(IUnknown* base, IUnknown* extended) {
+    g_host_speech.store(new HostSpeechProvider(base, extended), std::memory_order_release);
+}
 
 // For tests: how many XUserDeviceImpl registrations of one kind (0 device association, 1 default audio endpoint)
 // are kept.

@@ -13,9 +13,9 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from file_mode import published_mode
 from navmesh_nodes import navmesh_resources, tile_geometry
 from report_paths import same_report_path
+from file_mode import published_mode
 
 
 def write_obj(out, geometry, ordinal):
@@ -71,10 +71,14 @@ def main(argv=None):
     finally:
         if temp is not None:
             try:
+                # The staged file may carry a read-only destination's mode; make it deletable first.
                 os.chmod(temp, 0o600)
             except OSError:
                 pass
-            temp.unlink(missing_ok=True)
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 

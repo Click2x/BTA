@@ -45,6 +45,8 @@ struct Decoded {
 
 // One of the encodings above at `code` (`avail` readable bytes), or Op::none.
 inline Decoded decode(const uint8_t* code, std::size_t avail) {
+    if (!code) return {};
+    if (avail > 15) avail = 15;  // architectural x86-64 maximum instruction length
     Decoded d;
     std::size_t i = 0;
     bool p66 = false, pf2 = false, pf3 = false;
@@ -186,13 +188,12 @@ inline std::atomic<uint64_t>& count(Op op) {
     return counts[int(op)];
 }
 
-// 0 when the page holding `addr` can be written; otherwise the exception a write raises there. A guard page loses
+// 0 when the page holding `addr` can be written (and sets `region_end` to the end of the contiguous committed
+// writable region returned by VirtualQuery); otherwise the exception a write raises there. A guard page loses
 // its guard on that first touch and reports STATUS_GUARD_PAGE_VIOLATION, as the system does for a real access.
-// When `region_end` is given and the answer is 0, it receives the end of the run of pages VirtualQuery reports with
-// the same state and protection, so every page from `addr` to there can be written too: a caller that checks a long
-// span can jump to it instead of asking again for each 4 KiB page.
-inline DWORD writable(uint64_t addr, uint64_t* region_end = nullptr) {
-    MEMORY_BASIC_INFORMATION mbi;
+inline DWORD writable_region(uint64_t addr, uint64_t& region_end) {
+    region_end = addr;
+    MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)
         return DWORD(STATUS_ACCESS_VIOLATION);
     if (mbi.Protect & PAGE_GUARD) {
@@ -203,20 +204,33 @@ inline DWORD writable(uint64_t addr, uint64_t* region_end = nullptr) {
     const DWORD p = mbi.Protect & 0xFF;
     const bool ok = p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE ||
                     p == PAGE_EXECUTE_WRITECOPY;
-    if (ok && region_end) *region_end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return ok ? 0 : DWORD(STATUS_ACCESS_VIOLATION);
+    if (!ok) return DWORD(STATUS_ACCESS_VIOLATION);
+    const uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+    if (addr < base || addr - base >= mbi.RegionSize) return DWORD(STATUS_ACCESS_VIOLATION);
+    const uint64_t avail = mbi.RegionSize - (addr - base);
+    region_end = avail > UINT64_MAX - addr ? UINT64_MAX : addr + avail;
+    return 0;
+}
+
+inline DWORD writable(uint64_t addr) {
+    uint64_t region_end = 0;
+    return writable_region(addr, region_end);
 }
 
 // How many of the `want` bytes at `addr` can be read, by page protection (no fault is taken to find out).
 inline std::size_t readable(uint64_t addr, std::size_t want) {
     std::size_t got = 0;
     while (got < want) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(reinterpret_cast<void*>(addr + got), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        if (got > UINT64_MAX - addr) break;
+        const uint64_t cur = addr + got;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
             (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !mbi.Protect)
             break;
-        const uint64_t end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-        got += std::size_t(end - (addr + got)) < want - got ? std::size_t(end - (addr + got)) : want - got;
+        const uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        if (cur < base || cur - base >= mbi.RegionSize) break;
+        const uint64_t avail = mbi.RegionSize - (cur - base);
+        got += avail < want - got ? static_cast<std::size_t>(avail) : want - got;
     }
     return got;
 }
@@ -288,18 +302,6 @@ inline uint64_t gpr_read(const CONTEXT* c, int r) {
 
 enum class ClzeroLoopResult { no_match, ok, faulted };
 
-// Zero `n` bytes at `addr`; false if any of them cannot be written (an access violation or a guard page, caught here, so
-// part of the span may already be zero, which is harmless). Kept as a function of its own because __try cannot sit in a
-// function that needs C++ object unwinding.
-inline bool zero_if_writable(uint64_t addr, std::size_t n) {
-    __try {
-        std::memset(reinterpret_cast<void*>(addr), 0, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 inline void apply_cmp_flags(CONTEXT* c, uint64_t lhs, uint64_t rhs) {
     const uint64_t diff = lhs - rhs;
     uint32_t flags = c->EFlags & ~DWORD(0x8D5u);  // clear CF(0), PF(2), AF(4), ZF(6), SF(7), OF(11)
@@ -331,33 +333,17 @@ inline ClzeroLoopResult try_clzero_loop(const uint8_t* code, std::size_t avail, 
 
     const uint64_t start = c->Rax;
     const uint64_t limit = gpr_read(c, limit_reg);
-    if ((start & 63) != 0 || limit <= start + 64) return ClzeroLoopResult::no_match;
+    if ((start & 63) != 0 || limit <= start || limit - start <= 64) return ClzeroLoopResult::no_match;
 
-    uint64_t total = (limit - start + 63) & ~uint64_t(63);
+    const uint64_t span = limit - start;
     constexpr uint64_t kMaxBatch = uint64_t(64) << 20;
-    if (total > kMaxBatch) total = kMaxBatch;
+    const uint64_t total = span >= kMaxBatch ? kMaxBatch : ((span + 63) & ~uint64_t(63));
+    if (total > UINT64_MAX - start) return ClzeroLoopResult::no_match;
     const uint64_t end = start + total;
 
-    static std::atomic<uint64_t> stat_queries{0}, stat_batches{0}, stat_bytes{0}, stat_clock{0};
-    stat_batches.fetch_add(1, std::memory_order_relaxed);
-
-    // VirtualQuery is slow here: it works out how far a run of identical pages extends, and in a title's multi-gigabyte
-    // committed memory that run is enormous, so one query per small block (a title that clears thousands of 1-7 KiB blocks
-    // a second) kept a core at about 94% (a 30-sample profile: 27 of 30 samples inside VirtualQuery). So the span last
-    // found writable is remembered, per thread, and a block inside it is written directly; if that write faults (the
-    // memory was freed or protected since) the exact check below runs as before. One difference: a guard page that
-    // appeared inside a remembered span faults once inside zero_if_writable, which consumes the fault, instead of being
-    // delivered to the program.
-    static thread_local uint64_t cached_lo = 0, cached_hi = 0;
-    bool done = false;
-    if (start >= cached_lo && end <= cached_hi) {
-        done = zero_if_writable(start, std::size_t(total));
-        if (!done) cached_lo = cached_hi = 0;
-    }
-    for (uint64_t cur = start; !done && cur < end;) {
-        uint64_t region_end = 0;
-        stat_queries.fetch_add(1, std::memory_order_relaxed);
-        const DWORD err = writable(cur, &region_end);
+    for (uint64_t cur = start; cur < end;) {
+        uint64_t region_end = cur;
+        const DWORD err = writable_region(cur, region_end);
         if (err) {
             if (cur > start) {
                 std::memset(reinterpret_cast<void*>(start), 0, std::size_t(cur - start));
@@ -373,129 +359,118 @@ inline ClzeroLoopResult try_clzero_loop(const uint8_t* code, std::size_t avail, 
             }
             return ClzeroLoopResult::faulted;
         }
-        if (cur == start) {   // remember the span the first query found writable
-            cached_lo = start;
-            cached_hi = region_end > start ? region_end : start;
-        }
-        // One VirtualQuery answers for the whole run of identical pages, so skip to its end (a 64 MiB batch was 16,384
-        // queries, one per page).
-        const uint64_t next_page = (cur & ~uint64_t(0xFFF)) + 0x1000;
-        const uint64_t next = region_end > next_page ? region_end : next_page;
-        cur = next < end ? next : end;
+        cur = region_end < end ? region_end : end;
     }
 
-    if (!done) std::memset(reinterpret_cast<void*>(start), 0, std::size_t(total));
+    std::memset(reinterpret_cast<void*>(start), 0, std::size_t(total));
     c->Rax = end;
     apply_cmp_flags(c, end, limit);
     if (end >= limit) c->Rip += 12;
-    // Diagnostic: a line for every 256 MiB zeroed by this emulation, so a title that clears a lot of memory with CLZERO
-    // (and the cost of doing it one exception at a time) shows up in the log. Cheap: three atomics per batch.
-    const uint64_t before = stat_bytes.fetch_add(total, std::memory_order_relaxed);
-    if ((before >> 28) != ((before + total) >> 28)) {
-        const uint64_t now = GetTickCount64();
-        uint64_t first = 0;
-        stat_clock.compare_exchange_strong(first, now, std::memory_order_relaxed);
-        std::fprintf(stderr, "[rt] cpu: CLZERO emulation has zeroed %llu MiB in %llu batches (%llu VirtualQuery calls), %.1f s since the first line\n",
-                     static_cast<unsigned long long>((before + total) >> 20),
-                     static_cast<unsigned long long>(stat_batches.load(std::memory_order_relaxed)),
-                     static_cast<unsigned long long>(stat_queries.load(std::memory_order_relaxed)),
-                     (now - stat_clock.load(std::memory_order_relaxed)) / 1000.0);
-    }
     return ClzeroLoopResult::ok;
 }
 
-// LOCAL DIAGNOSTIC (LEONIDA_CPU_EMU_STATS=1): every 5 s, how many instructions of each kind were emulated and the
-// sites that raised the most, so the cost of emulating one exception at a time can be weighed. Off: nothing counted.
-struct EmuStats {
-    static constexpr std::size_t kSites = 4096;
-    std::atomic<uint64_t> rip[kSites]{};
-    std::atomic<uint64_t> hits[kSites]{};
-    std::atomic<uint64_t> per_op[9]{};
-    std::atomic<uint64_t> next_report{0};
-};
-inline EmuStats* emu_stats() {
-    static EmuStats* const s = [] {
-        char v[4] = {};
-        return GetEnvironmentVariableA("LEONIDA_CPU_EMU_STATS", v, sizeof v) && v[0] == '1' ? new EmuStats : nullptr;
+// CLWB is rewritten in place at its first #UD, so a loop over a buffer faults once instead of once per cache line.
+// The retail title's GPU upload worker flushes whole buffers that way (exe+0x532f1b0 on 1.0.2.1); under Wine a #UD
+// costs tens of microseconds, which kept that worker busy for minutes per buffer and the boot waiting on it.
+// 66 0F AE /6 (CLWB) becomes 66 0F AE /7 (CLFLUSHOPT): the same operand and length, and it writes the line back too
+// (then evicts it). A host without CLFLUSHOPT gets 66 0F 1F /0, a NOP of the same length that touches no memory.
+// LEONIDA_CLWB_PATCH=0 keeps emulating every execution instead.
+// Threads of that worker reach the same site together: a #UD handled after another thread rewrote the site finds
+// the new instruction there and continues at it, and the rewrite itself is done once, under a lock.
+
+// 1: rewrite as CLFLUSHOPT, 2: as the NOP (no CLFLUSHOPT on this host), 0: LEONIDA_CLWB_PATCH=0.
+inline int clwb_patch_mode() {
+    static const int mode = [] {
+        char value[4]{};
+        if (GetEnvironmentVariableA("LEONIDA_CLWB_PATCH", value, sizeof(value)) > 0 && value[0] == '0') return 0;
+        int r[4];
+        __cpuidex(r, 7, 0);
+        return ((r[1] >> 23) & 1) ? 1 : 2;  // EBX bit 23: CLFLUSHOPT
     }();
-    return s;
+    return mode;
 }
-inline void note_emulated(Op op, uint64_t rip) {
-    EmuStats* s = emu_stats();
-    if (!s) return;
-    s->per_op[int(op)].fetch_add(1, std::memory_order_relaxed);
-    std::size_t i = std::size_t((rip * 0x9E3779B97F4A7C15ull) >> 52) & (EmuStats::kSites - 1);
-    for (std::size_t probe = 0; probe < 16; ++probe, i = (i + 1) & (EmuStats::kSites - 1)) {
-        uint64_t have = s->rip[i].load(std::memory_order_relaxed);
-        if (have == 0 && s->rip[i].compare_exchange_strong(have, rip, std::memory_order_relaxed)) have = rip;
-        if (have == rip) {
-            s->hits[i].fetch_add(1, std::memory_order_relaxed);
-            break;
-        }
+
+// How many CLWB sites were rewritten so far; each counts once, by the thread that wrote it.
+inline std::atomic<unsigned>& clwb_sites() {
+    static std::atomic<unsigned> sites{0};
+    return sites;
+}
+
+// True when `code` (`avail` bytes at a #UD) holds the form patch_clwb writes on this host, or the NOP's halfway
+// state (66 0F 1F /6): another thread rewrote the site after this thread's #UD. Neither form raises #UD here, so the
+// thread continues at the site and the CPU runs it.
+inline bool clwb_rewritten(const uint8_t* code, std::size_t avail) {
+    const int mode = clwb_patch_mode();
+    if (!mode) return false;
+    std::size_t i = 0;
+    bool p66 = false;
+    for (; i < avail && i < 14; ++i) {
+        const uint8_t b = code[i];
+        if (b == 0x66) p66 = true;
+        else if (!((b & 0xF0) == 0x40 || b == 0x67 || b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36 ||
+                   b == 0x64 || b == 0x65)) break;
     }
-    const uint64_t now = GetTickCount64();
-    uint64_t due = s->next_report.load(std::memory_order_relaxed);
-    if (due == 0) {
-        s->next_report.compare_exchange_strong(due, now + 5000, std::memory_order_relaxed);
-        return;
+    if (!p66 || i + 3 > avail || code[i] != 0x0F || (code[i + 2] >> 6) == 3) return false;
+    const int reg = (code[i + 2] >> 3) & 7;
+    return mode == 1 ? code[i + 1] == 0xAE && reg == 7 : code[i + 1] == 0x1F && (reg == 0 || reg == 6);
+}
+
+inline bool patch_clwb(uint64_t rip, const uint8_t* code, std::size_t length) {
+    const int mode = clwb_patch_mode();
+    if (!mode) return false;
+    std::size_t at = 0;
+    while (at + 2 < length && !(code[at] == 0x0F && code[at + 1] == 0xAE)) ++at;
+    if (at + 2 >= length) return false;
+    const uint8_t opcode = mode == 1 ? 0xAE : 0x1F;
+    const uint8_t modrm = mode == 1 ? uint8_t(code[at + 2] | 0x08) : uint8_t(code[at + 2] & ~0x38);  // reg 7 or 0
+    void* const where = reinterpret_cast<void*>(rip + at);
+    volatile uint8_t* const live = static_cast<volatile uint8_t*>(where);
+    // One thread at a time unprotects, checks, writes and protects again: without the lock a thread could write into
+    // a page another one has just set back to read-execute, or set it back to the read-write-execute it found.
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    bool ok = live[1] == opcode && live[2] == modrm;  // another thread rewrote it since this thread's #UD
+    bool wrote = false;
+    DWORD old = 0;
+    if (!ok && live[0] == 0x0F && live[1] == 0xAE && live[2] == code[at + 2] &&
+        VirtualProtect(where, 3, PAGE_EXECUTE_READWRITE, &old)) {
+        // Opcode first: between the two stores a thread running the site sees 66 0F 1F /6, a NOP as well. ModRM first
+        // would show it 66 0F AE /0, FXSAVE's encoding with a 66 the SDM does not allow (a 512-byte store at the
+        // operand, or a #UD that is no longer CLWB). CLFLUSHOPT only changes ModRM, one store.
+        if (live[1] != opcode) live[1] = opcode;
+        live[2] = modrm;
+        VirtualProtect(where, 3, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), where, 3);
+        ok = wrote = true;
     }
-    if (now < due || !s->next_report.compare_exchange_strong(due, now + 5000, std::memory_order_relaxed)) return;
-    // This thread reports; counting goes on meanwhile (a few may land in the next window).
-    uint64_t ops[9];
-    for (int k = 0; k < 9; ++k) ops[k] = s->per_op[k].exchange(0, std::memory_order_relaxed);
-    struct Top {
-        uint64_t rip, n;
-    } top[8] = {};
-    for (std::size_t k = 0; k < EmuStats::kSites; ++k) {
-        const uint64_t n = s->hits[k].exchange(0, std::memory_order_relaxed);
-        if (!n) continue;
-        Top t{s->rip[k].load(std::memory_order_relaxed), n};
-        for (Top& slot : top)
-            if (t.n > slot.n) std::swap(t, slot);
+    ReleaseSRWLockExclusive(&lock);
+    if (wrote) {
+        const unsigned n = ++clwb_sites();
+        if (n <= 4 || !(n & (n - 1)))
+            std::fprintf(stderr, "[rt] cpu: CLWB at %p rewritten as %s (%u sites so far)\n",
+                         reinterpret_cast<void*>(rip), mode == 1 ? "CLFLUSHOPT" : "a NOP", n);
     }
-    std::fprintf(stderr,
-                 "[rt] cpu-emu: last 5 s: INSERTQ %llu EXTRQ %llu CLZERO %llu MONITORX %llu MWAITX %llu CLWB %llu; "
-                 "top sites:",
-                 static_cast<unsigned long long>(ops[int(Op::insertq_imm)] + ops[int(Op::insertq_reg)]),
-                 static_cast<unsigned long long>(ops[int(Op::extrq_imm)] + ops[int(Op::extrq_reg)]),
-                 static_cast<unsigned long long>(ops[int(Op::clzero)]),
-                 static_cast<unsigned long long>(ops[int(Op::monitorx)]),
-                 static_cast<unsigned long long>(ops[int(Op::mwaitx)]), static_cast<unsigned long long>(ops[int(Op::clwb)]));
-    for (const Top& t : top)
-        if (t.n)
-            std::fprintf(stderr, " %llx x%llu", static_cast<unsigned long long>(t.rip),
-                         static_cast<unsigned long long>(t.n));
-    std::fputc('\n', stderr);
+    return ok;
 }
 
 inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != STATUS_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = info->ContextRecord;
-    const uint64_t trapped_rip = c->Rip;
     uint8_t code[15] = {};
     const std::size_t avail = readable(c->Rip, sizeof code);  // the instruction may end at a page boundary
     std::memcpy(code, reinterpret_cast<const void*>(c->Rip), avail);
     const Decoded d = decode(code, avail);
-    if (d.op == Op::none) return EXCEPTION_CONTINUE_SEARCH;
+    if (d.op == Op::none)
+        return clwb_rewritten(code, avail) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    if (d.op == Op::clwb && patch_clwb(c->Rip, code, d.length)) return EXCEPTION_CONTINUE_EXECUTION;
     EXCEPTION_RECORD fault;
     if (d.op == Op::clzero && !d.addr32 && d.length == 3) {
         const uint64_t fault_rip = c->Rip;
         const ClzeroLoopResult lr = try_clzero_loop(code, avail, c, &fault);
         if (lr == ClzeroLoopResult::ok) {
-            note_emulated(d.op, trapped_rip);
-            static std::atomic<uint64_t> first_tick{0};
-            const uint64_t n = count(d.op).fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n == 1) {
-                first_tick.store(GetTickCount64(), std::memory_order_relaxed);
+            if (count(d.op).fetch_add(1, std::memory_order_relaxed) == 0)
                 std::fprintf(stderr, "[rt] cpu: this CPU has no %s; emulating it (first at %p)\n", name(d.op),
                              reinterpret_cast<void*>(fault_rip));
-            } else if ((n & 0x3FFFF) == 0) {
-                // Diagnostic: each emulation is one exception, so a title that clears many small blocks pays for the
-                // exceptions, not for the bytes. A line every 262,144 emulations gives the rate.
-                std::fprintf(stderr, "[rt] cpu: %llu CLZERO loops emulated, %.1f s since the first\n",
-                             static_cast<unsigned long long>(n),
-                             (GetTickCount64() - first_tick.load(std::memory_order_relaxed)) / 1000.0);
-            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (lr == ClzeroLoopResult::faulted) {
@@ -519,7 +494,6 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
         r->ExceptionInformation[1] = fault.ExceptionInformation[1];
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    note_emulated(d.op, trapped_rip);
     if (count(d.op).fetch_add(1, std::memory_order_relaxed) == 0)
         std::fprintf(stderr, "[rt] cpu: this CPU has no %s; emulating it (first at %p)\n", name(d.op),
                      reinterpret_cast<void*>(c->Rip - d.length));

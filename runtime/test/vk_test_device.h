@@ -131,9 +131,11 @@ public:
     std::uint32_t max_draw_indirect_count = 0;
     bool request_draw_indirect_first_instance = false; // enable the core feature only for positive indirect draws
     bool request_debug_utils = false;  // set before create(): enable VK_EXT_debug_utils when the loader has it
+    bool pipeline_cache_control() const { return v13_.core && v13_.pipeline_creation_cache_control; }
     bool request_buffer_device_address = false;  // set before create(): enable bufferDeviceAddress where supported
     bool buffer_device_address = false;  // enabled: buffer() memory and buffers can be addressed (device_address())
     bool conservative_rasterization = false; // VK_EXT_conservative_rasterization enabled where available
+    bool sample_locations = false;
     bool request_mesh_shader = false;  // set before create(): enable VK_EXT_mesh_shader (meshShader) where available
     bool mesh_shader = false;          // VK_EXT_mesh_shader and meshShader are enabled
     bool mesh_shader_queries = false;  // the meshShaderQueries feature is enabled on the device
@@ -143,6 +145,8 @@ public:
     bool custom_border_color = false;  // VK_EXT_custom_border_color and customBorderColors enabled
     bool custom_border_color_without_format = false;
     bool shader_output_viewport_index = false;  // Vulkan 1.2 shaderOutputViewportIndex enabled
+    bool request_buffer_marker = false;  // set before initialize(): enable VK_AMD_buffer_marker where available
+    bool buffer_marker = false;          // VK_AMD_buffer_marker is enabled
     bool request_null_descriptor = false;  // set before initialize(): enable VK_EXT_robustness2 nullDescriptor
     bool null_descriptor = false;          // VK_EXT_robustness2 and nullDescriptor are enabled
     // VK_EXT_external_memory_host is enabled when non-zero: its minImportedHostPointerAlignment.
@@ -190,6 +194,7 @@ public:
 
     unsigned validation_errors() const { return validation_error_count(); }
     unsigned known_validation_errors() const { return known_validation_error_count(); }
+    bool pipeline_cache_control_enabled() const { return v13_.core && v13_.pipeline_creation_cache_control; }
 
     // presentation: also enable VK_KHR_surface + VK_KHR_win32_surface and VK_KHR_swapchain (Windows only).
     bool create(bool presentation = false) { return initialize(presentation) == DeviceStatus::ready; }
@@ -498,6 +503,7 @@ private:
         enable.multiViewport = features.features.multiViewport;  // d3d12_multi_viewport_test, where available
         enable.geometryShader = features.features.geometryShader;  // d3d12_geometry_test, where available
         enable.dualSrcBlend = features.features.dualSrcBlend;  // d3d12_translated_draw_test --dual-source
+        enable.depthBounds = features.features.depthBounds;  // depth-bounds PSOs (d3d12_mesh_test), where available
         const char* conditional_extension = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
 
         // VK_EXT_host_image_copy where the device has it, for the D3D12 layer's CPU texture copies.
@@ -718,6 +724,10 @@ private:
             return std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0;
         });
         if (conservative_rasterization) device_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+        sample_locations = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME) == 0;
+        });
+        if (sample_locations) device_extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
         if (image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
         if (vertex_attribute_divisor) device_extensions.push_back(divisor_extension);
         if (conditional_rendering) device_extensions.push_back(conditional_extension);
@@ -773,6 +783,10 @@ private:
         if (custom_border_color) device_extensions.push_back(custom_border_color_name);
         if (null_descriptor || robust_index_view) device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
         if (mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        buffer_marker = request_buffer_marker && std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0;
+        });
+        if (buffer_marker) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         device_info.enabledExtensionCount = std::uint32_t(device_extensions.size());
         device_info.ppEnabledExtensionNames = device_extensions.data();
         result = instance_fn<PFN_vkCreateDevice>("vkCreateDevice")(physical, &device_info, nullptr, &device);
