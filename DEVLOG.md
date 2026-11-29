@@ -10,8 +10,8 @@ internals) stay private, and nothing from the game is published.
   we say so.
 - **One change at a time.** Short scripted test runs, each with a one-line result.
 - **New behaviour starts switched off.** Experiments are opt-in until they've proven themselves, so normal runs stay the same.
-- **Other projects are leads, not code.** We read what upstream Leonida and similar projects found, then write our own fix.
-  Nothing is merged automatically.
+- **Other projects are leads first.** We read what upstream Leonida and similar projects found and test it in our own runs.
+  Nothing is merged automatically; on 29 Nov we merged upstream on purpose, after testing it side by side.
 - **Wrong turns stay in the record.** When we misread something, we write down the correction.
 
 ---
@@ -125,3 +125,21 @@ internals) stay private, and nothing from the game is published.
 
 *Grand Theft Auto and all related names are trademarks of their owners. Unofficial fan project, not affiliated with Rockstar
 Games or Take-Two.*
+
+## 2026-11-29: The white screen, and a new runtime
+
+1. **The crashes were memory.** On a 64 GB PC our older runtime used more memory than the PC has while the game loaded, and the
+   crashes and graphics card hangs of the previous days came from that. With one of our own start-up steps turned off, runs went
+   past every point where they used to die.
+2. **A wrong turn.** For a few hours we blamed one heat-haze shader for the graphics card hang; it was only a pause that
+   recovered. We wrote that down and moved on.
+3. **The white screen was the cell.** Two reference videos of the game's opening showed where we were: the long black stretch
+   was the night intro, and the white-out started exactly where the player gets control in Lucia's cell.
+4. **Side by side.** Upstream Leonida's new Direct3D 12 runtime (grown from VIctory) was tested next to ours on the same PC. It
+   played the prologue with a correct picture, through the cell and the corridors to Jason's boat chase. Direct3D 12 is also
+   what the console itself uses, so we moved Banana Theft Auto onto it.
+5. **The stutter.** On that runtime the first minutes ran at a frame every few seconds while the game's shaders were prepared
+   for the graphics card. We added a list of what the game uses in the order it first needs it, and prepare the opening before
+   the window opens and the rest in the background while you play. The next run, which started from a save after Lucia's
+   robbery, had about 6 seconds of waiting in total, against minutes before; a run from the very start is the next check.
+   Each run now records where it started, so a run from a save can't reorder the opening.

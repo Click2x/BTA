@@ -41,6 +41,13 @@ git clone --recursive https://github.com/Click2x/bananatheftauto
 Already have [upstream Leonida](https://github.com/ubiquitarianism/leonida)? Just copy the two files into it. (The
 shader fix below is separate and optional; the menu works without it.)
 
+## Play (Direct3D 12)
+
+Since 29 Nov 2026 the first item is **Play**. It checks your game copy, Rust and the Visual Studio C++ build tools (offering
+to install what's missing, asking first), builds Leonida's Direct3D 12 runtime from this folder (seconds when nothing changed,
+so updates are picked up by themselves) and starts the game with `scripts/play-d3d12.ps1` on the Series S profile (Series X
+on request). The build items below are for the older Vulkan runtime.
+
 ## What it does
 
 | Menu item | What happens |
