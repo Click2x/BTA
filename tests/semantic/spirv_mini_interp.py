@@ -210,6 +210,26 @@ def bits_f32(b):
     return _F32(b & MASK)
 
 
+_HEX_FLOAT = re.compile(r"([+-]?)0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([+-]?\d+)")
+
+
+def f32_literal(tok):
+    """The value of a 32-bit OpConstant %float literal as spirv-as reads it: a decimal, or a hex-float, where exponent
+    +128 is the SPIRV-Tools spelling of an infinity (0x1p+128) or a NaN with its payload (0x1.8p+128, the quiet NaN),
+    as rdna2spirv.float_literal writes them."""
+    m = _HEX_FLOAT.fullmatch(tok)
+    if m is None:
+        return f32(float(tok))
+    sign, ipart, fpart, exp = m.groups()
+    sig = int(ipart + fpart or "0", 16)
+    top = sig.bit_length() - 1
+    if sig and int(exp) - 4 * len(fpart) + top == 128:
+        frac = sig & ((1 << top) - 1)
+        mant = frac << (23 - top) if top <= 23 else frac >> (top - 23)
+        return bits_f32((0x80000000 if sign == "-" else 0) | 0x7F800000 | mant)
+    return f32(float.fromhex(tok))
+
+
 def half_to_float(h):
     # Bit-level f16 -> f32 (sign, exponent, fraction; every result is exact in binary32). struct's '<e' is not
     # used because its NaN result depends on the Python version: before 3.14 it drops the payload and returns
@@ -423,8 +443,6 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
       * OpGroupNonUniformAny / All: the predicate of any / every running lane.
       * OpGroupNonUniformBitwiseOr Reduce: the OR of every running lane's value.
       * OpGroupNonUniformBroadcastFirst: the value of the lowest running lane.
-      * OpGroupNonUniformQuadBroadcast / QuadSwap (Direction 0, 1, 2 = lane ^ 1, ^ 2, ^ 3): the value of the lane
-        of the caller's quad (lanes 4n..4n+3) at that index; undefined when no invocation takes that lane.
 
     With `return_outputs=True`, also return each invocation's Output variables in invocation order.
 
@@ -435,9 +453,7 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
 
     `helpers` names invocations that run the shader but take no part in subgroup operations, as helper lanes a
     driver leaves out: their ballot bit is never set, they count for no vote or reduction, and a shuffle from their
-    lane is undefined. They still receive each operation's result over the others. Quad operations do include them:
-    Vulkan requires a helper that would be active if it were not a helper to be active for derivative and quad
-    group operations ("Helper Invocations").
+    lane is undefined. They still receive each operation's result over the others.
     """
     if out_of_range not in ("raise", "wrap"):
         raise ValueError(f"out_of_range: {out_of_range!r}")
@@ -505,25 +521,30 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
                                               f"{subgroup_size}-wide subgroup")
                     ident %= subgroup_size
                 results.append(group[ident][2] if ident in group else UNDEF)
-            elif kind in ("OpGroupNonUniformQuadBroadcast", "OpGroupNonUniformQuadSwap"):
-                # Helpers take part: Vulkan keeps a helper active for quad operations.
-                quad = {slots[j] % subgroup_size: pending[j] for j in range(invocations)
-                        if slots[j] // subgroup_size == sub}
-                lane = slots[i] % subgroup_size
-                if kind == "OpGroupNonUniformQuadBroadcast":
-                    if not 0 <= ident < 4:
-                        raise UnsupportedConstruct(f"OpGroupNonUniformQuadBroadcast index {ident}")
-                    partner = (lane & ~3) | ident
-                else:
-                    if ident not in (0, 1, 2):
-                        raise UnsupportedConstruct(f"OpGroupNonUniformQuadSwap direction {ident}")
-                    partner = lane ^ (ident + 1)
-                results.append(quad[partner][2] if partner in quad else UNDEF)
+            elif kind in ("OpDPdxFine", "OpDPdyFine"):
+                # SPIR-V 3.32.16: fine screen-quad derivatives over 2x2 quads (lanes 0:(0,0), 1:(1,0), 2:(0,1),
+                # 3:(1,1) within each group of 4 contiguous invocations; helper invocations participate).
+                if invocations % 4 or slots != list(range(invocations)):
+                    raise UnsupportedConstruct(f"{kind} requires complete 2x2 pixel quads (4*n contiguous invocations)")
+                qbase = i & ~3
+                lo_idx, hi_idx = ((qbase + (i & 2), qbase + (i & 2) + 1) if kind == "OpDPdxFine"
+                                  else (qbase + (i & 1), qbase + 2 + (i & 1)))
+                lo_v, hi_v = pending[lo_idx][2], pending[hi_idx][2]
+                diff = lambda h, l: f32(ieee_nan(h - l, h, l))                    # noqa: E731
+                results.append(tuple(diff(h, l) for h, l in zip(hi_v, lo_v)) if isinstance(lo_v, tuple)
+                               else diff(hi_v, lo_v))
             else:
                 raise UnsupportedConstruct(kind)
         for i in range(invocations):
             advance(i, results[i])
     return (memory, invocation_outputs) if return_outputs else memory
+
+
+def run_quad(text, inputs_for, push_constants=None, memory=None, resources=None):
+    """Execute one 2x2 pixel quad (lanes 0:(x,y), 1:(x+1,y), 2:(x,y+1), 3:(x+1,y+1)) and return its four Output dicts."""
+    _, outs = run_workgroup(text, 4, 4, inputs_for=inputs_for, push_constants=push_constants, memory=memory,
+                            return_outputs=True, resources=resources)
+    return outs
 
 
 _TICK = ("tick", None, None, None)
@@ -642,7 +663,7 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
         elif op == "OpConstant":
             k = types.t[a[0]]
             if k[0] == "float":
-                constants[res] = values[res] = f32(float(a[1])) if k[1] == 32 else float(a[1])
+                constants[res] = values[res] = f32_literal(a[1]) if k[1] == 32 else float(a[1])
             elif k[0] == "int":
                 constants[res] = values[res] = int(a[1]) & ((1 << k[1]) - 1)
                 id_type[res] = a[0]
@@ -948,6 +969,20 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             values[res] = val(a[2]) if val(a[1]) else val(a[3])
         elif op == "OpCopyObject":
             values[res] = val(a[1])
+        elif op == "OpBitcast" and a[0] in ptr_types:
+            # A (low, high) pair of 32-bit words bitcast to a PhysicalStorageBuffer pointer (rdna2spirv.lower_addr64,
+            # as GL_EXT_buffer_reference_uvec2): the same address OpConvertUToPtr of the 64-bit value would give.
+            v = val(a[1])
+            vt = types.t.get(id_type.get(a[1]))
+            if not (vt and vt[0] == "vec" and vt[2] == 2 and types.t.get(vt[1], ())[:2] == ("int", 32)):
+                raise UnsupportedConstruct("OpBitcast to a pointer from a type other than a 2-component 32-bit "
+                                           "integer vector")
+            if not (isinstance(v, tuple) and len(v) == 2 and all(isinstance(x, int) and not isinstance(x, bool)
+                                                                 for x in v)):
+                raise UnsupportedConstruct("OpBitcast to a pointer from something other than two 32-bit words")
+            if ptr_types[a[0]][0] != "PhysicalStorageBuffer":
+                raise UnsupportedConstruct("OpBitcast to a pointer that is not PhysicalStorageBuffer")
+            values[res] = pointers[res] = ("psb", (v[0] & MASK) | ((v[1] & MASK) << 32))
         elif op == "OpBitcast":
             k, v = types.t[a[0]], val(a[1])
             source = types.t.get(id_type.get(a[1]))
@@ -1089,11 +1124,6 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
         elif op == "OpGroupNonUniformShuffle":
             if types.t[a[0]][0] != "int" or val(a[1]) != 3:
                 raise UnsupportedConstruct("OpGroupNonUniformShuffle other than a Subgroup-scope integer")
-            values[res] = yield (op, pc - 1, val(a[2]), val(a[3]))
-        elif op in ("OpGroupNonUniformQuadBroadcast", "OpGroupNonUniformQuadSwap"):
-            # <type> <scope> <value> <index | direction>: the value of an invocation of this one's quad (run_workgroup).
-            if types.t[a[0]][0] != "int" or val(a[1]) != 3:
-                raise UnsupportedConstruct(f"{op} other than a Subgroup-scope integer")
             values[res] = yield (op, pc - 1, val(a[2]), val(a[3]))
         elif op == "OpGroupNonUniformBallot":
             # OpGroupNonUniformBallot <uvec4 type> <scope> <bool predicate>
@@ -1240,6 +1270,11 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
         elif op == "OpConvertUToPtr":
             values[res] = ("psb", val(a[1]))
             pointers[res] = values[res]
+        elif op in ("OpDPdxFine", "OpDPdyFine"):
+            v = val(a[1])
+            if not (isinstance(v, float) or (isinstance(v, tuple) and all(isinstance(c, float) for c in v))):
+                raise UnsupportedConstruct(f"{op} on non-float")
+            values[res] = yield (op, pc - 1, v, None)
         elif op == "OpExtInst":
             if len(a) < 3 or a[1] != "%glsl":
                 raise UnsupportedConstruct("extended instruction set")

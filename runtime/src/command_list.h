@@ -1,4 +1,5 @@
 #pragma once
+#include "command_list_epochs.h"
 #include "gpu_label_memory.h"
 
 // The command-list IR (docs/d3d12_vulkan.md section 3.2): what a D3D12 command list records, kept until
@@ -462,6 +463,7 @@ struct Draw {
     std::uint32_t first_instance = 0;
     bool mesh = false;
     std::shared_ptr<const DrawViewports> viewports;  // non-null when >1 viewport or >1 scissor was bound
+    std::array<float, 2> depth_bounds{0, 1};  // OMSetDepthBounds (min, max); used by depth-bounds pipelines only
 };
 
 // Only indirect draws allocate this extra payload. Copies of the IR share both its
@@ -545,8 +547,8 @@ struct UavView {
     std::uint64_t size;          // buffer: bytes in the view
     std::uint32_t element_size;  // buffer: bytes an element (rects count elements), 4 for a raw view
     std::uint32_t mip;           // texture
-    std::uint32_t first_layer;
-    std::uint32_t layer_count;
+    std::uint32_t first_layer;   // 1D/2D array: first slice; 3D volume: FirstWSlice
+    std::uint32_t layer_count;   // 1D/2D array: slice count; 3D volume: WSize
     bool exact_clear_format = false; // newly exposed 1D/3D UAVs: do not clear via a different backing format
 };
 
@@ -575,6 +577,20 @@ struct Predication {
     ResourceId buffer;
     std::uint64_t offset;
     std::uint32_t op;  // d3d12_predication
+};
+
+struct SamplePosition {
+    std::int8_t x, y;
+};
+
+struct SamplePositions {
+    std::uint32_t samples = 0;
+    std::uint32_t pixels = 0;
+    std::array<SamplePosition, 16> positions{};
+
+    static constexpr bool valid_grid(std::uint32_t samples, std::uint32_t pixels) {
+        return (pixels == 1 || pixels == 4) && samples && !(samples & (samples - 1)) && samples <= 16 / pixels;
+    }
 };
 
 // Query heaps are identified like resources, by the COM object's pointer value. A heap's type and size are checked
@@ -704,7 +720,7 @@ struct AccelerationStructurePostbuild {
 
 using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, GlobalBarrier, BufferBarrier,
                              TextureBarrier, ClearRenderTarget, ClearDepthStencil, CopyBuffer, CopyTexture,
-                             CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
+                             CopyResource, ResolveSubresource, Predication, SamplePositions, ClearUnorderedAccess, DiscardResource,
                              WriteImmediate, label::Write, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
                              ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
                              AccelerationStructurePostbuild, IndirectRasterDraw>;
@@ -899,6 +915,8 @@ public:
         return true;
     }
 
+    bool set_sample_positions(const SamplePositions& pattern) { return append(pattern); }
+
     // SetPredication. Turning it off ignores the offset and op, as D3D12 does.
     bool set_predication(const Predication& predication) {
         if (!predication.buffer) return append(Predication{0, 0, 0});
@@ -982,6 +1000,7 @@ public:
         commands_.clear();
         active_.clear();
         closed_ = false;
+        stamp_.restamp();
         return true;
     }
 
@@ -1025,6 +1044,7 @@ private:
     std::vector<Command> commands_;
     std::vector<BeginQuery> active_;  // queries begun and not yet ended
     bool closed_ = false;
+    command_list_epochs::Stamp stamp_;  // when this recording began: a copy the layer retires waits for it
 };
 
 } // namespace leonida

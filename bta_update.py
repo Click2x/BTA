@@ -92,7 +92,7 @@ def scan(root, built=None, do_fetch=True):
     rebuild (build steps whose last build, built = {step: commit hash}, is older than this folder's source), error.
     """
     s = {"kind": "checkout", "current": None, "latest": None, "behind": 0, "ahead": 0, "new_commits": [], "local": [],
-         "branch": None, "steps": [], "rebuild": [], "error": None}
+         "branch": None, "steps": [], "rebuild": [], "error": None, "d3d12": False}
     if git(root, "--version")[0] != 0:
         s["kind"] = "no-git"
         return s
@@ -127,6 +127,8 @@ def scan(root, built=None, do_fetch=True):
             s["new_commits"] = [tuple((ln.split("\x1f") + ["", ""])[:3]) for ln in out.splitlines() if ln]
         paths = changed_paths(root, "HEAD", TRACK)
         s["steps"] = build_steps(paths) if paths is not None else ["shaders", "runtime"]
+        # The Direct3D 12 runtime (d3d12/) is rebuilt by Play itself; the menu only says so.
+        s["d3d12"] = paths is None or any(x.startswith("d3d12/") for x in paths)
     return s
 
 

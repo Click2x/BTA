@@ -4,6 +4,7 @@
 //
 //   xgameruntime_user_test                          the offline user, its handles, gamertag "Player"
 //   xgameruntime_user_test --expect-gamertag TAG    the same, run with LEONIDA_GAMERTAG=TAG
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <io.h>
@@ -64,7 +65,7 @@ struct StderrCapture {
     int saved = -1;
     StderrCapture() {
         char dir[MAX_PATH] = {};
-        GetTempPathA(sizeof(dir), dir);
+        strcpy_s(dir, testfiles::temp_dir().string().c_str());
         GetTempFileNameA(dir, "xur", 0, path);
         std::fflush(stderr);
         saved = _dup(2);
@@ -245,14 +246,11 @@ int main(int argc, char** argv) {
     using IsStore = bool(STDMETHODCALLTYPE*)(void*, XUserHandle);
     check(at<IsStore>(user, 42)(user, h) && at<IsStore>(user, 42)(user, nullptr),
           "XUserIsStoreUser: true, also for a null handle (_In_opt_; always true on console)");
-    // Slot 15 is the older XUserGetGamertag (VIctory xuser.rs, measured on the retail title): the same arguments
-    // and answer as the gamertag interface's slot 3.
-    using OldTag = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, uint32_t, size_t, char*, size_t*);
-    char probe[101] = "untouched";
+    using Unknown = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, size_t, char*, size_t*);
+    char probe[16] = "untouched";
     size_t probe_used = 42;
-    check(at<OldTag>(user, 15)(user, h, 0, sizeof(probe), probe, &probe_used) == S_OK &&
-              std::strcmp(probe, expect_tag) == 0 && probe_used == std::strlen(expect_tag) + 1,
-          "slot 15 (the older XUserGetGamertag slot) gives the gamertag");
+    check(at<Unknown>(user, 15)(user, h, sizeof(probe), probe, &probe_used) == E_NOTIMPL,
+          "slot 15 (no public signature) answers E_NOTIMPL rather than S_OK with nothing written");
 
     // ---- IXUserGamertagImpl: XUserGetGamertag (3) ----
     using GetTag = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, uint32_t, size_t, char*, size_t*);

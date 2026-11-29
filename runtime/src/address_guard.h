@@ -1,265 +1,163 @@
-#pragma once
-// BTA address guard (LEONIDA_ADDRESS_GUARD=1, with shaders translated by rdna2spirv.py
-// --address-guard). Translated shaders reach memory at heap_base + a 48-bit offset; an offset that names no memory
-// (a stale or never-filled pointer in title data) faults the GPU and loses the device. A guarded shader checks each
-// such offset: inside the arena it passes; elsewhere a page table built here says whether a device-addressable buffer
-// backs that 4 KiB page. A refused access goes to a zeroed sink in the arena instead.
+// The address guard's page table (docs/d3d12_vulkan.md, "Address guard"): what the runtime backs around heap_base,
+// for shaders translated with `tools/rdna2spirv.py --address-guard` (LEONIDA_ADDRESS_GUARD=1). Header-only, no
+// Vulkan: the device writes the words this computes into a mapped buffer. tools/address_guard.py is the Python
+// reference of the same format and of the check a guarded access makes.
 //
-// Layout, all relative to heap_base (the arena's device address):
-//   [kHeaderOffset, +32)  header: magic, table offset (u64, two's complement), arena size (u64)
-//   [kSinkOffset, kRegionEnd)  sink: refused accesses read and write here; zeroed before each submission
-// Page table (its own buffer): level 1, 65536 u32 indexed by offset bits 47..32 (0: nothing backed in that 4 GiB,
-// n: level-2 block n - 1); level 2 blocks of 2^20 bits, one per 4 KiB page, at kL1Bytes + (n - 1) * kBlockBytes.
-// The shader side is Gen.guard_function in tools/rdna2spirv.py; the two must agree on these numbers.
-#ifndef NOMINMAX
-#define NOMINMAX  // std::min/std::max in every file that includes this header
-#endif
-#include <windows.h>
-#include <vulkan/vulkan.h>
+// Layout. A header at arena offset kGuardHeader (64 bytes, AddressGuardHeader), then two sinks: refused loads read
+// kGuardZero, refused stores and atomics write kGuardDump, each at the access's offset within its 4 KiB page. The
+// page table is its own buffer; the header holds its address minus heap_base. Table words: kGuardLevel1 level-1
+// words indexed by bits 47..32 of the 48-bit heap offset (one per 4 GiB chunk), naming the chunk's level-2 block;
+// then the blocks, kGuardBlockWords words each, one bit per 4 KiB page (bits 31..12). Block 0 is empty (nothing
+// backed), block 1 full (everything passes: a chunk the table has no room for), blocks 2.. are allocated.
+#pragma once
 
-#include <atomic>
+#include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace leonida::address_guard {
 
-constexpr std::uint64_t kHeaderOffset = 0x70000;
-constexpr std::uint64_t kSinkOffset = 0x71000;
-constexpr std::uint64_t kRegionEnd = 0x80000;
-constexpr std::uint32_t kMagic = 0x47414E42;  // "BNAG"
-constexpr std::uint32_t kL1Entries = 65536;
-constexpr std::uint64_t kL1Bytes = kL1Entries * 4;
-constexpr std::uint64_t kBlockBytes = (1ull << 20) / 8;  // 2^20 pages of 4 KiB, one bit each
-constexpr std::uint32_t kMaxBlocks = 96;
-constexpr std::uint64_t kTableBytes = kL1Bytes + kMaxBlocks * kBlockBytes;
+// Shared with tools/rdna2spirv.py (GUARD_*) and tools/address_guard.py; tests/semantic/test_address_guard.py reads
+// these lines.
+constexpr std::uint64_t kGuardHeader = 0x70000;
+constexpr std::uint64_t kGuardZero = 0x71000;
+constexpr std::uint64_t kGuardDump = 0x78000;
+constexpr std::uint64_t kGuardEnd = 0x80000;
+constexpr std::uint32_t kGuardLevel1 = 1u << 16;
+constexpr std::uint32_t kGuardBlockWords = 1u << 15;
+constexpr char kGuardMagicText[] = "LGUARD01";
+constexpr std::uint64_t kMask48 = (1ull << 48) - 1;
+constexpr std::uint32_t kEmptyBlock = 0, kFullBlock = 1, kFirstBlock = 2;
 
-inline bool enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("LEONIDA_ADDRESS_GUARD");
-        return v && v[0] == '1';
-    }();
-    return on;
+constexpr std::uint64_t magic() {
+    std::uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = v << 8 | std::uint8_t(kGuardMagicText[i]);
+    return v;
 }
 
-// Every buffer created with SHADER_DEVICE_ADDRESS usage, by handle: its size and, once asked, its address.
-struct Registry {
-    std::mutex mutex;
-    std::unordered_map<VkBuffer, std::pair<std::uint64_t, VkDeviceAddress>> buffers;
-    std::atomic<std::uint64_t> version{1};
-    PFN_vkCreateBuffer create = nullptr;
-    PFN_vkDestroyBuffer destroy = nullptr;
-    PFN_vkGetBufferDeviceAddress address = nullptr;
-    // The last destroyed buffers that had an address (diagnostic: naming the shaders' refusals).
-    struct Gone {
-        VkDeviceAddress address = 0;
-        std::uint64_t bytes = 0;
-        unsigned long long at = 0;  // GetTickCount64
-    };
-    Gone gone[4096]{};
-    std::uint64_t gone_next = 0;
+struct AddressGuardHeader {
+    std::uint64_t magic;         // magic(): the shaders check only when it is there
+    std::uint64_t limit;         // the arena's size: an access below it passes without a lookup
+    std::uint64_t table;         // the page table's device address minus heap_base (mod 2^64)
+    std::uint32_t refused;       // the shaders add 1 per refused access
+    std::uint32_t last_module;   // the last refusing module's id: FNV-1a of its file stem (shaders write it; diagnostics)
+    std::uint64_t last_refused;  // the last refused access's heap offset (written by the shaders, not atomically)
+    std::uint8_t pad[24];
 };
+static_assert(sizeof(AddressGuardHeader) == 64);
+static_assert(kGuardHeader + sizeof(AddressGuardHeader) <= kGuardZero && kGuardZero < kGuardDump &&
+              kGuardDump < kGuardEnd);
 
-inline Registry& registry() {
-    static Registry r;
-    return r;
-}
-
-inline VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device, const VkBufferCreateInfo* info,
-                                                     const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
-    Registry& r = registry();
-    const VkResult result = r.create(device, info, callbacks, buffer);
-    if (result == VK_SUCCESS && info && (info->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
-        std::lock_guard lock(r.mutex);
-        r.buffers[*buffer] = {info->size, 0};
-    }
-    return result;
-}
-
-inline VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffer,
-                                                 const VkAllocationCallbacks* callbacks) {
-    Registry& r = registry();
-    {
-        std::lock_guard lock(r.mutex);
-        const auto it = r.buffers.find(buffer);
-        if (it != r.buffers.end()) {
-            if (it->second.second) {
-                r.version.fetch_add(1, std::memory_order_release);
-                r.gone[r.gone_next++ % 4096] = {it->second.second, it->second.first, GetTickCount64()};
-            }
-            r.buffers.erase(it);
-        }
-    }
-    r.destroy(device, buffer, callbacks);
-}
-
-inline VKAPI_ATTR VkDeviceAddress VKAPI_CALL buffer_address(VkDevice device, const VkBufferDeviceAddressInfo* info) {
-    Registry& r = registry();
-    const VkDeviceAddress address = r.address(device, info);
-    if (info) {
-        std::lock_guard lock(r.mutex);
-        const auto it = r.buffers.find(info->buffer);
-        if (it != r.buffers.end() && it->second.second != address) {
-            it->second.second = address;
-            r.version.fetch_add(1, std::memory_order_release);
-        }
-    }
-    return address;
-}
-
-// The latest destroyed buffer that held `address`, if any of the last 4096 did.
-inline bool destroyed_holding(VkDeviceAddress address, Registry::Gone& out) {
-    Registry& r = registry();
-    std::lock_guard lock(r.mutex);
-    bool found = false;
-    for (const Registry::Gone& g : r.gone)
-        if (g.bytes && address >= g.address && address - g.address < g.bytes && (!found || g.at > out.at)) {
-            out = g;
-            found = true;
-        }
-    return found;
-}
-
-// Diagnostic (device-fault reports): which buffer the registry knows at `address`. Writes one line into `out`:
-// a live buffer (its address and size), the latest destroyed one that held it (how long ago), or none.
-inline void describe(VkDeviceAddress address, char* out, std::size_t size) {
-    Registry& r = registry();
-    {
-        std::lock_guard lock(r.mutex);
-        for (const auto& [buffer, info] : r.buffers)
-            if (info.second && address >= info.second && address - info.second < info.first) {
-                std::snprintf(out, size, "in a live buffer at 0x%llx (%llu bytes, offset 0x%llx)",
-                              (unsigned long long)info.second, (unsigned long long)info.first,
-                              (unsigned long long)(address - info.second));
-                return;
-            }
-    }
-    Registry::Gone gone{};
-    if (destroyed_holding(address, gone)) {
-        std::snprintf(out, size, "in a buffer DESTROYED %llu ms before this report (at 0x%llx, %llu bytes)",
-                      (unsigned long long)(GetTickCount64() - gone.at), (unsigned long long)gone.address,
-                      (unsigned long long)gone.bytes);
-        return;
-    }
-    // The nearest live buffers below and above, to tell a gap from an overrun.
-    VkDeviceAddress below = 0, below_end = 0, above = ~0ull;
-    {
-        std::lock_guard lock(r.mutex);
-        for (const auto& [buffer, info] : r.buffers) {
-            if (!info.second) continue;
-            if (info.second <= address && info.second > below) {
-                below = info.second;
-                below_end = info.second + info.first;
-            }
-            if (info.second > address && info.second < above) above = info.second;
-        }
-    }
-    std::snprintf(out, size, "in no known buffer (nearest below ends at 0x%llx, %lld bytes before; next starts at 0x%llx)",
-                  (unsigned long long)below_end, (long long)(address - below_end), (unsigned long long)above);
-}
-
-// Called by VulkanDeviceFunctions::load: routes buffer creation, destruction and address queries through the registry.
-inline void wrap(PFN_vkCreateBuffer& create, PFN_vkDestroyBuffer& destroy, PFN_vkGetBufferDeviceAddress& address) {
-    if (!enabled() || !create || !destroy || !address) return;
-    Registry& r = registry();
-    {
-        std::lock_guard lock(r.mutex);
-        if (!r.create) {
-            r.create = create;
-            r.destroy = destroy;
-            r.address = address;
-        }
-    }
-    if (create == r.create) create = &create_buffer;
-    if (destroy == r.destroy) destroy = &destroy_buffer;
-    if (address == r.address) address = &buffer_address;
-}
-
-// The CPU side of the page table: built from the registry, then the words that changed are written to the GPU copy.
-class Table {
+// The table's contents and the words that changed. Blocks are given to chunks for good: a chunk that loses its last
+// backing keeps its (now empty) block, so a submission still in flight never reads a block that came to mean
+// another chunk. When the blocks run out, a new chunk gets the full block (logged by the caller through
+// overflowed()): its accesses then pass unchecked, as without the guard.
+class AddressGuardTable {
 public:
-    // Rebuilds from every registered buffer outside [heap_base, heap_base + arena_size). Returns false when nothing
-    // changed since the last build.
-    bool rebuild(VkDeviceAddress heap_base, std::uint64_t arena_size) {
-        Registry& r = registry();
-        const std::uint64_t version = r.version.load(std::memory_order_acquire);
-        if (version == built_version_ && heap_base == heap_base_) return false;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;  // [offset, end) relative to heap_base
-        {
-            std::lock_guard lock(r.mutex);
-            ranges.reserve(r.buffers.size());
-            for (const auto& [buffer, info] : r.buffers)
-                if (info.second && info.first) ranges.push_back({info.second - heap_base, info.first});
-        }
-        std::vector<std::uint32_t> l1(kL1Entries, 0);
-        std::vector<std::uint32_t> blocks;
-        std::uint32_t used = 0;
-        overflow_ = false;
-        for (const auto& [offset, bytes] : ranges) {
-            if (bytes > (16ull << 30)) continue;  // past 16 GiB is not a buffer the shaders read
-            const std::uint64_t start = offset & ((1ull << 48) - 1);
-            if (start < arena_size && start + bytes <= arena_size) continue;  // the arena passes on its own
-            for (std::uint64_t page = start >> 12, last = ((start + bytes - 1) & ((1ull << 48) - 1)) >> 12;
-                 page <= last; ++page) {
-                const std::uint32_t chunk = std::uint32_t(page >> 20) & 0xFFFF;
-                if (!l1[chunk]) {
-                    if (used == kMaxBlocks) {
-                        overflow_ = true;
-                        break;
-                    }
-                    l1[chunk] = ++used;
-                    blocks.resize(std::size_t(used) * (kBlockBytes / 4), 0);
-                }
-                const std::uint64_t bit = page & ((1u << 20) - 1);
-                blocks[std::size_t(l1[chunk] - 1) * (kBlockBytes / 4) + std::size_t(bit >> 5)] |= 1u << (bit & 31);
+    explicit AddressGuardTable(std::uint32_t blocks = 62) : blocks_(blocks) {
+        words_.assign(word_count(), 0);
+        std::fill_n(words_.begin() + kGuardLevel1 + std::size_t(kFullBlock) * kGuardBlockWords, kGuardBlockWords,
+                    0xFFFFFFFFu);
+    }
+
+    std::size_t word_count() const { return kGuardLevel1 + std::size_t(kFirstBlock + blocks_) * kGuardBlockWords; }
+    std::size_t bytes() const { return word_count() * sizeof(std::uint32_t); }
+    // The whole table, for the first upload.
+    const std::vector<std::uint32_t>& words() const { return words_; }
+    std::uint32_t blocks_used() const { return used_; }
+    std::uint32_t overflowed() const { return overflowed_; }
+
+    // Make the table say exactly `spans` (heap offset [start, end), 48-bit; a span may wrap through 2^48 for a
+    // negative offset). A page any byte of a span touches is backed: the GPU maps memory in whole pages. Each word
+    // that changes is passed to `write(index, value)`, level-2 words before level-1 ones, so a reader that sees a
+    // chunk's new block also sees its bits. Returns the number of words written.
+    template <class Write>
+    std::size_t assign(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, Write&& write) {
+        next_.assign(std::size_t(used_) * kGuardBlockWords, 0);
+        std::vector<std::uint32_t> level1(words_.begin(), words_.begin() + kGuardLevel1);
+        for (const auto& [start, end] : spans) {
+            if (end == start) continue;
+            const std::uint64_t first = (start & kMask48) >> 12;
+            const std::uint64_t last = ((end - 1) & kMask48) >> 12;
+            if (first <= last) {
+                mark(level1, first, last);
+            } else {  // wraps through 2^48: two runs
+                mark(level1, first, (kMask48 >> 12));
+                mark(level1, 0, last);
             }
         }
-        l1_ = std::move(l1);
-        blocks_ = std::move(blocks);
-        built_version_ = version;
-        heap_base_ = heap_base;
-        return true;
-    }
-
-    // Writes what changed into the mapped table: level 2 first, so a level-1 entry never points at an unwritten block.
-    void upload(std::uint8_t* mapped) {
-        auto* gpu_l1 = reinterpret_cast<std::uint32_t*>(mapped);
-        auto* gpu_blocks = reinterpret_cast<std::uint32_t*>(mapped + kL1Bytes);
-        if (shadow_blocks_.size() < blocks_.size()) shadow_blocks_.resize(blocks_.size(), 0);
-        for (std::size_t i = 0; i < shadow_blocks_.size(); ++i) {
-            const std::uint32_t v = i < blocks_.size() ? blocks_[i] : 0;
-            if (shadow_blocks_[i] != v) gpu_blocks[i] = shadow_blocks_[i] = v;
+        std::size_t written = 0;
+        const std::size_t base = kGuardLevel1 + std::size_t(kFirstBlock) * kGuardBlockWords;
+        for (std::size_t i = 0; i < next_.size(); ++i) {
+            if (words_[base + i] == next_[i]) continue;
+            words_[base + i] = next_[i];
+            write(base + i, next_[i]);
+            ++written;
         }
-        std::atomic_thread_fence(std::memory_order_release);
-        if (shadow_l1_.empty()) shadow_l1_.assign(kL1Entries, 0);
-        for (std::uint32_t i = 0; i < kL1Entries; ++i)
-            if (shadow_l1_[i] != l1_[i]) gpu_l1[i] = shadow_l1_[i] = l1_[i];
+        for (std::uint32_t i = 0; i < kGuardLevel1; ++i) {
+            if (words_[i] == level1[i]) continue;
+            words_[i] = level1[i];
+            write(std::size_t(i), level1[i]);
+            ++written;
+        }
+        return written;
     }
 
-    bool overflowed() const { return overflow_; }
-    std::size_t blocks_used() const { return blocks_.size() / (kBlockBytes / 4); }
+    // The table's bit for the page of heap offset `offset`.
+    bool page_backed(std::uint64_t offset) const {
+        offset &= kMask48;
+        const std::uint32_t block = words_[(offset >> 32) & (kGuardLevel1 - 1)];
+        const std::uint64_t page = (offset >> 12) & 0xFFFFF;
+        return (words_[kGuardLevel1 + std::size_t(block) * kGuardBlockWords + (page >> 5)] >> (page & 31)) & 1;
+    }
+
+    // What a guarded access of `extent` bytes at heap offset `offset` does (the shaders' %guard_fn): passes when
+    // its first and last byte are below `limit` or on backed pages. `offset` is sign-extended from 48 bits.
+    bool passes(std::uint64_t offset, std::uint64_t extent, std::uint64_t limit) const {
+        if (offset & (1ull << 47)) offset |= ~kMask48;
+        else offset &= kMask48;
+        const std::uint64_t end = offset + extent - 1;
+        if (offset < limit && end < limit) return true;
+        return page_backed(offset) && page_backed(end);
+    }
 
 private:
-    std::vector<std::uint32_t> l1_, blocks_, shadow_l1_, shadow_blocks_;
-    std::uint64_t built_version_ = 0;
-    VkDeviceAddress heap_base_ = 0;
-    bool overflow_ = false;
-};
+    // Set the bits of pages [first, last] (48-bit page numbers), giving their chunks blocks as needed.
+    void mark(std::vector<std::uint32_t>& level1, std::uint64_t first, std::uint64_t last) {
+        for (std::uint64_t chunk = first >> 20; chunk <= last >> 20; ++chunk) {
+            std::uint32_t& block = level1[chunk];
+            if (block == kEmptyBlock) {
+                if (used_ < blocks_) {
+                    block = kFirstBlock + used_++;
+                    next_.resize(std::size_t(used_) * kGuardBlockWords, 0);
+                } else {
+                    block = kFullBlock;
+                    ++overflowed_;
+                }
+            }
+            if (block < kFirstBlock) continue;
+            std::uint32_t* bits = next_.data() + std::size_t(block - kFirstBlock) * kGuardBlockWords;
+            const std::uint64_t lo = std::max(first, chunk << 20) & 0xFFFFF;
+            const std::uint64_t hi = std::min(last, (chunk << 20) | 0xFFFFF) & 0xFFFFF;
+            for (std::uint64_t page = lo; page <= hi;) {
+                if (!(page & 31) && page + 31 <= hi) {
+                    bits[page >> 5] = 0xFFFFFFFFu;
+                    page += 32;
+                } else {
+                    bits[page >> 5] |= 1u << (page & 31);
+                    ++page;
+                }
+            }
+        }
+    }
 
-// The header the shaders read, written into the arena's mapped memory (magic last).
-inline void write_header(std::uint8_t* arena_mapped, std::uint64_t table_offset, std::uint64_t arena_size) {
-    auto* h = reinterpret_cast<volatile std::uint32_t*>(arena_mapped + kHeaderOffset);
-    h[2] = std::uint32_t(table_offset);
-    h[3] = std::uint32_t(table_offset >> 32);
-    h[4] = std::uint32_t(arena_size);
-    h[5] = std::uint32_t(arena_size >> 32);
-    std::atomic_thread_fence(std::memory_order_release);
-    h[0] = kMagic;
-}
+    std::uint32_t blocks_;
+    std::uint32_t used_ = 0;
+    std::uint32_t overflowed_ = 0;
+    std::vector<std::uint32_t> words_;  // what the GPU's copy holds
+    std::vector<std::uint32_t> next_;   // the allocated blocks being built by assign()
+};
 
 }  // namespace leonida::address_guard

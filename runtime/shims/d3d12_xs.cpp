@@ -7,21 +7,11 @@
 // back into the blob (d3d12_xs_rootsig.h).
 // D3D12XboxCreateDevice returns an Xbox-ABI proxy (d3d12_xs_device.h) over the PC device; only the measured slots
 // are overridden, the rest follow the PC vtable.
-#if __has_include("bta_build_id.h")
-#include "bta_build_id.h"
-#else
-#define BTA_BUILD_ID_W L"dev"
-#endif
 #include <windows.h>
 #include <d3d12.h>
 
-#include "../src/loading_progress.h"
 #include <atomic>
-#include <chrono>
-#include <cwchar>
 #include <cstdint>
-#include <memory>
-#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,10 +23,6 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "d3d12_xs_rootsig.h"
-#include "startup_trace.h"
-#ifdef LEONIDA_VULKAN_DEVICE
-#include "xbox_present.h"  // pulls in the Vulkan headers, which only the Vulkan-device targets have
-#endif
 #include "shims.h"
 
 namespace {
@@ -134,162 +120,6 @@ HRESULT WINAPI create_root_signature_deserializer(const void* data, SIZE_T size,
     return fn(data, size, iid, out);
 }
 
-#ifdef LEONIDA_VULKAN_DEVICE
-// BTA window dressing, on by default with the presenter (LEONIDA_BANANA_FRAME=0 turns it off): the
-// window's border and caption are painted banana yellow (DWM attributes, Windows 11; older Windows ignores them),
-// and the caption shows bananas, the project's name and a frame counter: PresentX calls that were shown, per second,
-// refreshed twice a second. dwmapi.dll is loaded at run time so the build needs no new library.
-static void start_banana_frame(HWND window, rt::d3d12::XboxPresentation* xbox) {
-    char flag[8] = {};
-    if (GetEnvironmentVariableA("LEONIDA_BANANA_FRAME", flag, sizeof flag) > 0 && flag[0] == '0') return;
-    std::thread([window, xbox] {
-        using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        static HMODULE dwm = LoadLibraryExA("dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto set = dwm ? reinterpret_cast<SetAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
-        if (set) {
-            const COLORREF border = RGB(0xFF, 0xD6, 0x00), caption = RGB(0xFF, 0xE1, 0x4D), text = RGB(0x3B, 0x22, 0x00);
-            set(window, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof border);
-            set(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
-            set(window, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof text);
-        }
-        std::uint64_t last = xbox->presents();
-        auto then = std::chrono::steady_clock::now();
-        leonida::loading::Phase phase;
-        while (IsWindow(window)) {
-            Sleep(500);
-            const std::uint64_t now_presents = xbox->presents();
-            const auto now = std::chrono::steady_clock::now();
-            const double seconds = std::chrono::duration<double>(now - then).count();
-            const double fps = seconds > 0 ? double(now_presents - last) / seconds : 0.0;
-            last = now_presents;
-            then = now;
-            wchar_t title[160];
-            const double loading = leonida::loading::enabled() ? phase.progress() : -1.0;
-            if (loading >= 0)
-                std::swprintf(title, std::size(title),
-                              L"\U0001F34C BTA \U0001F34C   %.1f fps   loading shaders %d%%   build " BTA_BUILD_ID_W,
-                              fps, int(loading * 100));
-            else
-                std::swprintf(title, std::size(title),
-                              L"\U0001F34C BTA \U0001F34C   %.1f fps   build " BTA_BUILD_ID_W, fps);
-            // The title's window class is ANSI, so SetWindowTextW would pass through its window procedure as ANSI and the
-            // bananas would become "??". DefWindowProcW stores the caption as Unicode without going through it.
-            DefWindowProcW(window, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
-            RedrawWindow(window, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
-        }
-    }).detach();
-    std::fprintf(stderr, "[rt] present: banana frame and fps counter on the window (LEONIDA_BANANA_FRAME=0 turns it off)\n");
-}
-
-// Experiment, off by default (LEONIDA_XS_WINDOW=1): the title presents with PresentX, a queue method, and nothing in
-// --run created a window or attached a presenter, so every call was answered E_NOTIMPL and no picture could appear.
-// Open a window on a thread of its own (a window needs the message loop of the thread that made it), build the
-// Vulkan presenter on it, and attach rt::d3d12::XboxPresentation to the device proxy, as xbox_present_test does. The
-// console queue's PresentX is slot 32 on the newer layout (30 on the older one); the variable moves it unless it is
-// already set. The presenter lives for the rest of the process.
-static void open_window_and_attach_presentation(ID3D12Device* vulkan, IUnknown* proxy) {
-    char flag[8] = {};
-    if (GetEnvironmentVariableA("LEONIDA_XS_WINDOW", flag, sizeof flag) == 0 || flag[0] == '0') return;
-    char slot[8] = {};
-    if (GetEnvironmentVariableA("LEONIDA_XS_PRESENT_X_SLOT", slot, sizeof slot) == 0)
-        SetEnvironmentVariableA("LEONIDA_XS_PRESENT_X_SLOT", "32");
-
-    if (flag[0] == 't' || flag[0] == 'T') {
-        // LEONIDA_XS_WINDOW=title: the title makes a window of its own (measured: class "sgaWindowClass", caption
-        // "Americas", in this process), so present into that one instead of opening a second window. It does not exist
-        // yet when the device is created, so a helper thread looks for it (up to a minute), then builds the presenter
-        // and attaches it; PresentX calls made before that are answered E_NOTIMPL, as without a presenter.
-        vulkan->AddRef();  // the helper thread uses the device after this function has returned
-        IUnknown* attach_to = proxy;
-        std::thread([vulkan, attach_to] {
-            struct Find {
-                DWORD pid;
-                HWND found;
-            } find{GetCurrentProcessId(), nullptr};
-            HWND target = nullptr;
-            for (int i = 0; i < 600 && !target; ++i) {   // 600 x 100 ms
-                find.found = nullptr;
-                EnumWindows(
-                    [](HWND hwnd, LPARAM l) -> BOOL {
-                        auto* f = reinterpret_cast<Find*>(l);
-                        DWORD pid = 0;
-                        GetWindowThreadProcessId(hwnd, &pid);
-                        wchar_t cls[64] = {};
-                        GetClassNameW(hwnd, cls, 63);
-                        if (pid == f->pid && IsWindowVisible(hwnd) && std::wcscmp(cls, L"sgaWindowClass") == 0) {
-                            f->found = hwnd;
-                            return FALSE;
-                        }
-                        return TRUE;
-                    },
-                    reinterpret_cast<LPARAM>(&find));
-                target = find.found;
-                if (!target) Sleep(100);
-            }
-            if (!target) {
-                std::fprintf(stderr, "[rt] present: no title window (class sgaWindowClass) appeared within a minute\n");
-                vulkan->Release();
-                return;
-            }
-            auto presenter = rt::d3d12::create_window_presenter(vulkan, target);
-            if (!presenter) {
-                std::fprintf(stderr, "[rt] present: no Vulkan window presenter for the title's window\n");
-                vulkan->Release();
-                return;
-            }
-            auto* xbox = new rt::d3d12::XboxPresentation(std::move(presenter));
-            const bool attached = rt::d3d12::attach_xbox_presentation(attach_to, xbox);
-            if (attached) start_banana_frame(target, xbox);
-            std::fprintf(stderr, "[rt] present: presenter %s on the title's own window %p (experiment)\n",
-                         attached ? "attached" : "created but not attached", static_cast<void*>(target));
-            vulkan->Release();
-        }).detach();
-        return;
-    }
-
-    struct WindowState {
-        HWND hwnd = nullptr;
-        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    };
-    auto* state = new WindowState;  // shared with the thread below; never freed (process lifetime)
-    std::thread([state] {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = DefWindowProcW;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"LeonidaTitleWindow";
-        wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-        RegisterClassW(&wc);
-        RECT frame{0, 0, 1280, 720};
-        AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
-        state->hwnd = CreateWindowExW(0, wc.lpszClassName, L"Leonida (experiment: PresentX window)", WS_OVERLAPPEDWINDOW,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top,
-                                      nullptr, nullptr, wc.hInstance, nullptr);
-        if (state->hwnd) ShowWindow(state->hwnd, SW_SHOWNORMAL);
-        SetEvent(state->ready);
-        MSG msg;
-        while (state->hwnd && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }).detach();
-    if (WaitForSingleObject(state->ready, 10000) != WAIT_OBJECT_0 || !state->hwnd) {
-        std::fprintf(stderr, "[rt] present: the experiment window could not be created\n");
-        return;
-    }
-    auto presenter = rt::d3d12::create_window_presenter(vulkan, state->hwnd);
-    if (!presenter) {
-        std::fprintf(stderr, "[rt] present: no Vulkan window presenter for the experiment window\n");
-        return;
-    }
-    auto* xbox = new rt::d3d12::XboxPresentation(std::move(presenter));
-    const bool attached = rt::d3d12::attach_xbox_presentation(proxy, xbox);
-    if (attached) start_banana_frame(state->hwnd, xbox);
-    std::fprintf(stderr, "[rt] present: window and presenter %s (experiment; PresentX slot %s)\n",
-                 attached ? "attached" : "created but not attached",
-                 slot[0] ? slot : "32");
-}
-#endif
-
 HRESULT WINAPI create_versioned_root_signature_deserializer(const void* data, SIZE_T size, REFIID iid, void** out) {
     static auto fn = reinterpret_cast<VersionedDeserializerFn>(host("D3D12CreateVersionedRootSignatureDeserializer"));
     if (!fn) return E_NOTIMPL;
@@ -324,8 +154,6 @@ HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, cons
     if (!out) return result(method, E_POINTER);
     *out = nullptr;
     if (!riid) return result(method, E_POINTER);
-
-    rt::startup_trace::start_stack_dumper_from_env();   // LEONIDA_STACKS=30,90: every thread's stack at those seconds
 
     const bool tracing = rt::d3d12_trace::enabled();
     if (!tracing)
@@ -392,7 +220,6 @@ HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, cons
             return result(method, vhr);
         }
         rt::d3d12::set_device_outer(vulkan, static_cast<IUnknown*>(*out));
-        open_window_and_attach_presentation(vulkan, static_cast<IUnknown*>(*out));
         if (!tracing)
             std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice -> proxy %p (Vulkan device %p)\n", *out,
                          static_cast<void*>(vulkan));
