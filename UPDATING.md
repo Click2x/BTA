@@ -24,6 +24,21 @@ From now on you don't need the command window. Just open the menu and press **U 
 5. If the update needs a rebuild, press **Y** and it rebuilds only what changed.
 6. Close the menu and open `Leonida.bat` again so you're running the newest menu.
 
+## Updating to the 29 Nov build (the Direct3D 12 runtime)
+
+This is a big one: the game now plays on Leonida's Direct3D 12 runtime instead of the older Vulkan one.
+
+1. Update as usual (**U**, then **Y**). It's a large update (thousands of upstream changes), but it's still only code.
+2. When the menu offers to **rebuild the shaders and runtime** afterwards, press **N**. That rebuild is for the older Vulkan
+   runtime, which you no longer need.
+3. Close the menu and open `Leonida.bat` again.
+4. Choose **Play** (the first item). If Rust or the Visual Studio C++ build tools are missing, it offers to install them
+   (asking first).
+5. The first start builds the runtime and translates the game's shaders (about 10 minutes). After that, a start takes a minute
+   or two, and **Play** rebuilds the runtime by itself after future updates.
+
+In the game: **F1** = settings, **F3** = the numbers panel. Your old Vulkan build and its files are left as they are.
+
 ## Updating to the 28 Nov build
 
 - **A runtime rebuild only, no shader work.** The menu rebuilds the runtime after the update (a few minutes). Your
@@ -44,7 +59,7 @@ Every build has an id like `2026.11.27-c246593c9` (the date and the commit). You
 git clone --recursive https://github.com/Click2x/BTA
 ```
 
-Then double-click `Leonida.bat`. Python 3.12 or newer is needed; the menu offers everything else.
+Then double-click `Leonida.bat` and choose **Play**. Python 3.12 or newer is needed; the menu offers everything else.
 
 ## Downloaded as a ZIP?
 

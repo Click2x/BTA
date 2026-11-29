@@ -1599,8 +1599,11 @@ def screen_play(st):
     series_x = yesno("Use the Series X profile (sharper, much slower) instead of Series S", st.get("d3d12_series_x", False))
     st["d3d12_series_x"] = series_x
     save(st)
+    new_game = yesno("Are you starting a new game from the very beginning (not continuing a save)", False)
     env = os.environ.copy()
     env["PATH"] = os.path.dirname(cargo) + os.pathsep + env.get("PATH", "")
+    # Where the run starts: only a run from the beginning sets the order shaders are prepared in (the opening first).
+    env["LEONIDA_RUN_START"] = "new" if new_game else "save"
     ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     note("Building the runtime (seconds when it is up to date) ...")
     try:

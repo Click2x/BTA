@@ -7,6 +7,20 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 29 Nov 2026: Through the prologue
+
+<p align="center"><img src="docs/updates/2026-11-29-update-card.png" width="80%" alt="Through the prologue: the cell, the corridors, the hero's boat chase"></p>
+
+- ✅ BTA now plays on Leonida's new Direct3D 12 runtime
+- ✅ The prologue plays: the heroine's cell, Yolanda, the guard, the corridors, leaving the prison
+- ✅ Reached the hero's daylight boat chase
+- ✅ Night intro lit, and the white-out in the cell is gone; faces fixed (from upstream Leonida)
+- ✅ Shaders now prepared ahead in the background (first test from a save went smoothly; a run from the very start is next)
+- 🔧 Updating: see [UPDATING.md](UPDATING.md) (say **No** to the old rebuild, then choose **Play**)
+- 🔧 Working on now: a crash during the boat chase, then speed (about 10 fps now, goal 30)
+
+---
+
 ## 28 Nov 2026: Game time fixed at low frame rates
 
 - ✅ Game time now follows real time at low frame rates, so the world no longer crawls in slow motion
