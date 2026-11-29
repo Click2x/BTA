@@ -83,7 +83,12 @@ param(
     [switch]$Capture,
     [hashtable]$More = @{},
     [uint32]$WindowsBarMB,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # BTA staged prebuild: the first N pipelines earlier runs drew with, in the order the title first asked for
+    # them, are made before the title starts; the rest in a background process beside it (below-normal priority,
+    # -WarmJobs processes). 0: every one before the start, as before.
+    [int]$WarmFirst = 1200,
+    [int]$WarmJobs = 4
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -667,7 +672,8 @@ if (-not $NoPrecompile) {
         $dxCache = Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'
         $dxBefore = @{}
         Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | ForEach-Object { $dxBefore[$_.Name] = $_.LastWriteTimeUtc }
-        & $leonida warm --used | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        $warmArgs = @('warm', '--used'); if ($WarmFirst -gt 0) { $warmArgs += @('--first', "$WarmFirst") }
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
             ForEach-Object { Write-Host "  $_" }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
                 $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
@@ -681,6 +687,16 @@ if (-not $NoPrecompile) {
         if ($null -eq $logWas) { Remove-Item Env:LEONIDA_LOG -ErrorAction SilentlyContinue } else { $env:LEONIDA_LOG = $logWas }
         Pop-Location
     }
+}
+# BTA staged prebuild: what the opening did not need is made beside the title, at below-normal priority (the
+# warm's own processes inherit it), so the next places' pipelines are in the driver's cache before they are drawn.
+if (-not $NoPrecompile -and $WarmFirst -gt 0 -and -not $DryRun) {
+    $warmLog = Join-Path $env:LOCALAPPDATA "Leonida\logs\warm-$(Get-Date -Format 'MMdd-HHmmss').log"
+    New-Item -ItemType Directory -Force (Split-Path $warmLog) | Out-Null
+    $bg = Start-Process -FilePath $leonida -ArgumentList @('warm', '--used', '--jobs', "$WarmJobs") -WorkingDirectory $root `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput $warmLog
+    try { $bg.PriorityClass = 'BelowNormal' } catch {}
+    Write-Host "Making the rest of the known pipelines beside the game ($WarmJobs processes, log: $warmLog)"
 }
 $stamp = Get-Date -Format 'MMdd-HHmmss'
 if ($Capture) {
