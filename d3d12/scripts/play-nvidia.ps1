@@ -86,8 +86,11 @@ param(
     [switch]$DryRun,
     # BTA staged prebuild: the first N pipelines earlier runs drew with, in the order the title first asked for
     # them, are made before the title starts; the rest in a background process beside it (below-normal priority,
-    # -WarmJobs processes). 0: every one before the start, as before.
-    [int]$WarmFirst = 1200,
+    # -WarmJobs processes). 0: every one before the start, as before. 4000 covers what a new game first asks for from
+    # the boot through the prologue and the robbery's chase (about 3,100 on 2026-11-29): with 1200, the credits, the
+    # yard and the cell were still being made beside the game and their draws were skipped until then (characters
+    # appearing late in the yard's pan). Pipelines once made are marked done and skipped at later starts.
+    [int]$WarmFirst = 4000,
     [int]$WarmJobs = 4
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
