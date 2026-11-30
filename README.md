@@ -16,7 +16,7 @@ our own additions (shaders prepared ahead in the background while you play). It 
 > **Status (2026-11-29): the prologue plays.** On the author's PC (RTX 3090, Series S profile) the game runs on Leonida's
 > Direct3D 12 runtime: the night intro, the opening credits, Lucia's prison cell, the cellmate, the guard and the corridors,
 > leaving the prison, and Jason's daylight boat chase. Faces, lighting and interiors draw properly; the white-out of the older
-> runtime is gone. It runs at about 10 fps once its shaders are ready. Shaders the game used before are now prepared ahead
+> runtime is gone. It runs at about 15 to 19 fps once its shaders are ready (9 to 11 in the chases). Shaders the game used before are now prepared ahead
 > (everything from the boot to the prologue before the window opens, the rest in the background). From a new game the
 > intro now plays without stutter: 2 seconds of waiting in its first 12 minutes, against 5 minutes on a first start.
 
@@ -24,7 +24,8 @@ our own additions (shaders prepared ahead in the background while you play). It 
 
 - **Crashes in the chases.** Found: a new texture copy-back step crashed the graphics card in action scenes; it's off
   by default now, and the same save then played through the shootout for half an hour. A proper fix is next.
-- **Speed.** About 10 fps now; the frame is held back by the work before each frame, not the graphics card. The goal is 30.
+- **Speed.** About 15 to 19 fps in calm scenes, 9 to 11 in the chases. Both the graphics card and the work before
+  each frame are busy most of the time, so both have to get faster. The goal is 30.
 - **Small picture faults.** Speckles on skin in some scenes, and blocky patches on some printed clothing.
 
 ### What to expect next
@@ -162,6 +163,39 @@ tools when they're missing). The first start builds the runtime and translates t
 take a minute or two.
 To get the latest version later, choose **Update** in the menu (step by step: **[UPDATING.md](UPDATING.md)**). A copy downloaded as a ZIP can't update itself; clone it
 with git once, as above.
+
+## What it uses on your PC
+
+Measured on 2026-11-29 on the author's PC while playing (Jason's boat ride, the Series S profile: 1280x720 rendered,
+stretched to the screen):
+
+| | Author's PC: Core i7-12700K (12 cores, 20 threads), 64 GB RAM, RTX 3090 24 GB |
+|---|---|
+| Frame rate | 15 to 19 fps in calm scenes, 9 to 11 in the chases |
+| CPU | about half of it: 10 of 20 threads busy |
+| RAM | 25 GB in use, 32 GB reserved by the game (the graphics driver's share included) |
+| Graphics card | busy about 92% of the time; 13.5 GB of video memory |
+| Disk | the game files (about 210 GB as dumped); our shader cache 1.4 GB; the graphics driver's own shader cache up to 20 GB, so set NVIDIA's *Shader Cache Size* to *Unlimited* |
+| Start-up | a minute or two once the shaders are ready. The first start after an install or update builds the runtime and prepares the shaders on every CPU core; it hasn't been timed on a clean install yet |
+
+Leonida's maintainer measures a smaller PC (Ryzen 5 7600X, RTX 4060 Ti 16 GB, 32 GB RAM) at 16 to 18 fps in the open
+world with the Series X profile (*Where it stands* in the upstream README below).
+
+### What to expect on other PCs
+
+Estimates from the two PCs above, not measurements. If you run it on something else, tell us what you get.
+
+| Your PC | What to expect |
+|---|---|
+| **RTX 3090, 4070 Ti Super, 4080 or faster (16 GB+ video memory), 8+ core CPU, 64 GB RAM** | about what the author sees, 15 to 19 fps; more with a faster card |
+| **RTX 4060 Ti 16 GB or 4070 class, 6 to 8 cores, 32 GB RAM** | plays: Leonida's maintainer gets 16 to 18 fps. With 32 GB, close other programs; the first start's shader preparation is the tightest moment |
+| **10 to 12 GB of video memory (RTX 3080, 4070)** | should start, but the game wants about 13.5 GB, so expect it to spill into system memory: slower, more stutter |
+| **8 GB of video memory, or 16 GB of RAM** | not expected to run well enough to play |
+| **AMD or Intel graphics** | untested here; our launch scripts are tuned for NVIDIA. Leonida itself supports AMD cards with shader model 6.6 and mesh shaders |
+| **A hard drive instead of an SSD** | expect long loads and stutter as the world streams in |
+
+What the runtime needs in any case (Windows 10 or 11 x64, AVX2, a Direct3D 12 card with shader model 6.6 and mesh
+shaders) is under *What you need* below.
 
 ## Credits
 
