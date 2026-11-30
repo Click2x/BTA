@@ -17,8 +17,8 @@ our own additions (shaders prepared ahead in the background while you play). It 
 > Direct3D 12 runtime: the night intro, the opening credits, Lucia's prison cell, the cellmate, the guard and the corridors,
 > leaving the prison, and Jason's daylight boat chase. Faces, lighting and interiors draw properly; the white-out of the older
 > runtime is gone. It runs at about 10 fps once its shaders are ready. Shaders the game used before are now prepared ahead
-> (the opening before the window opens, the rest in the background) to remove the long stutter of the first minutes: the
-> first test, from a save, waited about 6 seconds in total; a run from the very start is the next check.
+> (everything from the boot to the prologue before the window opens, the rest in the background). From a new game the
+> intro now plays without stutter: 2 seconds of waiting in its first 12 minutes, against 5 minutes on a first start.
 
 ### What we're working on now
 
@@ -120,7 +120,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 | ✅ | Moved to Leonida's Direct3D 12 runtime: lit night intro, no white-out | done 2026-11-29 |
 | ✅ | **The prologue plays**: the cell, the cellmate, the corridors, leaving the prison | done 2026-11-29 |
 | ✅ | Jason's daylight boat chase reached | done 2026-11-29 |
-| ✅ | Shaders prepared ahead in the background (first test from a save: about 6 s of waiting) | done 2026-11-29 |
+| ✅ | Shaders prepared ahead: the whole intro plays without stutter (2 s of waiting in 12 minutes) | done 2026-11-29 |
 | ✅ | The boat chase and the shootout without a crash | done 2026-11-29 |
 | ⬜ | Further into the story | next |
 | ⬜ | 30 fps | later |

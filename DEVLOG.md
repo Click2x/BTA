@@ -147,3 +147,8 @@ Games or Take-Two.*
    robbery, the boat chase, the shootout after it). A run with the debug layer crashed inside one new upstream step,
    which copies textures back into the game's memory. With that step off, the same save played through the shootout for
    29 minutes without a crash, so it's off by default until it's fixed properly.
+7. **The whole opening, ahead.** A run from a brand-new game recorded what the opening needs in order (about 3,100
+   pipelines up to the robbery's chase). Preparing only the first 1,200 before the window opened still left the
+   credits, the yard and the cell to the background, and characters appeared late in the yard's pan. Preparing the
+   first 4,000 fixed it: from a new game, 2 seconds of waiting in the first 12 minutes, against 5 minutes on a first
+   start.
