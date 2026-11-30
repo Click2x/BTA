@@ -22,7 +22,8 @@ our own additions (shaders prepared ahead in the background while you play). It 
 
 ### What we're working on now
 
-- **A crash during the boat chase.** The graphics card stops partway through it; finding out why is next.
+- **Crashes in the chases.** Found: a new texture copy-back step crashed the graphics card in action scenes; it's off
+  by default now, and the same save then played through the shootout for half an hour. A proper fix is next.
 - **Speed.** About 10 fps now; the frame is held back by the work before each frame, not the graphics card. The goal is 30.
 - **Small picture faults.** Speckles on skin in some scenes, and blocky patches on some printed clothing.
 
@@ -120,7 +121,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 | ✅ | **The prologue plays**: the cell, the cellmate, the corridors, leaving the prison | done 2026-11-29 |
 | ✅ | Jason's daylight boat chase reached | done 2026-11-29 |
 | ✅ | Shaders prepared ahead in the background (first test from a save: about 6 s of waiting) | done 2026-11-29 |
-| 🔧 | The boat chase without a crash | in progress |
+| ✅ | The boat chase and the shootout without a crash | done 2026-11-29 |
 | ⬜ | Further into the story | next |
 | ⬜ | 30 fps | later |
 | ⬜ | Audio | later |

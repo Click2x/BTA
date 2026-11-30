@@ -143,3 +143,7 @@ Games or Take-Two.*
    the window opens and the rest in the background while you play. The next run, which started from a save after Lucia's
    robbery, had about 6 seconds of waiting in total, against minutes before; a run from the very start is the next check.
    Each run now records where it started, so a run from a save can't reorder the opening.
+6. **The chase crashes.** Three runs in a row lost the graphics card in action scenes (the police chase after Lucia's
+   robbery, the boat chase, the shootout after it). A run with the debug layer crashed inside one new upstream step,
+   which copies textures back into the game's memory. With that step off, the same save played through the shootout for
+   29 minutes without a crash, so it's off by default until it's fixed properly.
