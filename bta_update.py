@@ -36,7 +36,8 @@ def git(root, *args, timeout=120):
 
 
 def is_checkout(root):
-    return os.path.isdir(os.path.join(root, ".git")) and git(root, "rev-parse", "--git-dir")[0] == 0
+    # `.git` is a folder in a clone and a file in a worktree (`git worktree add`); either is a checkout.
+    return os.path.exists(os.path.join(root, ".git")) and git(root, "rev-parse", "--git-dir")[0] == 0
 
 
 def commit_info(root, ref="HEAD"):
