@@ -7,6 +7,19 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 30 Nov 2026: All the way to the safe house
+
+<p align="center"><img src="docs/updates/2026-11-30-update-card.png" width="80%" alt="All the way to the safe house: through the shootout and the plane"></p>
+
+- ✅ Played on through the shootout and the plane to the safe house
+- ✅ 95 minutes of play with no crashes
+- ✅ Frame rate up: 18 to 21 fps on the boat ride (was about 10)
+- ✅ Every shader the game is known to use is now prepared ahead of time
+- ✅ README: what it uses on your PC, and what to expect on other PCs
+- 🔧 Working on now: memory use on long trips across the map, a crash in the heavy chase scenes, then speed and picture fixes
+
+---
+
 ## 29 Nov 2026: Through the prologue
 
 <p align="center"><img src="docs/updates/2026-11-29-update-card.png" width="80%" alt="Through the prologue: the cell, the corridors, Jason's boat chase"></p>
