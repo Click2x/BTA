@@ -211,16 +211,35 @@ def main():
     ap.add_argument("--log", action="store_true", help="the game writes its log too (play-d3d12.ps1 -Log)")
     ap.add_argument("--no-build", action="store_true", help="skip the runtime build step")
     ap.add_argument("--play-args", default="", help="more arguments for scripts/play-d3d12.ps1, as PowerShell text")
+    start = ap.add_mutually_exclusive_group()
+    start.add_argument("--checkpoint", help="start from this checkpoint of the save library (bta_saves.py list)")
+    start.add_argument("--new-game", action="store_true", help="start the story from the beginning (saves set aside)")
     a = ap.parse_args()
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)  # `python -I` leaves the script's own folder out
+    import bta_saves
+    # The saves as they are now go into the library first (the last 10 are kept), then the start point is set.
+    try:
+        if os.path.isdir(bta_saves.saves_dir()) and not (a.checkpoint or a.new_game):  # those two copy them first themselves
+            bta_saves.snapshot("before play", auto=True)
+        if a.checkpoint:
+            bta_saves.restore(a.checkpoint)
+        elif a.new_game:
+            bta_saves.new_game()
+    except (OSError, RuntimeError) as e:
+        print("saves: not done:", e)
+        return 1
 
     # BTA's own folder, apart from other Leonida-based builds' logs (2026-12-01).
     logs = os.path.join(os.environ.get("LOCALAPPDATA", ROOT), "BananaTheftAuto", "logs")
     os.makedirs(logs, exist_ok=True)
     log = open(os.path.join(logs, "bta-play-%s.log" % time.strftime("%m%d-%H%M%S")), "w", encoding="utf-8", newline="\n")
     env = os.environ.copy()
+    if a.new_game:  # only a run from the beginning sets the order shaders are prepared in
+        env["LEONIDA_RUN_START"] = "new"
+    elif a.checkpoint:
+        env.setdefault("LEONIDA_RUN_START", "save: " + a.checkpoint)
     try:  # the build id the game window's title shows, as the menu shows it ("2026.11.29-88d982e1f")
-        if ROOT not in sys.path:
-            sys.path.insert(0, ROOT)  # `python -I` leaves the script's own folder out
         import bta_update
         env.setdefault("LEONIDA_BUILD_ID", bta_update.build_id(ROOT))
     except Exception:
