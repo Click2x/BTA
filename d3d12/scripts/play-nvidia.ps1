@@ -230,6 +230,11 @@ $settings = @{
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
+    # BTA: copies into textures the title fills are not put back into title memory (LEONIDA_COPY_BACK=0). With it on,
+    # the device was removed in the chases after the heroine's robbery and after the boat ride, three runs in a row (one
+    # with the debug layer, which itself crashed inside the copy-back at a list's Close); off, the same save played
+    # through the shootout for 29 minutes without a crash (2026-11-29). -More @{LEONIDA_COPY_BACK='1'} turns it on.
+    LEONIDA_COPY_BACK = '0'
     # Leonida: reflections no brighter than half the room's light (ambient.rs, after CS_UpdateHistory). Without rays
     # every glossy texel holds the sky of its missed ray: eyes glowed white and wooden floors indoors had an oily white
     # sheen with dark streaks. With 0.5 they are wood and eyes again, and outdoors the water and sky look the same
