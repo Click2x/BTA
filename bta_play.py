@@ -1,0 +1,241 @@
+"""Banana Theft Auto: starts the game on the Direct3D 12 runtime with a progress window.
+
+    python -I bta_play.py --game <folder with game_scarlett_master.exe> [--series-x] [--log] [--no-build]
+                          [--play-args "<more PowerShell arguments for scripts/play-d3d12.ps1>"]
+
+A window opens at once and follows what happens before the game's own window appears: building the runtime
+(d3d12/scripts/build-nvidia.ps1: seconds when it is up to date), checking the game's shaders, preparing the opening's
+shaders for this graphics card, starting the game. It closes when the game's window is on screen and stays open with
+the message when something fails. Everything the scripts print goes to this console and to a log
+(%LOCALAPPDATA%\\Leonida\\logs\\bta-play-<time>.log). Standard library only (tkinter).
+
+The scripts mark their steps with lines of their own: `@@stage <id> <text>`, `@@shaders <done>` and
+`@@pipelines <done> <total>`; the human lines beside them are read too.
+"""
+import argparse
+import ctypes
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SHADERS_TOTAL = 25675  # the shader archive's programs that translate (2026-11-29); only the bar's scale
+BANNER = os.path.join(ROOT, "docs", "banana", "progress_banner.png")
+BG, PANEL, YELLOW, PINK, TEXT, DIM = "#1a1524", "#241d33", "#ffd23f", "#ff5caa", "#ececf0", "#a0a0aa"
+
+STAGES = {
+    "build": "Building the runtime",
+    "shaders": "Checking the game's shaders",
+    "pipelines": "Preparing the opening's shaders for your graphics card",
+    "starting": "Starting the game",
+}
+
+
+def game_window_up():
+    """Whether the game's own window is on screen (its title starts with "Americas | Leonida")."""
+    if os.name != "nt":
+        return False
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        n = u.GetWindowTextLengthW(h)
+        if n and u.IsWindowVisible(h):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(h, buf, n + 1)
+            if buf.value.startswith("Americas | Leonida"):
+                found.append(h)
+                return False
+        return True
+
+    u.EnumWindows(cb, 0)
+    return bool(found)
+
+
+class Progress:
+    """What the window shows; filled by the reader thread through a queue."""
+
+    def __init__(self):
+        self.stage = "build"
+        self.text = STAGES["build"]
+        self.done = None
+        self.total = None
+        self.started = time.time()
+        self.stage_started = time.time()
+        self.error = None
+        self.last_line = ""
+
+
+def read_line(line, pr):
+    """Updates `pr` from one line of the scripts' output."""
+    line = line.strip()
+    if not line:
+        return
+    pr.last_line = line
+    m = re.match(r"@@stage (\S+) (.*)", line)
+    if m:
+        pr.stage, pr.text = m.group(1), m.group(2)
+        pr.done = pr.total = None
+        pr.stage_started = time.time()
+        return
+    m = re.match(r"@@shaders (\d+)", line)
+    if m:
+        pr.done, pr.total = int(m.group(1)), SHADERS_TOTAL
+        return
+    m = re.match(r"@@pipelines (\d+) (\d+)", line)
+    if m:
+        pr.done, pr.total = int(m.group(1)), int(m.group(2))
+        return
+    m = re.search(r"(\d+) to make", line)
+    if m and pr.stage == "pipelines":
+        pr.done, pr.total = 0, int(m.group(1))
+        return
+    if line.startswith("Compiling ") or line.startswith("   Compiling "):
+        pr.text = STAGES["build"] + ": " + line.split()[1]
+    if (re.search(r"(?i)\berror\b|\bfailed\b|No build and no cargo", line)
+            and not line.lstrip().startswith(("warning", "Compiling"))):
+        pr.error = pr.error or line
+
+
+def run(cmds, env, log, q):
+    """Runs the commands one after the other, passing each output line to the queue and the log."""
+    for cmd in cmds:
+        try:
+            p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding="utf-8", errors="replace", bufsize=1)
+        except OSError as e:
+            q.put(("fail", str(e)))
+            return
+        for line in p.stdout:
+            sys.stdout.write(line)
+            log.write(line)
+            log.flush()
+            q.put(("line", line))
+        code = p.wait()
+        if code != 0:
+            q.put(("fail", "stopped with code %d" % code))
+            return
+    q.put(("end", None))
+
+
+def window(q, pr):
+    root = tk.Tk()
+    root.title("Banana Theft Auto")
+    root.configure(bg=BG)
+    root.resizable(False, False)
+    try:
+        img = tk.PhotoImage(file=BANNER)
+        tk.Label(root, image=img, bg=BG, bd=0).pack()
+        root._img = img
+    except tk.TclError:
+        tk.Label(root, text="BANANA THEFT AUTO", font=("Segoe UI Black", 26), fg=YELLOW, bg=BG).pack(pady=16)
+    tk.Frame(root, height=4, bg=YELLOW).pack(fill="x")
+    body = tk.Frame(root, bg=PANEL, padx=28, pady=20)
+    body.pack(fill="both")
+    stage = tk.Label(body, font=("Segoe UI Semibold", 15), fg=TEXT, bg=PANEL, anchor="w", width=56)
+    stage.pack(fill="x")
+    bar = tk.Canvas(body, height=22, bg="#3a3150", highlightthickness=0, width=660)
+    bar.pack(fill="x", pady=(12, 6))
+    detail = tk.Label(body, font=("Segoe UI", 11), fg=DIM, bg=PANEL, anchor="w")
+    detail.pack(fill="x")
+    note = tk.Label(body, font=("Segoe UI", 10), fg=DIM, bg=PANEL, anchor="w", justify="left", wraplength=660,
+                    text="The first start after an update prepares more; later starts take a minute or two.")
+    note.pack(fill="x", pady=(10, 0))
+    state = {"end": False, "closing_at": None, "pulse": 0}
+
+    def tick():
+        while True:
+            try:
+                kind, value = q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "line":
+                read_line(value, pr)
+            elif kind == "fail":
+                pr.error = pr.error or value
+            elif kind == "end":
+                state["end"] = True
+        w = bar.winfo_width() or 660
+        bar.delete("all")
+        if pr.error:
+            stage.config(text="Something went wrong", fg=PINK)
+            detail.config(text=pr.error[:110])
+            note.config(text="The full output is in this console and in the log. Close this window when done.")
+            bar.create_rectangle(0, 0, w, 22, fill=PINK, width=0)
+        else:
+            stage.config(text=pr.text)
+            elapsed = time.time() - pr.stage_started
+            if pr.total:
+                frac = min(1.0, (pr.done or 0) / max(1, pr.total))
+                bar.create_rectangle(0, 0, int(w * frac), 22, fill=YELLOW, width=0)
+                eta = ""
+                if pr.done and frac < 1 and elapsed > 5:
+                    left = elapsed / frac * (1 - frac)
+                    eta = "   about %d:%02d left" % (left // 60, left % 60)
+                detail.config(text="%s of %s%s" % (format(pr.done or 0, ","), format(pr.total, ","), eta))
+            else:
+                state["pulse"] = (state["pulse"] + 12) % (w + 160)
+                x = state["pulse"] - 160
+                bar.create_rectangle(max(0, x), 0, min(w, x + 160), 22, fill=YELLOW, width=0)
+                detail.config(text="%d:%02d" % (elapsed // 60, elapsed % 60))
+            if game_window_up():
+                if state["closing_at"] is None:
+                    state["closing_at"] = time.time() + 2
+                    stage.config(text="The game is on screen. Have fun!")
+            if state["closing_at"] and time.time() >= state["closing_at"]:
+                root.destroy()
+                return
+            if state["end"] and not pr.error and state["closing_at"] is None:
+                root.destroy()
+                return
+        root.after(150, tick)
+
+    root.after(150, tick)
+    root.mainloop()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--game", required=True, help="the folder with game_scarlett_master.exe")
+    ap.add_argument("--series-x", action="store_true", help="the Series X profile (sharper, much slower)")
+    ap.add_argument("--log", action="store_true", help="the game writes its log too (play-d3d12.ps1 -Log)")
+    ap.add_argument("--no-build", action="store_true", help="skip the runtime build step")
+    ap.add_argument("--play-args", default="", help="more arguments for scripts/play-d3d12.ps1, as PowerShell text")
+    a = ap.parse_args()
+
+    logs = os.path.join(os.environ.get("LOCALAPPDATA", ROOT), "Leonida", "logs")
+    os.makedirs(logs, exist_ok=True)
+    log = open(os.path.join(logs, "bta-play-%s.log" % time.strftime("%m%d-%H%M%S")), "w", encoding="utf-8", newline="\n")
+    env = os.environ.copy()
+    cargo_bin = os.path.join(os.path.expanduser("~"), ".cargo", "bin")
+    if os.path.isdir(cargo_bin):
+        env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
+    ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass"]
+    cmds = []
+    if not a.no_build:
+        cmds.append(ps + ["-Command", "Write-Host '@@stage build Building the runtime'; & '%s'" %
+                          os.path.join(ROOT, "d3d12", "scripts", "build-nvidia.ps1")])
+    game = a.game.replace("'", "''")
+    play = "& '%s' -Game '%s' %s %s %s" % (os.path.join(ROOT, "scripts", "play-d3d12.ps1"), game,
+                                            "-SeriesX" if a.series_x else "-SeriesS", "-Log" if a.log else "", a.play_args)
+    cmds.append(ps + ["-Command", play])
+
+    q = queue.Queue()
+    pr = Progress()
+    worker = threading.Thread(target=run, args=(cmds, env, log, q), daemon=True)
+    worker.start()
+    window(q, pr)
+    worker.join()  # the game runs on; this console shows its output until it ends
+    log.close()
+    return 1 if pr.error else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

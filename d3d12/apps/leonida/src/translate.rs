@@ -429,6 +429,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     if n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
+                                    // BTA: a machine line for the launch progress window (bta_play.py).
+                                    if n.is_multiple_of(250) {
+                                        println!("@@shaders {n}");
+                                    }
                                 }
                                 Err(why) => {
                                     let mut failed = lock(&failed);

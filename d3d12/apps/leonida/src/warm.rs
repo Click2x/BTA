@@ -112,6 +112,10 @@ pub fn run(
                             if count % 1000 == 0 {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
+                            // BTA: a machine line for the launch progress window (bta_play.py).
+                            if count % 10 == 0 || count == all.len() {
+                                println!("@@pipelines {count} {}", all.len());
+                            }
                             drop(state);
                             if there || done_all {
                                 let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
