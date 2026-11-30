@@ -671,7 +671,8 @@ if (-not $NoPrecompile) {
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
-        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
+        Write-Host '@@stage shaders Checking the game''s shaders'
+        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate|^@@' } |
             ForEach-Object { Write-Host "  $_" }
         Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
@@ -682,7 +683,8 @@ if (-not $NoPrecompile) {
         $dxBefore = @{}
         Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | ForEach-Object { $dxBefore[$_.Name] = $_.LastWriteTimeUtc }
         $warmArgs = @('warm', '--used'); if ($WarmFirst -gt 0) { $warmArgs += @('--first', "$WarmFirst") }
-        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        Write-Host '@@stage pipelines Preparing the opening''s shaders for your graphics card'
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|^@@' } |
             ForEach-Object { Write-Host "  $_" }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
                 $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
@@ -706,6 +708,7 @@ if (-not $NoPrecompile -and $WarmFirst -gt 0 -and -not $DryRun) {
         -WindowStyle Hidden -PassThru -RedirectStandardOutput $warmLog
     try { $bg.PriorityClass = 'BelowNormal' } catch {}
     Write-Host "Making the rest of the known pipelines beside the game ($WarmJobs processes, log: $warmLog)"
+    Write-Host '@@stage starting Starting the game'
 }
 $stamp = Get-Date -Format 'MMdd-HHmmss'
 if ($Capture) {

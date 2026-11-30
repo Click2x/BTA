@@ -1604,18 +1604,9 @@ def screen_play(st):
     env["PATH"] = os.path.dirname(cargo) + os.pathsep + env.get("PATH", "")
     # Where the run starts: only a run from the beginning sets the order shaders are prepared in (the opening first).
     env["LEONIDA_RUN_START"] = "new" if new_game else "save"
-    ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
-    note("Building the runtime (seconds when it is up to date) ...")
-    try:
-        code = subprocess.call(ps + [os.path.join(ROOT, "d3d12", "scripts", "build-nvidia.ps1")], env=env, cwd=ROOT)
-    except KeyboardInterrupt:
-        code = 130
-    if code != 0:
-        line("bad", "The build stopped with code %s." % code, "read the message above it")
-        pause()
-        return
-    note("Starting the game. This window shows its progress; closing the game brings you back here.")
-    cmd = ps + [os.path.join(ROOT, "scripts", "play-d3d12.ps1"), "-Game", game, "-Log", "-SeriesX" if series_x else "-SeriesS"]
+    note("A progress window opens while the runtime is built and the shaders are prepared; it closes when the game "
+         "is on screen. Closing the game brings you back here.")
+    cmd = [sys.executable, "-I", os.path.join(ROOT, "bta_play.py"), "--game", game, "--log"] + (["--series-x"] if series_x else [])
     try:
         code = subprocess.call(cmd, env=env, cwd=ROOT)
     except KeyboardInterrupt:
