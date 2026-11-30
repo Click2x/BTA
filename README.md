@@ -36,8 +36,8 @@ our own additions (shaders prepared ahead in the background while you play). It 
 How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updates: **[ANNOUNCEMENTS.md](ANNOUNCEMENTS.md)**. Tools we use: **[TOOLS.md](TOOLS.md)**.
 
 <p align="center">
-<img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, controller, menus, loading screens and the first world picture done; cleaning up the picture now; 30 fps ahead">
-<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: 8.5 of 30 fps on the menus, 28 percent">
+<img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, menus, loading screens, the world picture, a clean picture and the playable prologue done; further and faster now; 30 fps ahead">
+<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 15 of 30 fps in the prologue, 50 percent">
 </p>
 
 <p align="center">
@@ -128,11 +128,12 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 
 ### Compared with other projects
 
-<p align="center"><img src="docs/banana/compare.svg" width="100%" alt="How far the GTA VI PC projects have got, on PortWatch's milestone ladder: Banana Theft Auto has reached In the world, the furthest of the static recompilation projects; 12 compatibility-layer projects report Playable."></p>
+<p align="center"><img src="docs/banana/compare.svg" width="100%" alt="How far the GTA VI PC projects have got, on PortWatch&#39;s milestone ladder: Banana Theft Auto, now on Leonida&#39;s Direct3D 12 runtime, has reached Playable (the prologue); 12 compatibility-layer projects also report Playable"></p>
 
 Stages come from [PortWatch](https://github.com/4lwayz/portwatch-vi) ([gta6port.app](https://gta6port.app/)), where each
 project's own developers report how far they've got. PortWatch doesn't list Banana Theft Auto, so we placed it using
-PortWatch's published milestone rules.
+PortWatch's published milestone rules. Since 29 Nov it plays on Leonida's Direct3D 12 runtime, a compatibility layer like
+the projects in the lower group.
 
 ## For helpers
 

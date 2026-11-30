@@ -12605,6 +12605,13 @@ impl Meter {
         } else {
             format!(" | Leonida {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
         };
+        // BTA: the build that runs, for reports (`LEONIDA_BUILD_ID`, set by bta_play.py: "2026.11.29-88d982e1f").
+        static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let build = BUILD.get_or_init(|| match std::env::var("LEONIDA_BUILD_ID") {
+            Ok(id) if !id.trim().is_empty() => format!(" | Banana Theft Auto {}", id.trim()),
+            _ => " | Banana Theft Auto".to_owned(),
+        });
+        let text = text + build;
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
