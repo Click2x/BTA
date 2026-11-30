@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="496" viewBox="0 0 900 496" role="img" aria-label="Chart: on PortWatch&#x27;s milestone ladder, BTA has reached In the world, the furthest of the static recompilation projects; 12 compatibility-layer projects report Playable. Data 27 Nov 2026.">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="496" viewBox="0 0 900 496" role="img" aria-label="Chart: on PortWatch&#x27;s milestone ladder, BTA, now on Leonida&#x27;s Direct3D 12 runtime, has reached Playable (the prologue, 29 Nov 2026); the static recompilation projects report up to Main menu and 12 compatibility-layer projects report Playable (data 27 Nov 2026).">
 <defs><linearGradient id="c-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b0638"/><stop offset="1" stop-color="#3a0f5e"/></linearGradient></defs>
 <rect width="900" height="496" rx="18" fill="url(#c-bg)"/>
 <text x="40" y="44" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="22" letter-spacing="2" fill="#ffe14d">HOW FAR THE the title PC PROJECTS HAVE GOT</text>
@@ -22,10 +22,10 @@
 <line x1="770.0" y1="132" x2="770.0" y2="268" stroke="#5a3a80" stroke-width="1" stroke-dasharray="3 4"/>
 <line x1="770.0" y1="296" x2="770.0" y2="398" stroke="#5a3a80" stroke-width="1" stroke-dasharray="3 4"/>
 <text x="770.0" y="96" text-anchor="middle" font-size="12" fill="#bba6d9">Playable</text>
-<text x="40" y="118" font-size="13" font-weight="700" letter-spacing="1.5" fill="#ffe14d">STATIC RECOMPILATION (BTA&#x27;S APPROACH)</text>
+<text x="40" y="118" font-size="13" font-weight="700" letter-spacing="1.5" fill="#ffe14d">BTA, AND THE STATIC RECOMPILATION PROJECTS</text>
 <text x="236" y="154.0" text-anchor="end" font-size="15" font-weight="700" fill="#fff6d6">BTA *</text>
-<rect x="250" y="141.0" width="416.0" height="16" rx="4" fill="#ffe14d"><title>BTA *: In the world</title></rect>
-<text x="674.0" y="154.0" font-size="13" font-weight="700" fill="#fff6d6">In the world</text>
+<rect x="250" y="141.0" width="520.0" height="16" rx="4" fill="#ffe14d"><title>BTA *: Playable (the prologue)</title></rect>
+<text x="778.0" y="154.0" font-size="13" font-weight="700" fill="#fff6d6">Playable</text>
 <text x="236" y="188.0" text-anchor="end" font-size="15" font-weight="400" fill="#d9c6f0">Xbox2Windows</text>
 <rect x="250" y="175.0" width="260.0" height="16" rx="4" fill="#8d6bb8"><title>Xbox2Windows: First frame → Main menu</title></rect>
 <text x="518.0" y="188.0" font-size="13" font-weight="400" fill="#bba6d9">First frame → Main menu</text>
@@ -47,7 +47,7 @@
 <text x="570.0" y="386.0" font-size="13" font-weight="400" fill="#bba6d9">Main menu</text>
 <text x="40" y="414" font-size="12" fill="#bba6d9">Milestones and other projects: PortWatch (gta6port.app, github.com/4lwayz/portwatch-vi), data 27 Nov 2026.</text>
 <text x="40" y="432" font-size="12" fill="#bba6d9">Each project&#x27;s stage is what its own developers report; nobody has tested them all on one PC.</text>
-<text x="40" y="450" font-size="12" fill="#bba6d9">* BTA isn&#x27;t listed by PortWatch. We placed it with PortWatch&#x27;s published milestone rules.</text>
+<text x="40" y="450" font-size="12" fill="#bba6d9">* BTA isn&#x27;t listed by PortWatch; placed with its published rules. Since 29 Nov it runs on Leonida&#x27;s Direct3D 12 runtime (a compatibility layer).</text>
 <text x="40" y="468" font-size="12" fill="#bba6d9">Unofficial fan project. Not affiliated with the publisher or the publisher.</text>
 </g>
 </svg>

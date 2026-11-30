@@ -214,6 +214,11 @@ def main():
     os.makedirs(logs, exist_ok=True)
     log = open(os.path.join(logs, "bta-play-%s.log" % time.strftime("%m%d-%H%M%S")), "w", encoding="utf-8", newline="\n")
     env = os.environ.copy()
+    try:  # the build id the game window's title shows, as the menu shows it ("2026.11.29-88d982e1f")
+        import bta_update
+        env.setdefault("LEONIDA_BUILD_ID", bta_update.build_id(ROOT))
+    except Exception:
+        pass
     cargo_bin = os.path.join(os.path.expanduser("~"), ".cargo", "bin")
     if os.path.isdir(cargo_bin):
         env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
