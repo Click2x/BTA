@@ -215,6 +215,8 @@ def main():
     log = open(os.path.join(logs, "bta-play-%s.log" % time.strftime("%m%d-%H%M%S")), "w", encoding="utf-8", newline="\n")
     env = os.environ.copy()
     try:  # the build id the game window's title shows, as the menu shows it ("2026.11.29-88d982e1f")
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)  # `python -I` leaves the script's own folder out
         import bta_update
         env.setdefault("LEONIDA_BUILD_ID", bta_update.build_id(ROOT))
     except Exception:
