@@ -1538,7 +1538,8 @@ def help_screen():
 
 
 HOME = [[("p", "Play", "Direct3D 12: builds what it needs, then starts the game"),
-         ("u", "Update", "new version, or after a power cut or crash")],
+         ("u", "Update", "new version, or after a power cut or crash"),
+         ("v", "Saves", "checkpoints to start test runs from")],
         [("1", "Build the Vulkan port", "the older runtime: your game, then build"), ("s", "Shaders only", "Vulkan port"),
          ("r", "Run the Vulkan port", "start the built port and log it")],
         [("2", "Check this PC", "hardware, drives, tools"), ("3", "Find my game copy", "I look for it for you")],
@@ -1641,16 +1642,22 @@ def screen_play(st):
     series_x = yesno("Use the Series X profile (sharper, much slower) instead of Series S", st.get("d3d12_series_x", False))
     st["d3d12_series_x"] = series_x
     save(st)
-    new_game = yesno("Are you starting a new game from the very beginning (not continuing a save)", False)
+    start = pick_start()
+    if start is None:
+        return
     env = os.environ.copy()
     env["PATH"] = os.path.dirname(cargo) + os.pathsep + env.get("PATH", "")
     # Where the run starts: only a run from the beginning sets the order shaders are prepared in (the opening first).
-    env["LEONIDA_RUN_START"] = "new" if new_game else "save"
+    env["LEONIDA_RUN_START"] = "new" if start == ("new",) else "save"
     note("A progress window opens while the runtime is built and the shaders are prepared; it closes when the game "
          "is on screen. Closing the game brings you back here.")
     # No --log: the progress window keeps everything the run prints in its own log, and the runtime's full log
     # gathers statistics every second that hold a frame back (BTA, 2026-12-01).
     cmd = [sys.executable, "-I", os.path.join(ROOT, "bta_play.py"), "--game", game] + (["--series-x"] if series_x else [])
+    if start == ("new",):
+        cmd.append("--new-game")
+    elif start[0] == "checkpoint":
+        cmd += ["--checkpoint", start[1]]
     try:
         code = subprocess.call(cmd, env=env, cwd=ROOT)
     except KeyboardInterrupt:
@@ -1660,6 +1667,76 @@ def screen_play(st):
         line("warn", "The game stopped with code %s." % code, "read the message above it")
     note(r"Logs: %LOCALAPPDATA%\BananaTheftAuto\logs (the newest bta-play-... file). Share only summary lines, never game files.")
     pause()
+
+
+def _saves():
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    import bta_saves
+    return bta_saves
+
+
+def pick_start():
+    """Where Play starts: ("continue",), ("new",) or ("checkpoint", name); None to go back. Every start first copies
+    the current saves into the library."""
+    lib = [(n, i) for n, i in _saves().checkpoints() if not i.get("auto")]
+    items = [("c", "Continue", "your latest save"), ("n", "New game", "the story from the beginning")]
+    if lib:
+        items.append(("k", "From a checkpoint", "%d in your library" % len(lib)))
+    items.append(("b", "Back", ""))
+    k = choose(items, "c", "Start from")
+    if k == "c":
+        return ("continue",)
+    if k == "n":
+        return ("new",)
+    if k == "k":
+        return pick_checkpoint(lib)
+    return None
+
+
+def pick_checkpoint(lib):
+    rows = [(str(i + 1) if i < 9 else chr(ord("a") + i - 9), shorten(i_name.rsplit("-", 2)[0], 40),
+             "story saved " + info.get("story_saved", "?").replace("T", " ")) for i, (i_name, info) in enumerate(lib[:30])]
+    rows.append(("b", "Back", ""))
+    k = choose(rows, rows[0][0], "Start from which checkpoint")
+    for key, (name, _info) in zip((r[0] for r in rows), lib):
+        if key == k:
+            return ("checkpoint", name)
+    return None
+
+
+def screen_saves(st):
+    heading("Saves and checkpoints")
+    note("A checkpoint is a copy of the game's own saves at a story point, so a test can start there again. The menu only "
+         "copies saves; it never changes what is inside them. Every restore or new game first copies your current saves "
+         "into the library (auto-...).")
+    bs = _saves()
+    while True:
+        lib = bs.checkpoints()
+        p()
+        for name, info in lib[:12]:
+            line("ok" if not info.get("auto") else "info", shorten(name, 52), "story saved " + info.get("story_saved", "?").replace("T", " "))
+        if not lib:
+            note("The library is empty.")
+        k = choose([("s", "Save the current saves as a checkpoint", "the game must be closed"),
+                    ("r", "Make a checkpoint the current saves", ""), ("n", "Set up a new game", "profile and settings stay"),
+                    ("b", "Back", "")], "s", "Saves")
+        try:
+            if k == "s":
+                name = ask("Name for this checkpoint (e.g. after the robbery)", "checkpoint")
+                line("ok", "Saved as", bs.snapshot(name))
+            elif k == "r":
+                picked = pick_checkpoint([(n, i) for n, i in lib])
+                if picked:
+                    bs.restore(picked[1])
+                    line("ok", "The next start continues from", picked[1])
+            elif k == "n":
+                bs.new_game()
+                line("ok", "The next start begins a new game", "your saves are in the library")
+            else:
+                return
+        except (OSError, RuntimeError) as e:
+            line("bad", "Not done:", str(e))
 
 
 # BTA: what GitHub says about this build, for the Update item ([`check_updates`]; None while it is being asked).
@@ -1711,6 +1788,8 @@ def home():
         try:
             if k == "p":
                 screen_play(st)
+            elif k == "v":
+                screen_saves(st)
             elif k == "1":
                 install_flow(st)
             elif k == "s":
