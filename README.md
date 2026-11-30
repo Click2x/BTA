@@ -38,7 +38,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 
 <p align="center">
 <img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, menus, loading screens, the world picture, a clean picture and the playable prologue done; further and faster now; 30 fps ahead">
-<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 15 of 30 fps in the prologue, 50 percent">
+<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 20 of 30 fps on the boat ride, 65 percent">
 </p>
 
 <p align="center">
