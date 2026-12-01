@@ -520,6 +520,11 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
         # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
         # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
         if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
+        # BTA (2026-12-01): with FSR 3 frame generation the title renders 15 frames a second and 30 are shown, evenly
+        # paced (its own game step stops at 1/15 s). Measured with PresentMon on the boat ride, RTX 3090, Series S:
+        # 29.4 shown a second, 33.1 ms between frames typically, the CPU a quarter less busy than uncapped (35 shown,
+        # less even). A cap set in the F1 menu or -More (LEONIDA_FPS_CAP) stays as set.
+        if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '15' }
     }
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
