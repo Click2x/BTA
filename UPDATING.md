@@ -86,7 +86,7 @@ Every build has an id like `2026.11.27-c246593c9` (the date and the commit). You
 git clone --recursive https://github.com/Click2x/BananaTheftAuto
 ```
 
-Then double-click `Leonida.bat` and choose **Play**. Python 3.12 or newer is needed; the menu offers everything else.
+Then double-click `Leonida.bat` and choose **Play**. Without Python 3.12 or newer it offers to install it (no admin needed); the menu offers everything else.
 
 ## Downloaded as a ZIP?
 
