@@ -24,6 +24,16 @@ From now on you don't need the command window. Just open the menu and press **U 
 5. If the update needs a rebuild, press **Y** and it rebuilds only what changed.
 6. Close the menu and open `Leonida.bat` again so you're running the newest menu.
 
+## Your saves and logs (since 1 Dec)
+
+BTA now keeps the game's saves and its logs in a folder of its own, so other Leonida-based builds on the
+same PC don't touch them (and it doesn't touch theirs):
+
+- Saves: `%LOCALAPPDATA%\BananaTheftAuto\data`. The first start after this update copies your existing saves there from
+  the shared folder (`%LOCALAPPDATA%\Leonida\d3d12\data`), which is left as it was.
+- Logs: `%LOCALAPPDATA%\BananaTheftAuto\logs`.
+- The shader cache stays shared: each build keeps its own entries in it, and nothing has to be prepared again.
+
 ## Updating to the 1 Dec build (a steady 30 fps on screen)
 
 1. Update as usual (**U**, then **Y**). **Play** rebuilds the runtime by itself.
