@@ -156,6 +156,8 @@ upstream Leonida is only merged after review (the last time: 29 Nov 2026, for th
 
 ## Quick start
 
+<p align="center"><img src="docs/banana/install.svg" width="90%" alt="How to install: 1, open Terminal (not as administrator) and go to a drive with space; 2, git clone --recursive https://github.com/Click2x/BananaTheftAuto; 3, cd BananaTheftAuto then .\Leonida.bat, and choose Play"></p>
+
 ```powershell
 git clone --recursive https://github.com/Click2x/bananatheftauto
 ```
