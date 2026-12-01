@@ -28,7 +28,8 @@ leonida\
 └── ...
 ```
 
-Then double-click **`Leonida.bat`**. It needs Python 3.12 or newer on your PC and nothing else to start; everything
+Then double-click **`Leonida.bat`**. It needs Python 3.12 or newer, and offers to install it when it's missing (for
+your user account only, no admin: winget, or python.org's installer checked against its checksum); everything
 else is offered inside the menu.
 
 This repository already contains both files. To get everything in one step, clone it **with its submodule** (a ZIP download

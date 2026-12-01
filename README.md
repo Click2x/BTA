@@ -160,8 +160,8 @@ upstream Leonida is only merged after review (the last time: 29 Nov 2026, for th
 git clone --recursive https://github.com/Click2x/bananatheftauto
 ```
 
-Then double-click `Leonida.bat` and choose **Play** (needs Python 3.12 or newer; the menu offers Rust and the C++ build
-tools when they're missing). The first start builds the runtime and translates the shaders (about 10 minutes); later starts
+Then double-click `Leonida.bat` and choose **Play**. Without Python 3.12 or newer it offers to install it for you (your
+user account only, no admin), and the menu then offers Rust and the C++ build tools when they're missing. The first start builds the runtime and translates the shaders (about 10 minutes); later starts
 take a minute or two.
 
 For DLSS and frame generation, double-click these once (each fetches its maker's own files; without
