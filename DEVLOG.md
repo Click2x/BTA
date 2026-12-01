@@ -152,3 +152,19 @@ Games or the publisher.*
    credits, the yard and the cell to the background, and characters appeared late in the yard's pan. Preparing the
    first 4,000 fixed it: from a new game, 2 seconds of waiting in the first 12 minutes, against 5 minutes on a first
    start.
+
+## 2026-11-30: To the safe house, and about 30 fps on screen
+
+1. **Further, without crashing.** A 95-minute run played on through the shootout and the plane to the safe house with no
+   crash. Every shader the game is known to use is now prepared before or while you play.
+2. **Faster.** 18 to 21 fps on the boat ride, from about 10 two days before.
+3. **Water and sky.** Pools of water drew dark, and square blocks showed in the sky, with patches of cloud over faces in
+   some shots. Both came down to shaders that weren't translated exactly enough; with those translated properly, the
+   pools look as they should and the blocks are gone.
+4. **Game time.** Below 15 fps the game's clock fell behind real time, which can pull cutscene sound away from the
+   picture. Upstream Leonida had a fix; we tested it in our own runs before taking it.
+5. **Not every idea worked.** Several speed ideas measured no gain and were left out. The frame rate is limited both by
+   the graphics card and by the work before each frame, so both have to get faster.
+6. **About 30 fps on screen.** The RTX 3090 has DLSS but not NVIDIA's frame generation, so we added AMD's FSR 3 frame
+   generation (AMD's own files, fetched from AMD). On the boat ride it now shows 29 to 34 frames a second from about 15
+   to 18 rendered. It looks smoother; the game still reacts at the rendered rate, so 30 *rendered* is the next goal.

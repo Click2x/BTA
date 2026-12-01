@@ -24,6 +24,19 @@ From now on you don't need the command window. Just open the menu and press **U 
 5. If the update needs a rebuild, press **Y** and it rebuilds only what changed.
 6. Close the menu and open `Leonida.bat` again so you're running the newest menu.
 
+## Updating to the 30 Nov build (about 30 fps on screen)
+
+1. Update as usual (**U**, then **Y**). **Play** rebuilds the runtime by itself.
+2. Once, double-click these two in the `d3d12` folder (each fetches its maker's own files; this repository doesn't carry
+   them):
+   - `Get-NVIDIA-DLSS.cmd`: NVIDIA's DLSS files (about 70 MB). NVIDIA RTX cards.
+   - `Get-AMD-FSR.cmd`: AMD's FSR 3 frame generation files (about 30 MB).
+3. Choose **Play**. The first start translates a few shaders again (a few minutes), then the game starts with DLSS and
+   frame generation on. The window's title shows both numbers, for example `16 fps (frame gen 33 fps)`.
+
+Frame generation shows about twice the frames the game renders; the game still reacts at the rendered rate. To turn it
+off, add `-NoFrameGen`.
+
 ## Updating to the 29 Nov build (the Direct3D 12 runtime)
 
 This is a big one: the game now plays on Leonida's Direct3D 12 runtime instead of the older Vulkan one.
