@@ -729,6 +729,10 @@ if ($Capture) {
     New-Item -ItemType Directory -Force $env:LEONIDA_CAPTURE | Out-Null
     Write-Host "F9 saves a frame to $env:LEONIDA_CAPTURE"
 }
+# BTA (2026-12-01): without -Log only warnings and errors are written, and the layer's statistics lines are not
+# gathered at all (they held a frame for 20 ms or more once a second). -Log, or LEONIDA_LOG set, logs as before.
+$logPlay = $env:LEONIDA_LOG
+if (-not $Log -and -not $logPlay) { $env:LEONIDA_LOG = 'warn' }
 $runArgs = @('run', "`"$Exe`"", '--execute', '--console', $console)
 Push-Location $root   # leonida.toml is looked for here
 try {
@@ -741,4 +745,7 @@ try {
     } else {
         Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait
     }
-} finally { Pop-Location }
+} finally {
+    Pop-Location
+    if ($logPlay) { $env:LEONIDA_LOG = $logPlay } else { Remove-Item Env:LEONIDA_LOG -ErrorAction SilentlyContinue }
+}
