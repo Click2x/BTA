@@ -64,6 +64,10 @@ pub enum Request {
     Warp { to: [f32; 3], relative: bool, frames: u32 },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// BTA: one line of where the player is (position, vehicle, clock), into the log and `positions.csv`.
+    Pos,
+    /// BTA: a marker into the log, done in order with what was asked before it: a test script waits for it.
+    Mark(String),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -153,12 +157,17 @@ fn index_of(hashes: &[u32], hash: u32) -> Option<usize> {
 enum Command {
     Do(Request),
     WeatherNamed(String),
+    /// BTA: a screenshot of the next frame, `shots\<name>.png` in the actions' folder.
+    Shot(String),
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
     let mut words = text.split_whitespace();
     let name = words.next().ok_or("an empty command")?;
     let rest: Vec<&str> = words.collect();
+    if name == "shot" {
+        return Ok(Command::Shot(rest.join("_")));
+    }
     let int = |i: usize| -> Result<i32, String> {
         let word = rest.get(i).ok_or_else(|| format!("{name}: a number is missing"))?;
         word.parse::<i32>().map_err(|_| format!("{name}: {word} is not a number"))
@@ -187,6 +196,15 @@ fn parse_command(text: &str) -> Result<Command, String> {
             },
             None => return Err("weather: a type's number or name, or free".into()),
         },
+        // BTA: an absolute move, held so many of the title's updates (default 150) while the ground loads.
+        "goto" => Request::Warp {
+            to: [float(0)?, float(1)?, float(2)?],
+            relative: false,
+            frames: if rest.len() > 3 { int(3)?.clamp(1, 900) as u32 } else { 150 },
+        },
+        "pos" => Request::Pos,
+        "stats" => Request::Info,
+        "mark" => Request::Mark(rest.join(" ")),
         "nudge" => Request::Warp {
             to: [float(0)?, float(1)?, float(2)?],
             relative: true,
@@ -477,6 +495,20 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            Request::Pos => {
+                let at = self.position().ok_or("no player")?;
+                let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64).unwrap_or(0) != 0;
+                let (h, m, _) = self.clock().unwrap_or((-1, -1, -1));
+                record_position(frame, at, vehicle, h, m);
+                Ok(format!(
+                    "pos {:.2} {:.2} {:.2} vehicle {} clock {h:02}:{m:02}",
+                    at[0],
+                    at[1],
+                    at[2],
+                    u8::from(vehicle)
+                ))
+            }
+            Request::Mark(ref text) => Ok(format!("mark {text}")),
         }
     }
 
@@ -793,6 +825,88 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     })
 }
 
+/// BTA: a line of `positions.csv` (milliseconds since 1970, update, x, y, z, in a vehicle, hour, minute).
+fn record_position(frame: u64, at: [f32; 3], vehicle: bool, hour: i32, minute: i32) {
+    use std::io::Write as _;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let path = out_dir().join("positions.csv");
+    let new = !path.exists();
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if new {
+            let _ = writeln!(file, "ms,update,x,y,z,vehicle,hour,minute");
+        }
+        let _ = writeln!(file, "{ms},{frame},{:.3},{:.3},{:.3},{},{hour},{minute}", at[0], at[1], at[2], u8::from(vehicle));
+    }
+}
+
+/// BTA: a command of the command file or the script, turned into a request (a weather name looked up, a
+/// screenshot asked of the renderer at once). `None`: nothing to queue.
+fn to_request(command: Command, said: &str) -> Option<Request> {
+    match command {
+        Command::Do(request) => Some(request),
+        Command::WeatherNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            if found.is_none() {
+                log(&format!("{said}: the title has no weather type named {name}"));
+            }
+            found.map(|index| Request::Weather(index as u32))
+        }
+        Command::Shot(name) => {
+            let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+            let path = out_dir().join("shots").join(format!("{}.png", if name.is_empty() { "shot" } else { &name }));
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&out_dir()));
+            leonida_menu::knobs::ask_screenshot(path.clone());
+            log(&format!("{said}: shot asked: {}", path.display()));
+            None
+        }
+    }
+}
+
+/// BTA: `%TEMP%\leonida-actions\cmd.txt`, a command a line (those of `LEONIDA_GAME_ACTIONS_RUN` and `goto x y z
+/// [frames]`, `pos`, `mark <text>`, `shot <name>`, `stats`), is taken (renamed away) and its commands queued, in
+/// order. What was done is in `log.txt`. `LEONIDA_POS_EVERY=<seconds>` also asks `pos` that often.
+fn watch_commands() {
+    let every = std::env::var("LEONIDA_POS_EVERY").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s > 0.0);
+    let spawned = std::thread::Builder::new().name("leonida-game-commands".into()).spawn(move || {
+        let dir = out_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let (file, taken) = (dir.join("cmd.txt"), dir.join("cmd.taken"));
+        let mut last_pos = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(every) = every
+                && last_pos.elapsed().as_secs_f32() >= every
+            {
+                last_pos = std::time::Instant::now();
+                // Not while one is still waiting (the title's thread does not run our work while it loads).
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if !queue.contains(&Request::Pos) {
+                    queue.push_back(Request::Pos);
+                }
+            }
+            if !file.exists() || std::fs::rename(&file, &taken).is_err() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&taken).unwrap_or_default();
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                match parse_command(line) {
+                    Ok(command) => {
+                        let said = format!("command {line:?}");
+                        if let Some(request) = to_request(command, &said) {
+                            log(&format!("{said}: asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
+                            ask(request);
+                        }
+                    }
+                    Err(why) => log(&format!("command {line:?} not taken: {why}")),
+                }
+            }
+        }
+    });
+    if spawned.is_err() {
+        log("the command file's thread could not be started");
+    }
+}
+
 /// Runs `LEONIDA_GAME_ACTIONS_RUN` on a thread of its own, which only queues.
 fn run_script(script: Vec<(f32, Command)>) {
     let spawned = std::thread::Builder::new().name("leonida-game-actions".into()).spawn(move || {
@@ -800,19 +914,7 @@ fn run_script(script: Vec<(f32, Command)>) {
         for (at, command) in script {
             let wait = Duration::from_secs_f32(at).saturating_sub(start.elapsed());
             std::thread::sleep(wait);
-            let request = match command {
-                Command::Do(request) => request,
-                Command::WeatherNamed(name) => {
-                    let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
-                    match found {
-                        Some(index) => Request::Weather(index as u32),
-                        None => {
-                            log(&format!("at {at} s: the title has no weather type named {name}"));
-                            continue;
-                        }
-                    }
-                }
-            };
+            let Some(request) = to_request(command, &format!("at {at} s")) else { continue };
             log(&format!("at {at} s: asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
             ask(request);
         }
@@ -873,6 +975,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         return;
     }
     leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook { available, value, apply });
+    watch_commands();
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),
