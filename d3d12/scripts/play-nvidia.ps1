@@ -49,7 +49,7 @@
 #                  pipelines earlier runs drew with are made before the title starts (minutes the first time
 #                  and after a change of the layer, seconds otherwise), so that the world does not come up
 #                  half drawn or stall while they are made.
-# -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
+# -Log             the layer's log goes to a file in %LOCALAPPDATA%\BananaTheftAuto\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
@@ -722,7 +722,8 @@ if (-not $NoPrecompile) {
 # BTA staged prebuild: what the opening did not need is made beside the title, at below-normal priority (the
 # warm's own processes inherit it), so the next places' pipelines are in the driver's cache before they are drawn.
 if (-not $NoPrecompile -and $WarmFirst -gt 0 -and -not $DryRun) {
-    $warmLog = Join-Path $env:LOCALAPPDATA "Leonida\logs\warm-$(Get-Date -Format 'MMdd-HHmmss').log"
+    $warmLog = Join-Path $env:LOCALAPPDATA "BananaTheftAuto\logs\warm-$(Get-Date -Format 'MMdd-HHmmss').log"
+    New-Item -ItemType Directory -Force (Split-Path $warmLog) | Out-Null
     New-Item -ItemType Directory -Force (Split-Path $warmLog) | Out-Null
     $bg = Start-Process -FilePath $leonida -ArgumentList @('warm', '--used', '--jobs', "$WarmJobs") -WorkingDirectory $root `
         -WindowStyle Hidden -PassThru -RedirectStandardOutput $warmLog
@@ -745,7 +746,8 @@ $runArgs = @('run', "`"$Exe`"", '--execute', '--console', $console)
 Push-Location $root   # leonida.toml is looked for here
 try {
     if ($Log) {
-        $logs = Join-Path $env:LOCALAPPDATA 'Leonida\logs'
+        # BTA (2026-12-01): Banana Theft Auto's own folder; the oldest logs let go are only ever ours.
+        $logs = Join-Path $env:LOCALAPPDATA 'BananaTheftAuto\logs'
         New-Item -ItemType Directory -Force $logs | Out-Null
         Get-ChildItem $logs -Filter 'play-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -ErrorAction SilentlyContinue
         Write-Host "log: $logs\play-$stamp.log"

@@ -36,7 +36,7 @@
 # -Capture       F9 in the game saves that frame and the pictures it drew
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
 #                made before the title starts (minutes the first time, seconds after)
-# -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
+# -Log           the runtime's log goes to a file under %LOCALAPPDATA%\BananaTheftAuto\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 #
 # Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files

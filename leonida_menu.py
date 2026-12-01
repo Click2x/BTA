@@ -26,7 +26,8 @@ BUILD_ID = bta_update.build_id(ROOT)   # the same id the runtime shows in its wi
 
 DATA = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Leonida")
 SETTINGS = os.path.join(DATA, "settings.json")
-LOG_DIR = os.path.join(DATA, "logs")
+# Banana Theft Auto's own logs folder, apart from other Leonida-based builds' (2026-12-01).
+LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "BananaTheftAuto", "logs")
 DOCS_OUT = os.path.join(os.path.expanduser("~"), "Documents", "Leonida")
 MIN_RAM_GB = 16   # a comfort suggestion of this menu, not a number from upstream
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -1617,7 +1618,7 @@ def screen_play(st):
     p()
     if code != 0:
         line("warn", "The game stopped with code %s." % code, "read the message above it")
-    note(r"Logs: %LOCALAPPDATA%\Leonida\logs (the newest play-... file). Share only summary lines, never game files.")
+    note(r"Logs: %LOCALAPPDATA%\BananaTheftAuto\logs (the newest bta-play-... file). Share only summary lines, never game files.")
     pause()
 
 

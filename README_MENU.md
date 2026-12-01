@@ -181,7 +181,7 @@ the translator's own cross-check rejects. I have not checked whether the extra p
 ## Where things are saved
 
 - Choices (paths and numbers, no secrets): `%LOCALAPPDATA%\Leonida\settings.json`
-- Build logs (the last ten): `%LOCALAPPDATA%\Leonida\logs\`
+- Logs: `%LOCALAPPDATA%\BananaTheftAuto\logs\` (Play's `bta-play-...` files, and the last ten build logs)
 
 ## Status of this menu
 

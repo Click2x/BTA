@@ -213,7 +213,8 @@ def main():
     ap.add_argument("--play-args", default="", help="more arguments for scripts/play-d3d12.ps1, as PowerShell text")
     a = ap.parse_args()
 
-    logs = os.path.join(os.environ.get("LOCALAPPDATA", ROOT), "Leonida", "logs")
+    # Banana Theft Auto's own folder, apart from other Leonida-based builds' logs (2026-12-01).
+    logs = os.path.join(os.environ.get("LOCALAPPDATA", ROOT), "BananaTheftAuto", "logs")
     os.makedirs(logs, exist_ok=True)
     log = open(os.path.join(logs, "bta-play-%s.log" % time.strftime("%m%d-%H%M%S")), "w", encoding="utf-8", newline="\n")
     env = os.environ.copy()
