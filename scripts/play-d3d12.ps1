@@ -40,11 +40,15 @@
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 #
 # Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files
-# are there), keeps the caches and saves under -Data, and hands everything else to d3d12\scripts\play-nvidia.ps1:
+# are there), keeps the caches under -Data and the game's saves under -Saves, and hands everything else to
+# d3d12\scripts\play-nvidia.ps1:
 # -SeriesX, -Quality, -Adapter and -More pass through. Nothing goes online.
 param(
     [Parameter(Mandatory = $true)][string]$Game,
     [string]$Data = (Join-Path $env:LOCALAPPDATA "Leonida\d3d12"),
+    # BTA: the game's saves (and its other stored data) in Banana Theft Auto's own folder, apart from other
+    # Leonida-based builds on the same PC; with -Data alone, under it as before.
+    [string]$Saves = '',
     [switch]$SeriesX,
     [switch]$SeriesS,
     [switch]$Quality,
@@ -80,11 +84,28 @@ if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
     & (Join-Path $runtime "scripts\build-nvidia.ps1")
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
-# A shader cache of its own: one filled before the renderer changed (cache\) does not fit its pipelines.
-New-Item -ItemType Directory -Force (Join-Path $Data "cache-2"), (Join-Path $Data "data") | Out-Null
+# A shader cache of its own: one filled before the renderer changed (cache\) does not fit its pipelines. The cache
+# may be shared with other builds: each entry is kept under the build that made it.
+if (-not $Saves) {
+    $Saves = if ($PSBoundParameters.ContainsKey('Data')) { Join-Path $Data "data" } else { Join-Path $env:LOCALAPPDATA "BananaTheftAuto\data" }
+}
+# BTA (2026-12-01): the first start with a saves folder of its own takes a copy of the saves made before in the shared
+# one (not its scratch folder): progress carries over, and other builds keep theirs as they were.
+$shared = Join-Path $Data "data"
+$empty = -not (Test-Path $Saves) -or -not (Get-ChildItem $Saves -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+if (-not $DryRun -and $empty -and $Saves -ne $shared -and (Test-Path $shared)) {
+    New-Item -ItemType Directory -Force $Saves | Out-Null
+    Get-ChildItem $shared -Directory | ForEach-Object {
+        $into = Join-Path $Saves $_.Name
+        New-Item -ItemType Directory -Force $into | Out-Null
+        Get-ChildItem $_.FullName | Where-Object { $_.Name -ne 'temp' } | Copy-Item -Destination $into -Recurse -Force
+    }
+    Write-Host "Saves: copied from $shared into Banana Theft Auto's own folder, $Saves (the originals are left as they were)."
+}
+New-Item -ItemType Directory -Force (Join-Path $Data "cache-2"), $Saves | Out-Null
 $env:LEONIDA_GAME_DIR = (Resolve-Path $Game).Path
 $env:LEONIDA_CACHE_DIR = Join-Path $Data "cache-2"
-$env:LEONIDA_DATA_DIR = Join-Path $Data "data"
+$env:LEONIDA_DATA_DIR = $Saves
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
