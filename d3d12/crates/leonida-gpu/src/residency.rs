@@ -172,9 +172,16 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     allowed
 }
 
+/// Whether the PC's memory is taken as little (32 GB or less): caches of idle windows, staging, spare
+/// scratch, read-back buffers and prefetched textures are kept small and short. BTA: `LEONIDA_LEAN_RAM=1`
+/// takes it so on any PC, `0` never.
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| match std::env::var("LEONIDA_LEAN_RAM").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
+    })
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
