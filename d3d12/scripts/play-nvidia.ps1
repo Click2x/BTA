@@ -486,6 +486,11 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # BTA (2026-12-01): the F4 trainer menu is off in this build (the title's clock is then the host's, unhooked).
 # -More @{LEONIDA_MENU='1'} brings it back.
 if (-not $settings.ContainsKey('LEONIDA_MENU')) { $settings.LEONIDA_MENU = '0' }
+# BTA (2026-12-01): the small-RAM caching on every PC, not only on those with 32 GB or less (idle copies of title
+# memory and staging kept 10 s instead of 5 minutes, 128 MB of spare scratch instead of 1 GB). Boat ride, RTX 3090,
+# 64 GB, 20 minutes: 21.9 GB in RAM against 26.6 (30.1 GB committed against 34.7), frame times the same or better.
+# -More @{LEONIDA_LEAN_RAM='0'}: as before.
+if (-not $settings.ContainsKey('LEONIDA_LEAN_RAM')) { $settings.LEONIDA_LEAN_RAM = '1' }
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
