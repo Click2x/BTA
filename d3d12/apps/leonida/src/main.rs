@@ -143,6 +143,9 @@ enum Command {
         /// opening before the title starts, the rest beside it).
         #[arg(long)]
         first: Option<usize>,
+        /// (With --these: the process that puts them into the pipeline library.)
+        #[arg(long, hide = true)]
+        store: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -238,7 +241,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, first } => warm::run(jobs, limit, again, used, these, first),
+        Command::Warm { jobs, limit, again, used, these, first, store } => warm::run(jobs, limit, again, used, these, first, store),
         Command::Run {
             exe,
             unimplemented,
