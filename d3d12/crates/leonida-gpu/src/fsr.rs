@@ -326,6 +326,182 @@ macro_rules! once {
     }};
 }
 
+// ---- BTA: the cinematic bars ------------------------------------------------------------------------------------
+//
+// Generated frames move the picture along the scene's motion. Under the title's cinematic bars the scene goes on
+// drawing and moving, so the frames made between two of the title's pulled it into the bars: they flickered with
+// the scene in cutscenes (2026-12-01, 101 times in 2.5 minutes of the boat cutscene). FidelityFX takes the part
+// of the back buffer to generate in (its generation rectangle, made for movie bars): it is the picture between
+// the bars. They are found in two one-pixel columns of each back buffer, copied into memory the processor reads,
+// and looked at some presents later (the copy has run by then); a change is taken once two looks agree.
+// LEONIDA_FSR_BARS=0: the whole back buffer, as before.
+
+/// The back buffers the columns of which are in memory the processor reads.
+const BAR_SLOTS: usize = 4;
+/// The two columns, as parts of the width (clear of the edges, the fps line and subtitles at the middle).
+const BAR_COLUMNS: [f32; 2] = [0.125, 0.875];
+
+struct Bars {
+    /// One buffer per slot, and whether a copy was recorded into it: the two columns, 256 bytes per pixel row.
+    slots: Vec<(ID3D12Resource, bool)>,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    next: usize,
+    /// The rows the bars take at the top and bottom now, and what the last look saw.
+    now: (u32, u32),
+    seen: (u32, u32),
+}
+
+// SAFETY: buffers used under the lock.
+unsafe impl Send for Bars {}
+
+static BARS: Mutex<Option<Bars>> = Mutex::new(None);
+
+/// Bytes between the two columns in a slot's buffer (512-aligned, as placed footprints must be).
+fn bar_column_bytes(height: u32) -> u64 {
+    (u64::from(height) * 256).next_multiple_of(512)
+}
+
+/// Whether a pixel of `format` is (near) black.
+fn dark(format: DXGI_FORMAT, word: u32) -> bool {
+    match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            (word & 0x3ff) < 40 && ((word >> 10) & 0x3ff) < 40 && ((word >> 20) & 0x3ff) < 40
+        }
+        _ => (word & 0xff) < 10 && ((word >> 8) & 0xff) < 10 && ((word >> 16) & 0xff) < 10,
+    }
+}
+
+/// The bars (rows at the top, rows at the bottom) in a slot's columns, if they look like cinematic bars: both
+/// there, about as tall as each other, each under a third of the picture; else (0, 0).
+fn read_bars(buffer: &ID3D12Resource, height: u32, format: DXGI_FORMAT) -> (u32, u32) {
+    let column = bar_column_bytes(height) as usize;
+    let mut at: *mut c_void = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: column * 2 };
+    // SAFETY: a readback buffer of that size, read only.
+    if unsafe { buffer.Map(0, Some(&range), Some(&mut at)) }.is_err() || at.is_null() {
+        return (0, 0);
+    }
+    let word = |c: usize, row: u32| -> u32 {
+        // SAFETY: inside the mapped range: column c, row `row`, its one pixel.
+        unsafe { std::ptr::read_volatile(at.cast::<u8>().add(c * column + row as usize * 256).cast::<u32>()) }
+    };
+    let black = |row: u32| (0..2).all(|c| dark(format, word(c, row)));
+    let top = (0..height).take_while(|&r| black(r)).count() as u32;
+    let bottom = (0..height).rev().take_while(|&r| black(r)).count() as u32;
+    // SAFETY: mapped above; nothing written.
+    unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    let least = height / 40;
+    if top >= least && bottom >= least && top < height / 3 && bottom < height / 3 && top.abs_diff(bottom) <= height / 50 {
+        (top, bottom)
+    } else {
+        (0, 0)
+    }
+}
+
+/// The part of the back buffer of `size` to generate in: between the bars the last two looks agreed on, else all
+/// of it. Records this present's columns into `list` (the back buffer is in the present state, which copies from).
+fn generation_rect(
+    device: &ID3D12Device,
+    swap_chain: &IDXGISwapChain3,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+) -> Rect {
+    let whole = Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 };
+    if std::env::var_os("LEONIDA_FSR_BARS").is_some_and(|v| v == "0") || size[0] == 0 || size[1] == 0 {
+        return whole;
+    }
+    // SAFETY: the presenter's swap chain; its current buffer.
+    let Ok(back) = (unsafe { swap_chain.GetBuffer::<ID3D12Resource>(swap_chain.GetCurrentBackBufferIndex()) }) else {
+        return whole;
+    };
+    // SAFETY: a live texture.
+    let format = unsafe { back.GetDesc() }.Format;
+    if !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM) {
+        return whole;
+    }
+    let mut guard = BARS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|b| b.size != size || b.format != format) {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bar_column_bytes(size[1]) * 2,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut slots = Vec::with_capacity(BAR_SLOTS);
+        for _ in 0..BAR_SLOTS {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a plain readback buffer.
+            let made = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            };
+            match (made, buffer) {
+                (Ok(()), Some(b)) => slots.push((b, false)),
+                _ => {
+                    once!(warn, "FSR 3 frame generation: no buffer to find the cinematic bars in; generated frames cover them");
+                    return whole;
+                }
+            }
+        }
+        *guard = Some(Bars { slots, size, format, next: 0, now: (0, 0), seen: (0, 0) });
+    }
+    let Some(bars) = guard.as_mut() else { return whole };
+    let slot = bars.next;
+    bars.next = (slot + 1) % BAR_SLOTS;
+    // What this slot held from BAR_SLOTS presents ago: taken once the look before it agreed.
+    if bars.slots[slot].1 {
+        let look = read_bars(&bars.slots[slot].0, size[1], format);
+        if look == bars.seen && look != bars.now {
+            if bars.now == (0, 0) {
+                once!(info, top = look.0, bottom = look.1, "FSR 3 frame generation: cinematic bars found; frames are generated between them");
+            }
+            bars.now = look;
+        }
+        bars.seen = look;
+    }
+    let column = bar_column_bytes(size[1]);
+    for (c, part) in BAR_COLUMNS.iter().enumerate() {
+        let x = ((size[0] as f32 * part) as u32).min(size[0] - 1);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call; the slot's buffer outlives the list (kept in `BARS`).
+            pResource: unsafe { std::mem::transmute_copy(&bars.slots[slot].0) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: column * c as u64,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 1, Height: size[1], Depth: 1, RowPitch: 256 },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above; the swap chain keeps its buffer.
+            pResource: unsafe { std::mem::transmute_copy(&back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let area = D3D12_BOX { left: x, top: 0, front: 0, right: x + 1, bottom: size[1], back: 1 };
+        // SAFETY: a texture in the present (common) state copied from, into a readback buffer in the copy state.
+        unsafe { list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&area)) };
+    }
+    bars.slots[slot].1 = true;
+    match bars.now {
+        (0, 0) => whole,
+        (top, bottom) => Rect { left: 0, top: top as i32, width: size[0] as i32, height: (size[1] - top - bottom) as i32 },
+    }
+}
+
 /// `LEONIDA_FSR_FRAMEGEN=1` at the start.
 fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
@@ -705,6 +881,12 @@ pub(crate) fn before_present(
         }
     }
     let on = prepared && wanted;
+    // BTA: between the cinematic bars, when there are any.
+    let generation_rect = if on {
+        generation_rect(device, swap_chain, list, size)
+    } else {
+        Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 }
+    };
     if let Some((texture, _)) = hudless.filter(|_| on) {
         keep(texture);
     }
@@ -723,7 +905,7 @@ pub(crate) fn before_present(
         },
         flags: debug,
         only_present_generated: false,
-        generation_rect: Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
+        generation_rect,
         frame_id,
     };
     // SAFETY: our context and a filled description.
