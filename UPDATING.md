@@ -24,6 +24,20 @@ From now on you don't need the command window. Just open the menu and press **U 
 5. If the update needs a rebuild, press **Y** and it rebuilds only what changed.
 6. Close the menu and open `Leonida.bat` again so you're running the newest menu.
 
+## Updating to the 1 Dec build (a steady 30 fps on screen)
+
+1. Update as usual (**U**, then **Y**). **Play** rebuilds the runtime by itself.
+2. Choose **Play**. After the build, a **BTA** icon is put on your desktop: it opens this menu.
+   It's made once; if you delete it, it stays deleted.
+
+What's new:
+- **Update is now right under Play**, and says whether your build is current as soon as the menu opens.
+- **15 rendered, 30 shown.** With FSR 3 frame generation the game renders 15 frames a second and 30 are shown, evenly
+  paced. To choose another cap: F1 → FRAME RATE CAP, or `-More @{LEONIDA_FPS_CAP='60'}`.
+- **The cinematic bars no longer flicker** in cutscenes with frame generation.
+- **The F4 trainer menu is off in this build.** `-More @{LEONIDA_MENU='1'}` brings it back.
+- **Quieter runs:** the runtime only writes warnings and errors unless you ask for its full log (`-Log`).
+
 ## Updating to the 30 Nov build (about 30 fps on screen)
 
 1. Update as usual (**U**, then **Y**). **Play** rebuilds the runtime by itself.

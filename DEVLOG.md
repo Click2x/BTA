@@ -168,3 +168,18 @@ Games or the publisher.*
 6. **About 30 fps on screen.** The RTX 3090 has DLSS but not NVIDIA's frame generation, so we added AMD's FSR 3 frame
    generation (AMD's own files, fetched from AMD). On the boat ride it now shows 29 to 34 frames a second from about 15
    to 18 rendered. It looks smoother; the game still reacts at the rendered rate, so 30 *rendered* is the next goal.
+
+## 2026-12-01: Measuring from the outside, and a steady 30
+
+1. **Measure without touching the game.** Our own counters and logs cost frames, so the test runs now use nothing
+   inside the game: Windows' performance counters for CPU and memory, and Intel's PresentMon, which reads every present
+   from Windows' own event trace, for what reaches the screen. The runtime's per-second statistics now only run when
+   a full log is asked for: writing them had held a frame back for 20 ms or more once a second.
+2. **A wrong reading, corrected.** A screen recording counted only 15 to 18 new pictures a second with frame
+   generation on, and for a while it looked as if the generated frames never reached the screen. PresentMon showed
+   they do: 35 a second on the display, uncapped.
+3. **15 rendered, 30 shown.** Holding the game at 15 frames a second gives 29.4 on the display with frame generation,
+   33 ms apart typically, against 35 less evenly uncapped, and the CPU about a quarter less busy. It's the default now.
+4. **The flickering bars.** In cutscenes the bars at the top and bottom of the picture flickered with frame
+   generation on (101 times in 2.5 minutes of the boat cutscene) and never without it. Generated frames now leave the
+   bars alone: none since.
