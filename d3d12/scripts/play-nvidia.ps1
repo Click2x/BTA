@@ -222,7 +222,8 @@ $settings = @{
     # And two particle programs dropped in every run since the first (5e3dd99e0f067aee, 57f1b81de55c2842: one console
     # wave whose lane branches hold LDS reads and writes, which no other form takes): the paired form takes them since
     # it lowers ds_write2st64_b32 and the atomics with the old value back (60 and 71 branches taken wave-wide).
-    LEONIDA_PAIRED_FOR = '5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
+    # BTA (2026-11-30): picture fixes.
+    LEONIDA_PAIRED_FOR = 'a1bf269d5b19f025,e4a9f58e3acfcf7b,1aa247ed3653b616,6871d6e4b3ac9a10,5dc3b25986622949,6f225b641c5b0708,a10179ab7eda0dc3,18d957e62926ed3e,22338086ea4c5364,407eca669212d400,98fef92f7a6d825e,9fe711566bec0d0a,a09f0c1fae2b5ca3,a40ae27594631121,a4cb3ce527ad8569,ae0deeafe219c15c,aeac9d880daff3ba,f38f83439083b9ef,ffa3a7645374474b,5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
     # Leonida: the light stand-in stays on while the rays are off (below). Off, with every ray missing, shade went
     # black and the sky white (run n1, 453 frames); on, the same view is lit as on the console. What the title left
     # is kept up to 2 times the estimate (ambient.rs).
@@ -305,6 +306,8 @@ $settings = @{
     # p90 139.3 -> 113.9; title memory held for mapping changes 43.2 -> 8.9 ms a frame, the mapping thread 46.2 ->
     # 20.7. Sections of 2 MiB measured the same (91.7, 91.8, 111.4). '0' in -More: one section, as before.
     LEONIDA_SECTION_MB = '16'
+    # BTA (2026-11-30): game time keeps up below 15 frames a second (upstream 936843f59).
+    LEONIDA_SIM_MAX_STEP_MS = '100'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
 # AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
@@ -357,6 +360,13 @@ if ($Resolution -or $Lowest) {
 }
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
+# BTA (2026-11-30): AMD's FSR 3 frame generation by default where AMD's two signed DLLs are (amd-sdk\FidelityFX\bin
+# or -FidelityFxDir) and no DLSS frame generation runs: about twice the frames shown on RTX 20 and 30 cards.
+# -NoFrameGen leaves it off.
+if (-not $FsrFrameGen -and -not $NoFrameGen -and -not $FrameGen) {
+    $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    if ((Test-Path (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path (Join-Path $fsrDir 'amd_fidelityfx_framegeneration_dx12.dll'))) { $FsrFrameGen = $true }
+}
 if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
@@ -411,7 +421,8 @@ if ($RayTracing) {
 # with a hard horizontal edge and blocky fringes covered the lower third of the screen near water (the user's
 # screenshot, 2026-11-27), as if everything under a water line were inside the volume. LEONIDA_WATER_TRANSMISSION=1
 # runs it.
-if ($env:LEONIDA_WATER_TRANSMISSION -ne '1') {
+# BTA (2026-11-30): on by default (water was dark without it). LEONIDA_WATER_TRANSMISSION=0 leaves it out.
+if ($env:LEONIDA_WATER_TRANSMISSION -eq '0') {
     # The whole family (the water's CS_TransmissionVolumetrics, findings.md): another configuration binds another
     # variant (1440p output with render scale 1.0: 5dc3b25986622949, whose paired form left a band of blocks over the
     # lower fifth of the picture, 2026-11-27).
