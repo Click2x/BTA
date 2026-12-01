@@ -13,15 +13,15 @@ our own additions (shaders prepared ahead in the background while you play). It 
 > **Watch the build live: join the Part Time Heroes on Discord → https://discord.gg/ppNRZDSda**
 > It's the community where the Banana Theft Auto build is streamed, with progress posted as it happens.
 
-> **Status (2026-11-30): about 30 fps on screen.** On the author's PC (RTX 3090, Series S profile) the boat ride now shows
-> **about 30 frames a second** with DLSS and AMD's FSR 3 frame generation, which are now on by default. To be exact about it:
-> frame generation shows about twice the frames the game renders; the game itself renders about 15 to 18 a second there
-> (18 to 21 without frame generation), and it reacts at that rate. The story plays from the prison to the safe house,
-> and the pools of water and the sky now look right.
+> **Status (2026-12-01): a steady 30 fps on screen.** On the author's PC (RTX 3090, Series S profile) the game now
+> renders 15 frames a second and AMD's FSR 3 frame generation shows 30, evenly paced (measured with PresentMon on the boat
+> ride: 29.4 frames a second on the display, 33 ms apart typically). That's on by default with DLSS and frame generation,
+> and it uses about a quarter less CPU than running uncapped. To be exact: the game reacts at the rendered 15. The story
+> plays from the prison to the safe house, and the pools of water, the sky and the cinematic bars now look right.
 
 ### What we're working on now
 
-- **Speed.** About 30 fps shown; the next goal is 30 *rendered*. A few short hitches a second are being worked on first.
+- **Speed.** A steady 30 shown; the next goal is 30 *rendered*. The remaining short hitches come first.
 - **Picture faults.** Specks on skin and hair in some scenes, a police light that's too red, a frosted cell window,
   and a rare one-frame tint flash.
 - **Further into the story**, past the safe house.
@@ -36,7 +36,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 
 <p align="center">
 <img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, menus, loading screens, the world picture, a clean picture and the playable prologue done; further and faster now; 30 fps ahead">
-<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 30 fps on screen with frame generation; the game renders about 16 to 18">
+<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: a steady 30 on screen with frame generation; the game renders 15">
 </p>
 
 <p align="center">
@@ -124,6 +124,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 | ✅ | Through the shootout and the plane to the safe house, 95 minutes without a crash | done 2026-11-30 |
 | ✅ | Pools of water and the sky drawn right | done 2026-11-30 |
 | ✅ | **About 30 fps on screen** (DLSS and FSR 3 frame generation, on by default) | done 2026-11-30 |
+| ✅ | A steady 30 on screen (15 rendered), cinematic bars steady under frame generation | done 2026-12-01 |
 | ⬜ | Further into the story | next |
 | ⬜ | 30 fps rendered, without frame generation | next |
 | ⬜ | Audio | later |
@@ -179,7 +180,7 @@ the screen), on Jason's boat ride and in a 95-minute run on to the safe house:
 
 | | Author's PC: Core i7-12700K (12 cores, 20 threads), 64 GB RAM, RTX 3090 24 GB |
 |---|---|
-| Frame rate | With DLSS and FSR 3 frame generation (the default since 30 Nov): about 30 fps shown on the boat ride, from about 15 to 18 rendered. Without frame generation: 18 to 21 on the boat ride; 10 to 14 in the busier areas after it; 9 to 11 in the chases. Streaming with Discord at the same time costs about 2 to 3 fps |
+| Frame rate | With DLSS and FSR 3 frame generation (the default): a steady 30 fps shown on the boat ride, from 15 rendered (since 1 Dec; uncapped it was about 35 shown from 15 to 18 rendered, less evenly). Without frame generation: 18 to 21 on the boat ride; 10 to 14 in the busier areas after it; 9 to 11 in the chases. Streaming with Discord at the same time costs about 2 to 3 fps |
 | CPU | about half of it: 10 of 20 threads busy |
 | RAM | 25 GB in use, 32 GB reserved by the game on the boat (the graphics driver's share included); the reserve grows to about 45 GB further into the story, then stays there |
 | Graphics card | busy about 92% of the time; about 14 GB of video memory on the boat, about 20 GB further into the story |

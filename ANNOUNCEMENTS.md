@@ -7,6 +7,20 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 1 Dec 2026: A steady 30, and a smoother menu
+
+- ✅ **A steady 30 fps on screen:** the game renders 15 and FSR 3 frame generation shows 30, evenly paced (measured from
+  outside the game with PresentMon: 29.4 a second, 33 ms apart typically), for about a quarter less CPU
+- ✅ The cinematic bars no longer flicker in cutscenes
+- ✅ Menu: **Update** sits right under **Play** and tells you straight away whether your build is current
+- ✅ A **Banana Theft Auto** desktop icon after the first build
+- ✅ Quieter runs: less logging work in the background
+- ℹ️ The F4 trainer menu is off in this build
+- 🔧 Updating: **U**, then **Y**, then **Play**: see [UPDATING.md](UPDATING.md)
+- 🔧 Working on now: the remaining short hitches, then the rendered frame rate
+
+---
+
 ## 30 Nov 2026 (evening): Milestone: about 30 fps on screen
 
 <p align="center"><img src="docs/updates/2026-11-30-30fps-card.png" width="80%" alt="Milestone: about 30 fps on screen, with DLSS and frame generation on by default"></p>
