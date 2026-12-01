@@ -127,6 +127,10 @@ fn nan_scrub_mode() -> u8 {
     if let Some(mode) = TEST_NAN_SCRUB.get() {
         return mode;
     }
+    // BTA: a program named in `LEONIDA_NAN_SCRUB_EXEMPT` is translated without it.
+    if super::nan_scrub_off() {
+        return 0;
+    }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LEONIDA_NAN_SCRUB").ok().as_deref() {
         Some("1") => 1,

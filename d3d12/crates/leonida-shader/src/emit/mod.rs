@@ -492,18 +492,28 @@ pub struct FormsFor {
     /// alone: the programs that use group-shared memory past the size their header gives
     /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
     pub lds_unbounded: bool,
+    /// BTA: no NaN scrub (`LEONIDA_NAN_SCRUB`) in this program alone (`leonida-gpu`'s
+    /// `shader_cache`, `LEONIDA_NAN_SCRUB_EXEMPT`): to see what a few programs write without it,
+    /// with every other program translated as before.
+    pub nan_scrub_off: bool,
 }
 
 thread_local! {
     /// See [`with_forms_for`].
     static FORMS_FOR: std::cell::Cell<FormsFor> =
-        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false }) };
+        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false, nan_scrub_off: false }) };
 }
 
 /// Whether the program being translated on this thread takes its LDS accesses as in bounds
 /// ([`FormsFor::lds_unbounded`]).
 pub(super) fn lds_unbounded() -> bool {
     FORMS_FOR.get().lds_unbounded
+}
+
+/// Whether the program being translated on this thread goes without the NaN scrub
+/// ([`FormsFor::nan_scrub_off`]).
+pub(crate) fn nan_scrub_off() -> bool {
+    FORMS_FOR.get().nan_scrub_off
 }
 
 /// Runs `f` (a translation, on this thread) with `forms` asked for its program.

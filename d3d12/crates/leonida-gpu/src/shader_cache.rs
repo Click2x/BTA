@@ -196,9 +196,9 @@ fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 /// bounds (`FormsFor::lds_unbounded`); unset, the face programs ([`FACE_PROGRAMS`]); `0` or
 /// empty, none.
 fn forms_for(container: &[u8]) -> FormsFor {
-    static NAMED: OnceLock<[Vec<String>; 3]> = OnceLock::new();
-    let [paired, wide, unbounded] = NAMED.get_or_init(|| {
-        ["LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT"].map(|switch| {
+    static NAMED: OnceLock<[Vec<String>; 4]> = OnceLock::new();
+    let [paired, wide, unbounded, unscrubbed] = NAMED.get_or_init(|| {
+        ["LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT", "LEONIDA_NAN_SCRUB_EXEMPT"].map(|switch| {
             let value = std::env::var(switch).ok();
             let value = match (switch, value) {
                 ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
@@ -215,12 +215,12 @@ fn forms_for(container: &[u8]) -> FormsFor {
             named
         })
     });
-    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() {
+    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() && unscrubbed.is_empty() {
         return FormsFor::default();
     }
     let hash = blake3::hash(container).to_hex();
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
-    FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) }
+    FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded), nan_scrub_off: is(unscrubbed) }
 }
 
 /// The programs that use group-shared memory past the size their header gives: the face
@@ -254,6 +254,10 @@ fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
     hash.update(&[u8::from(forms.paired_first), u8::from(forms.wide)]);
     if forms.lds_unbounded {
         hash.update(b"lds unbounded");
+    }
+    // BTA: `LEONIDA_NAN_SCRUB_EXEMPT`.
+    if forms.nan_scrub_off {
+        hash.update(b"nan scrub off");
     }
     *hash.finalize().as_bytes()
 }
