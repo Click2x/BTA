@@ -483,6 +483,9 @@ if (Test-Path $menuFile) {
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# BTA (2026-12-01): the F4 trainer menu is off in this build (the title's clock is then the host's, unhooked).
+# -More @{LEONIDA_MENU='1'} brings it back.
+if (-not $settings.ContainsKey('LEONIDA_MENU')) { $settings.LEONIDA_MENU = '0' }
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
