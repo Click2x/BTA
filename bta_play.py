@@ -104,8 +104,9 @@ def read_line(line, pr):
         pr.error = pr.error or line
 
 
-def run(cmds, env, log, q):
-    """Runs the commands one after the other, passing each output line to the queue and the log."""
+def run(cmds, env, log, q, after_cmd=None, after=None):
+    """Runs the commands one after the other, passing each output line to the queue and the log; `after()` once
+    `after_cmd` has gone through."""
     for cmd in cmds:
         try:
             p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -122,6 +123,8 @@ def run(cmds, env, log, q):
         if code != 0:
             q.put(("fail", "stopped with code %d" % code))
             return
+        if cmd is after_cmd:
+            after()
     q.put(("end", None))
 
 
@@ -236,7 +239,16 @@ def main():
 
     q = queue.Queue()
     pr = Progress()
-    worker = threading.Thread(target=run, args=(cmds, env, log, q), daemon=True)
+    # BTA: the desktop icon that opens the menu, once the runtime's first build has gone through (bta_shortcut.py).
+    def icon():
+        try:
+            import bta_shortcut
+            made = bta_shortcut.make()
+            if made:
+                q.put(("line", "Made the desktop icon: " + made + "\n"))
+        except Exception:
+            pass
+    worker = threading.Thread(target=run, args=(cmds, env, log, q, None if a.no_build else cmds[0], icon), daemon=True)
     worker.start()
     window(q, pr)
     worker.join()  # the game runs on; this console shows its output until it ends

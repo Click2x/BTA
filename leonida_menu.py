@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -1535,11 +1536,11 @@ def help_screen():
     pause()
 
 
-HOME = [[("p", "Play", "Direct3D 12: builds what it needs, then starts the game")],
+HOME = [[("p", "Play", "Direct3D 12: builds what it needs, then starts the game"),
+         ("u", "Update", "new version, or after a power cut or crash")],
         [("1", "Build the Vulkan port", "the older runtime: your game, then build"), ("s", "Shaders only", "Vulkan port"),
          ("r", "Run the Vulkan port", "start the built port and log it")],
-        [("u", "Update", "new version, or after a power cut or crash"), ("2", "Check this PC", "hardware, drives, tools"),
-         ("3", "Find my game copy", "I look for it for you")],
+        [("2", "Check this PC", "hardware, drives, tools"), ("3", "Find my game copy", "I look for it for you")],
         [("4", "What can be installed", "every tool and its source"), ("5", "Settings", "folders and speed"), ("6", "Help", "")],
         [("q", "Quit", "")]]
 
@@ -1606,7 +1607,9 @@ def screen_play(st):
     env["LEONIDA_RUN_START"] = "new" if new_game else "save"
     note("A progress window opens while the runtime is built and the shaders are prepared; it closes when the game "
          "is on screen. Closing the game brings you back here.")
-    cmd = [sys.executable, "-I", os.path.join(ROOT, "bta_play.py"), "--game", game, "--log"] + (["--series-x"] if series_x else [])
+    # No --log: the progress window keeps everything the run prints in its own log, and the runtime's full log
+    # gathers statistics every second that hold a frame back (BTA, 2026-12-01).
+    cmd = [sys.executable, "-I", os.path.join(ROOT, "bta_play.py"), "--game", game] + (["--series-x"] if series_x else [])
     try:
         code = subprocess.call(cmd, env=env, cwd=ROOT)
     except KeyboardInterrupt:
@@ -1618,8 +1621,44 @@ def screen_play(st):
     pause()
 
 
+# BTA: what GitHub says about this build, for the Update item ([`check_updates`]; None while it is being asked).
+UPDATE_STATUS = {"text": None}
+
+
+def check_updates():
+    """Asks GitHub, on a thread of its own, whether a newer build is there; the Update item shows the answer."""
+    def work():
+        try:
+            if ROOT not in sys.path:
+                sys.path.insert(0, ROOT)
+            import bta_update as bu
+            s = bu.scan(ROOT, do_fetch=True)
+            if s["kind"] != "checkout":
+                text = "this copy can't update itself: clone it with git once (UPDATING.md)"
+            elif s["error"]:
+                text = "could not check GitHub just now"
+            elif s["behind"]:
+                text = "update available: %d new change%s on GitHub" % (s["behind"], "" if s["behind"] == 1 else "s")
+            else:
+                text = "up to date: build %s" % bu.build_id(ROOT)
+        except Exception:
+            text = "could not check GitHub just now"
+        UPDATE_STATUS["text"] = text
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    return t
+
+
+def home_items():
+    """HOME with the Update item telling what GitHub said."""
+    text = UPDATE_STATUS["text"] or "checking GitHub for a newer build..."
+    return [[(k, l, text if k == "u" else d) for k, l, d in group] for group in HOME]
+
+
 def home():
     st = load()
+    # A second or two at most before the first screen: the answer is usually back by then.
+    check_updates().join(3)
     while True:
         if T.tty and T.color:
             sys.stdout.write("\x1b[2J\x1b[H")
@@ -1627,7 +1666,7 @@ def home():
         if st.get("game") and shutil.get_terminal_size((90, 40)).lines >= 34:
             p("   " + paint("Game: ", 245) + tail(st["game"], T.width() - 12))
         p()
-        k = select_menu("Welcome to Leonida. Please select an option.", HOME, "p")
+        k = select_menu("Welcome to Leonida. Please select an option.", home_items(), "p")
         try:
             if k == "p":
                 screen_play(st)
@@ -1639,6 +1678,7 @@ def home():
                 screen_run(st)
             elif k == "u":
                 screen_update(st)
+                check_updates()
             elif k == "2":
                 screen_check(st)
             elif k == "3":
