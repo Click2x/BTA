@@ -13,32 +13,30 @@ our own additions (shaders prepared ahead in the background while you play). It 
 > **Watch the build live: join the Part Time Heroes on Discord → https://discord.gg/ppNRZDSda**
 > It's the community where the Banana Theft Auto build is streamed, with progress posted as it happens.
 
-> **Status (2026-11-29): the prologue plays.** On the author's PC (RTX 3090, Series S profile) the game runs on Leonida's
-> Direct3D 12 runtime: the night intro, the opening credits, Lucia's prison cell, the cellmate, the guard and the corridors,
-> leaving the prison, and Jason's daylight boat chase. Faces, lighting and interiors draw properly; the white-out of the older
-> runtime is gone. It runs at about 18 to 21 fps once its shaders are ready (9 to 11 in the chases). Shaders the game used before are now prepared ahead
-> (everything from the boot to the prologue before the window opens, the rest in the background). From a new game the
-> intro now plays without stutter: 2 seconds of waiting in its first 12 minutes, against 5 minutes on a first start.
+> **Status (2026-11-30): about 30 fps on screen.** On the author's PC (RTX 3090, Series S profile) the boat ride now shows
+> **about 30 frames a second** with DLSS and AMD's FSR 3 frame generation, which are now on by default. To be exact about it:
+> frame generation shows about twice the frames the game renders; the game itself renders about 15 to 18 a second there
+> (18 to 21 without frame generation), and it reacts at that rate. The story plays from the prison to the safe house,
+> and the pools of water and the sky now look right.
 
 ### What we're working on now
 
-- **Crashes in the chases.** Found: a new texture copy-back step crashed the graphics card in action scenes; it's off
-  by default now, and the same save then played through the shootout for half an hour. A proper fix is next.
-- **Speed.** About 18 to 21 fps in calm scenes, 9 to 11 in the chases. Both the graphics card and the work before
-  each frame are busy most of the time, so both have to get faster. The goal is 30.
-- **Small picture faults.** Speckles on skin in some scenes, and blocky patches on some printed clothing.
+- **Speed.** About 30 fps shown; the next goal is 30 *rendered*. A few short hitches a second are being worked on first.
+- **Picture faults.** Specks on skin and hair in some scenes, a police light that's too red, a frosted cell window,
+  and a rare one-frame tint flash.
+- **Further into the story**, past the safe house.
 
 ### What to expect next
 
-- **Further into the story**, past the boat chase.
-- **Then speed**, then our own menus and controls on top.
+- **Smoother frames**, then a higher rendered frame rate.
+- **Then our own menus and controls** on top.
 - **No dates.** We post progress here as it's measured, not before.
 
 How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updates: **[ANNOUNCEMENTS.md](ANNOUNCEMENTS.md)**. Tools we use: **[TOOLS.md](TOOLS.md)**.
 
 <p align="center">
 <img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, menus, loading screens, the world picture, a clean picture and the playable prologue done; further and faster now; 30 fps ahead">
-<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 20 of 30 fps on the boat ride, 65 percent">
+<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 30 fps on screen with frame generation; the game renders about 16 to 18">
 </p>
 
 <p align="center">
@@ -123,8 +121,11 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 | ✅ | Jason's daylight boat chase reached | done 2026-11-29 |
 | ✅ | Shaders prepared ahead: the whole intro plays without stutter (2 s of waiting in 12 minutes) | done 2026-11-29 |
 | ✅ | The boat chase and the shootout without a crash | done 2026-11-29 |
+| ✅ | Through the shootout and the plane to the safe house, 95 minutes without a crash | done 2026-11-30 |
+| ✅ | Pools of water and the sky drawn right | done 2026-11-30 |
+| ✅ | **About 30 fps on screen** (DLSS and FSR 3 frame generation, on by default) | done 2026-11-30 |
 | ⬜ | Further into the story | next |
-| ⬜ | 30 fps | later |
+| ⬜ | 30 fps rendered, without frame generation | next |
 | ⬜ | Audio | later |
 
 ### Compared with other projects
@@ -161,17 +162,24 @@ git clone --recursive https://github.com/Click2x/bananatheftauto
 Then double-click `Leonida.bat` and choose **Play** (needs Python 3.12 or newer; the menu offers Rust and the C++ build
 tools when they're missing). The first start builds the runtime and translates the shaders (about 10 minutes); later starts
 take a minute or two.
+
+For DLSS and frame generation, double-click these once (each fetches its maker's own files; without
+them the game runs all the same):
+- `d3d12\Get-NVIDIA-DLSS.cmd`: NVIDIA's DLSS files (about 70 MB, from NVIDIA's GitHub). NVIDIA RTX cards.
+- `d3d12\Get-AMD-FSR.cmd`: AMD's FSR 3 frame generation files (about 30 MB, from AMD's GitHub). With them, frame
+  generation is on by default on cards without DLSS frame generation (RTX 20 and 30); `-NoFrameGen` turns it off.
+
 To get the latest version later, choose **Update** in the menu (step by step: **[UPDATING.md](UPDATING.md)**). A copy downloaded as a ZIP can't update itself; clone it
 with git once, as above.
 
 ## What it uses on your PC
 
-Measured on 2026-11-29 and 30 on the author's PC while playing (the Series S profile: 1280x720 rendered, stretched to
+Measured on 2026-11-29 and 30 on the author's PC while playing (the Series S profile: 1280x720 rendered, DLSS to
 the screen), on Jason's boat ride and in a 95-minute run on to the safe house:
 
 | | Author's PC: Core i7-12700K (12 cores, 20 threads), 64 GB RAM, RTX 3090 24 GB |
 |---|---|
-| Frame rate | 18 to 21 fps on the boat ride; 10 to 14 in the busier areas after it; 9 to 11 in the chases. Streaming with Discord at the same time costs about 2 to 3 fps |
+| Frame rate | With DLSS and FSR 3 frame generation (the default since 30 Nov): about 30 fps shown on the boat ride, from about 15 to 18 rendered. Without frame generation: 18 to 21 on the boat ride; 10 to 14 in the busier areas after it; 9 to 11 in the chases. Streaming with Discord at the same time costs about 2 to 3 fps |
 | CPU | about half of it: 10 of 20 threads busy |
 | RAM | 25 GB in use, 32 GB reserved by the game on the boat (the graphics driver's share included); the reserve grows to about 45 GB further into the story, then stays there |
 | Graphics card | busy about 92% of the time; about 14 GB of video memory on the boat, about 20 GB further into the story |
@@ -458,6 +466,8 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   assembly and validation.
 - NVIDIA's DLSS and Streamline files are fetched from NVIDIA's own repositories by `d3d12\Get-NVIDIA-DLSS.cmd`, under
   NVIDIA's licences; this repository does not carry them.
+- AMD's FSR 3 frame generation files (FidelityFX SDK) are fetched from AMD's own repository by `d3d12\Get-AMD-FSR.cmd`,
+  under AMD's licence; this repository does not carry them.
 - Logo: ["Grand Theft Auto VI" icon by SlyDevil](https://www.steamgriddb.com/icon/122618) on SteamGridDB.
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or

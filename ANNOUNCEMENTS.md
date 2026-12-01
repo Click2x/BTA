@@ -7,6 +7,22 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 30 Nov 2026 (evening): Milestone: about 30 fps on screen
+
+<p align="center"><img src="docs/updates/2026-11-30-30fps-card.png" width="80%" alt="Milestone: about 30 fps on screen, with DLSS and frame generation on by default"></p>
+
+- ✅ **About 30 fps on screen** on the boat ride (29 to 34), with DLSS and AMD's FSR 3 frame generation, now on by default
+- ℹ️ To be exact: frame generation shows about twice the frames the game renders. The game itself renders about 15 to 18 a
+  second there (18 to 21 without frame generation), and it reacts at that rate. 30 *rendered* is the next goal
+- ✅ Pools of water now look right (they were dark)
+- ✅ The blocks in the sky are gone, and so are the cloud patches drawn over faces
+- ✅ More of the game's shaders now translate properly
+- ✅ A fix from upstream Leonida for game time below 15 fps, tested in our own runs first
+- 🔧 Updating: update as usual, then double-click `d3d12\Get-NVIDIA-DLSS.cmd` and `d3d12\Get-AMD-FSR.cmd` once: see [UPDATING.md](UPDATING.md)
+- 🔧 Working on now: a few short hitches a second, then the rendered frame rate; specks on skin and hair
+
+---
+
 ## 30 Nov 2026: All the way to the safe house
 
 <p align="center"><img src="docs/updates/2026-11-30-update-card.png" width="80%" alt="All the way to the safe house: through the shootout and the plane"></p>
