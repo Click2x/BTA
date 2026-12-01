@@ -1555,6 +1555,45 @@ def cargo_path():
     return home_cargo if os.path.isfile(home_cargo) else None
 
 
+FSR_DLLS = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll")
+
+
+def step_frame_files(st):
+    """BTA: the files DLSS (NVIDIA cards) and FSR 3 frame generation (any card) need, offered with the other
+    prerequisites. They are their makers' own, fetched from NVIDIA's and AMD's GitHub by d3d12's scripts (which check
+    them); this repository carries neither. Asked once: a no is remembered (the .cmd named then gets it), and the
+    game runs without them, with a stretched picture and only the frames it renders."""
+    d3d = os.path.join(ROOT, "d3d12")
+    have = {
+        "dlss": os.path.isfile(os.path.join(d3d, "nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "x64", "nvsdk_ngx_d.lib")),
+        "fsr": all(os.path.isfile(os.path.join(d3d, "amd-sdk", "FidelityFX", "bin", n)) for n in FSR_DLLS),
+    }
+    wanted = []
+    if any("NVIDIA" in g.upper() for g in gpus()):
+        wanted.append(("dlss", "NVIDIA DLSS", "get-nvidia-sdks.ps1", "Get-NVIDIA-DLSS.cmd",
+                       "about 70 MB from NVIDIA's GitHub: a sharp picture from the game's 720p"))
+    wanted.append(("fsr", "AMD FSR 3 frame generation", "get-amd-fsr.ps1", "Get-AMD-FSR.cmd",
+                   "about 30 MB from AMD's GitHub: a steady 30 fps on screen"))
+    for key, label, script, cmd, why in wanted:
+        if have[key]:
+            line("ok", label, "files found")
+            continue
+        if st.get("declined_" + key):
+            line("warn", label, "not installed (you said no before): d3d12\\%s gets it" % cmd)
+            continue
+        if yesno("Download %s now (%s)" % (label, why), True):
+            rc = subprocess.call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                  os.path.join(d3d, "scripts", script)])
+            if rc == 0:
+                line("ok", label, "downloaded")
+            else:
+                line("bad", "%s did not download (exit code %s)." % (label, rc), "d3d12\\%s tries again" % cmd)
+        else:
+            st["declined_" + key] = True
+            save(st)
+            line("warn", label, "left out: d3d12\\%s gets it later" % cmd)
+
+
 def screen_play(st):
     heading("Play (Direct3D 12)")
     for text in ("This runs the game on Leonida's Direct3D 12 runtime (d3d12/), the one that plays: it builds the runtime "
@@ -1598,6 +1637,7 @@ def screen_play(st):
             pause()
             return
     line("ok", "C++ build tools", "found")
+    step_frame_files(st)
     series_x = yesno("Use the Series X profile (sharper, much slower) instead of Series S", st.get("d3d12_series_x", False))
     st["d3d12_series_x"] = series_x
     save(st)
