@@ -817,13 +817,22 @@ fn batch_stale(mode: u8, wrote: bool, in_list: impl FnOnce() -> bool, since: imp
 /// has looked). `builder`: it is the structure builder's, whose stores are not declared while it
 /// is quarantined.
 fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    let heap_reads = heap_reads_declared();
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
             !t.stores
-                || (!(t.stores_past_views || t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES))
+                || (!(t.stores_past_views
+                    || (!heap_reads && t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES)))
                     && crate::pipeline::stores_bound(&stage.shader, t))
         })
+}
+
+/// BTA: whether a program that only READS through views picked from the heap keeps a batch open
+/// (`LEONIDA_BATCH_HEAP_READS=0`: it ends it, as before). `stores_bound` already says no of every
+/// store through such a view, so the extra rule only ended batches at programs that read.
+fn heap_reads_declared() -> bool {
+    crate::toggled!("LEONIDA_BATCH_HEAP_READS")
 }
 
 /// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores.
@@ -843,7 +852,7 @@ fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
         if t.stores_past_views {
             return "scalar stores or code not known";
         }
-        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
+        if !heap_reads_declared() && t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
             return "views picked from the heap";
         }
         if !crate::pipeline::stores_bound(&stage.shader, t) {
