@@ -29,7 +29,7 @@ const MENU: usize = 12;
 pub const MODS: usize = MENU + 1;
 
 /// Frame-rate caps offered: the title's own pace, frames a second, none.
-const CAPS: [&str; 8] = ["Game", "30", "40", "60", "90", "120", "144", "None"];
+const CAPS: [&str; 9] = ["Game", "15", "30", "40", "60", "90", "120", "144", "None"];
 const WEATHERS: [&str; 9] = [
     "Extra sunny",
     "Clear",
@@ -760,9 +760,9 @@ mod tests {
         let cap = || *owner::CAP.lock().unwrap_or_else(|e| e.into_inner());
         let mut b = Leonida::new(Box::new(NotYet));
         assert!(b.available("misc.fps_cap").is_ok());
-        b.set("misc.fps_cap", Value::Index(3)).unwrap();
+        b.set("misc.fps_cap", Value::Index(4)).unwrap();
         assert_eq!(cap(), Cap::Fps(60));
-        assert_eq!(b.value("misc.fps_cap"), Value::Index(3));
+        assert_eq!(b.value("misc.fps_cap"), Value::Index(4));
         b.set("misc.fps_cap", Value::Index(CAPS.len() - 1)).unwrap();
         assert_eq!(cap(), Cap::Unlimited);
         assert_eq!(b.value("misc.fps_cap"), Value::Index(CAPS.len() - 1));
@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(cap(), Cap::Title);
         // A rate set elsewhere that is not offered shows as the nearest.
         *owner::CAP.lock().unwrap_or_else(|e| e.into_inner()) = Cap::Fps(80);
-        assert_eq!(b.value("misc.fps_cap"), Value::Index(4));
+        assert_eq!(b.value("misc.fps_cap"), Value::Index(5));
         *owner::CAP.lock().unwrap_or_else(|e| e.into_inner()) = Cap::Title;
     }
 
@@ -780,9 +780,10 @@ mod tests {
             assert_eq!(cap_index(cap_of(i)), i, "{name}");
         }
         assert_eq!(cap_of(0), Cap::Title);
-        assert_eq!(cap_of(1), Cap::Fps(30));
-        assert_eq!(cap_of(7), Cap::Unlimited);
-        assert_eq!(cap_index(Cap::Fps(1000)), 6);
+        assert_eq!(cap_of(1), Cap::Fps(15));
+        assert_eq!(cap_of(2), Cap::Fps(30));
+        assert_eq!(cap_of(8), Cap::Unlimited);
+        assert_eq!(cap_index(Cap::Fps(1000)), 7);
     }
 
     #[test]
