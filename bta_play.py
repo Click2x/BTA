@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import gc
 import tkinter as tk
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -202,6 +203,12 @@ def window(q, pr):
 
     root.after(150, tick)
     root.mainloop()
+    # Let the banner image go here, on the thread that owns Tk: if the garbage collector frees it later on the worker
+    # thread, Tcl aborts the whole launcher ("Tcl_AsyncDelete: async handler deleted by the wrong thread") and the
+    # game loses its console pipe.
+    root._img = None
+    img = None
+    gc.collect()
 
 
 def main():
