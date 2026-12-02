@@ -208,6 +208,68 @@ def state_for_line(state: str, line: str) -> str:
     return state
 
 
+# ---------------------------------------------------------------- key bindings
+
+# (name in keys.ini, where it counts, what it does, default keys): the same list as the game's `ACTIONS`
+KEY_ACTIONS = (
+    ("move_forward", "on foot", "Walk forward", "W"), ("move_back", "on foot", "Walk back", "S"),
+    ("move_left", "always", "Move / steer left", "A"), ("move_right", "always", "Move / steer right", "D"),
+    ("jump", "always", "Jump, handbrake", "Space"), ("sprint", "on foot", "Sprint", "LShift"),
+    ("crouch", "on foot", "Crouch", "LCtrl"), ("cover", "on foot", "Cover", "Q"),
+    ("shoot", "on foot", "Shoot", "MouseLeft"), ("aim", "on foot", "Aim", "MouseRight"),
+    ("interact", "on foot", "Interact", "E"), ("reload", "always", "Reload", "R"),
+    ("enter_exit", "always", "Enter / leave a vehicle", "F"), ("weapon_wheel", "always", "Weapon wheel", "Tab"),
+    ("look_behind", "always", "Look behind", "C"), ("pause", "always", "Pause", "Esc, P"),
+    ("map", "always", "Map", "M"), ("phone", "always", "Phone", "Up"),
+    ("hud_objective", "always", "HUD and objective", "Down, Z"), ("radio_menu", "always", "Radio menu", "Left"),
+    ("partner_menu", "always", "Partner menu", "Right"), ("accept", "always", "Accept", "Enter"),
+    ("back", "always", "Back", "Backspace"), ("button_y", "always", "Y button", "Y"),
+    ("look_up", "always", "Look up", "I"), ("look_down", "always", "Look down", "K"),
+    ("look_left", "always", "Look left", "J"), ("look_right", "always", "Look right", "L"),
+    ("accelerate", "vehicle", "Accelerate", "W"), ("brake_reverse", "vehicle", "Brake, reverse", "S"),
+    ("lean_forward", "vehicle", "Lean / nose forward", "LShift, Num8"),
+    ("lean_back", "vehicle", "Lean / nose back", "LCtrl, Num5"),
+    ("roll_left", "vehicle", "Roll left", "Num4"), ("roll_right", "vehicle", "Roll right", "Num6"),
+    ("horn", "vehicle", "Horn", "E"), ("vehicle_shoot", "vehicle", "Shoot from a vehicle", "MouseLeft"),
+    ("duck_lights", "vehicle", "Duck, headlights", "X, H"), ("radio_wheel", "vehicle", "Radio wheel", "Q"),
+)
+
+
+def keys_ini_path() -> str:
+    return os.path.join(local_data_dir(), "BananaTheftAuto", "keys.ini")
+
+
+def read_keys(path: str | None = None) -> dict:
+    """The player's bindings as {action: "Key, Key"}; only what differs from the defaults is in the file."""
+    out: dict = {}
+    try:
+        with open(path or keys_ini_path(), encoding="utf-8-sig") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line[0] in "#;[" or "=" not in line:
+                    continue
+                name, keys = line.split("=", 1)
+                out[name.strip().lower().replace(" ", "_").replace("-", "_")] = keys.strip()
+    except OSError:
+        pass
+    return out
+
+
+def write_keys(bindings: dict, path: str | None = None) -> None:
+    """Writes `bindings` ({action: "Key, Key"}), only the actions that differ from the defaults."""
+    defaults = {name: keys for name, _where, _what, keys in KEY_ACTIONS}
+    lines = ["# Banana Theft Auto key bindings. One action per line: name = Key, Key",
+             "# Keys: A-Z, 0-9, F1-F12, Space, Tab, Enter, Esc, Backspace, Up, Down, Left, Right, LShift, LCtrl,",
+             "# Num0-Num9, MouseLeft, MouseRight, or vk:0x41. Use none to unbind an action."]
+    for name, keys in bindings.items():
+        if name in defaults and keys.strip().lower() != defaults[name].lower():
+            lines.append(f"{name} = {keys.strip()}")
+    target = path or keys_ini_path()
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
 # ---------------------------------------------------------------- folders
 
 def local_data_dir() -> str:
@@ -378,7 +440,7 @@ def run_gui() -> int:
         return 1
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Mods", "Saves", "Tools", "About")
+        PAGES = ("Play", "Settings", "Keys", "Mods", "Saves", "Tools", "About")
 
         def __init__(self, root):
             self.root = root
@@ -409,6 +471,7 @@ def run_gui() -> int:
                 page.grid(row=0, column=0, sticky="nsew")
             self.build_play()
             self.build_settings()
+            self.build_keys()
             self.build_mods()
             self.build_saves()
             self.build_tools()
@@ -738,6 +801,82 @@ def run_gui() -> int:
             except OSError as exc:
                 self.saved_var.set(f"Could not save: {exc}")
             self.refresh_hint()
+
+        # ---- Keys
+        def build_keys(self):
+            page = self.pages["Keys"]
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            inner = ttk.Frame(page, padding=(28, 22))
+            inner.grid(row=0, column=0, sticky="nsew")
+            inner.columnconfigure(0, weight=1)
+            inner.rowconfigure(2, weight=1)
+            ttk.Label(inner, text="Keys", font=("Segoe UI", 20, "bold")).grid(row=0, column=0, sticky="w")
+            ttk.Label(inner, text="Pick an action, type the keys you want (for example V or Space, V), press Set, "
+                                  "then Save. It applies the next time you press Play.",
+                      style="Muted.TLabel", wraplength=760).grid(row=1, column=0, sticky="w", pady=(2, 10))
+            self.keys_tree = ttk.Treeview(inner, columns=("what", "where", "keys"), show="headings",
+                                          selectmode="browse")
+            for column, title, width in (("what", "Action", 260), ("where", "Counts", 90), ("keys", "Keys", 260)):
+                self.keys_tree.heading(column, text=title)
+                self.keys_tree.column(column, width=width, anchor="w")
+            self.keys_tree.grid(row=2, column=0, sticky="nsew")
+            self.keys_tree.bind("<<TreeviewSelect>>", lambda _e: self.keys_pick())
+            self.key_values = {name: keys for name, _w, _x, keys in KEY_ACTIONS}
+            self.key_values.update({k: v for k, v in read_keys().items() if k in self.key_values})
+            for name, where, what, _keys in KEY_ACTIONS:
+                self.keys_tree.insert("", "end", iid=name, values=(what, where, self.key_values[name]))
+            row = ttk.Frame(inner)
+            row.grid(row=3, column=0, sticky="w", pady=(12, 0))
+            self.key_entry = tk.StringVar()
+            ttk.Entry(row, textvariable=self.key_entry, width=26).pack(side="left")
+            ttk.Button(row, text="Set", command=self.keys_set).pack(side="left", padx=8)
+            ttk.Button(row, text="Default", command=self.keys_default).pack(side="left")
+            ttk.Button(row, text="Save", command=self.keys_save).pack(side="left", padx=(24, 0))
+            ttk.Button(row, text="Reset all", command=self.keys_reset).pack(side="left", padx=8)
+            self.keys_note = tk.StringVar(value="Names: A-Z, 0-9, F1-F12, Space, Tab, Enter, Esc, Backspace, arrows, "
+                                                "LShift, LCtrl, Num0-9, MouseLeft, MouseRight.")
+            ttk.Label(inner, textvariable=self.keys_note, style="Muted.TLabel", wraplength=760).grid(
+                row=4, column=0, sticky="w", pady=(8, 0))
+
+        def keys_pick(self):
+            selected = self.keys_tree.selection()
+            if selected:
+                self.key_entry.set(self.key_values[selected[0]])
+
+        def keys_show(self, name):
+            what, where = self.keys_tree.item(name, "values")[:2]
+            self.keys_tree.item(name, values=(what, where, self.key_values[name]))
+
+        def keys_set(self):
+            selected = self.keys_tree.selection()
+            if not selected:
+                return
+            text = self.key_entry.get().strip()
+            self.key_values[selected[0]] = text if text else "none"
+            self.keys_show(selected[0])
+
+        def keys_default(self):
+            selected = self.keys_tree.selection()
+            if not selected:
+                return
+            self.key_values[selected[0]] = dict((n, k) for n, _w, _x, k in KEY_ACTIONS)[selected[0]]
+            self.keys_show(selected[0])
+            self.key_entry.set(self.key_values[selected[0]])
+
+        def keys_reset(self):
+            for name, _where, _what, keys in KEY_ACTIONS:
+                self.key_values[name] = keys
+                self.keys_show(name)
+            self.keys_note.set("All actions are back to the defaults. Press Save to keep that.")
+
+        def keys_save(self):
+            try:
+                write_keys(self.key_values)
+            except OSError as exc:
+                messagebox.showerror("Keys", f"Could not save the keys: {exc}")
+                return
+            self.keys_note.set(f"Saved to {keys_ini_path()}. It applies the next time you press Play.")
 
         # ---- Mods
         def build_mods(self):
