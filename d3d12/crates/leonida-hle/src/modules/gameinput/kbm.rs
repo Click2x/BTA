@@ -190,12 +190,13 @@ const ACTIONS: &[Action] = &[
     // Phone and menus: accept, back.
     act("accept", Scope::Shared, To::Button(A), &[VK_RETURN]),
     act("back", Scope::Shared, To::Button(B), &[VK_BACK]),
-    // Not GTA V's: the pad-named keys of the layout before, where GTA V has nothing on them.
-    act("button_y", Scope::Shared, To::Button(Y), &[b'Y']),
-    act("look_up", Scope::Shared, To::RightY(1.0), &[b'I']),
-    act("look_down", Scope::Shared, To::RightY(-1.0), &[b'K']),
-    act("look_left", Scope::Shared, To::RightX(-1.0), &[b'J']),
-    act("look_right", Scope::Shared, To::RightX(1.0), &[b'L']),
+    // Not in GTA V's or FiveM's defaults (the mouse is the right stick): unbound until a player binds them. The
+    // layout before had Y, I, K, J and L here.
+    act("button_y", Scope::Shared, To::Button(Y), &[]),
+    act("look_up", Scope::Shared, To::RightY(1.0), &[]),
+    act("look_down", Scope::Shared, To::RightY(-1.0), &[]),
+    act("look_left", Scope::Shared, To::RightX(-1.0), &[]),
+    act("look_right", Scope::Shared, To::RightX(1.0), &[]),
     // On foot.
     act("move_forward", Scope::Foot, To::LeftY(1.0), &[b'W']),
     act("move_back", Scope::Foot, To::LeftY(-1.0), &[b'S']),
@@ -696,13 +697,12 @@ mod tests {
             (VK_RETURN, A),
             (VK_BACK, B),
             (b'Z', DOWN),
-            (b'Y', Y),
         ] {
             assert_eq!(foot(&[key]), button(bit), "key {key:#x}");
         }
-        assert_eq!(foot(b"IL"), PadState { right_x: 1.0, right_y: 1.0, ..Default::default() });
-        // GTA V keys whose action has no known pad button: nothing. So are the old layout's trigger keys.
-        for key in *b"VGXHOTBN1234567890" {
+        // GTA V keys whose action has no known pad button: nothing. So are the old layout's trigger keys and its
+        // Y, I, J, K and L, which FiveM's defaults do not have either.
+        for key in *b"VGXHOTBN1234567890YIJKL" {
             assert_eq!(foot(&[key]), PadState::default(), "key {}", key as char);
         }
         assert_eq!(foot(&[VK_CAPITAL, VK_NUMPAD8, VK_NUMPAD5, VK_LMENU, VK_RMENU]), PadState::default());
@@ -1121,10 +1121,14 @@ mod tests {
 
     #[test]
     fn names_are_forgiving_about_case_and_spaces() {
-        let r = parse_rebinds("Move Forward = I\nLOOK-BEHIND = B");
+        let r = parse_rebinds("Move Forward = I\nLOOK-BEHIND = B\nlook up = I");
         assert!(r.problems.is_empty(), "{:?}", r.problems);
-        assert_eq!(r.set.len(), 2);
-        assert_eq!(pad_with(&r, false, &[b'I']).left_y, 1.0);
+        assert_eq!(r.set.len(), 3);
+        // I walks and looks up once both are bound to it.
+        let pad = pad_with(&r, false, &[b'I']);
+        assert_eq!((pad.left_y, pad.right_y), (1.0, 1.0));
+        // The unbound-by-default actions can be bound.
+        assert_eq!(pad_with(&parse_rebinds("button_y = N"), false, &[b'N']).buttons, Y);
     }
 
     #[test]
