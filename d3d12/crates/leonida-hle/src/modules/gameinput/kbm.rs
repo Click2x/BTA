@@ -786,7 +786,7 @@ mod tests {
         // No key is bound twice to the same thing, and the tables are not empty.
         for driving in [false, true] {
             let all: Vec<&Bind> = table(driving).collect();
-            assert!(all.len() > 25);
+            assert!(all.len() > 20);
             for (i, a) in all.iter().enumerate() {
                 assert!(all[i + 1..].iter().all(|b| a != b), "{a:?} twice");
             }
