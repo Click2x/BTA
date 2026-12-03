@@ -386,7 +386,9 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
-        $settings.LEONIDA_FG_LIMIT_FPS = '28'
+        # BTA dev (2026-12-02): the target is raised to 30 rendered, 60 shown at 2x (was 14 / 28). Where the card or
+        # the scene cannot hold it the title simply runs below the limit; the measurements above were for 28.
+        $settings.LEONIDA_FG_LIMIT_FPS = '60'
     }
 }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
@@ -532,7 +534,8 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
         # paced (its own game step stops at 1/15 s). Measured with PresentMon on the boat ride, RTX 3090, Series S:
         # 29.4 shown a second, 33.1 ms between frames typically, the CPU a quarter less busy than uncapped (35 shown,
         # less even). A cap set in the F1 menu or -More (LEONIDA_FPS_CAP) stays as set.
-        if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '15' }
+        # BTA dev (2026-12-02): raised to 30 rendered (60 shown at 2x); the frame generation factor stays 2x.
+        if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '30' }
     }
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
