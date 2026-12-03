@@ -492,6 +492,10 @@ if (-not $settings.ContainsKey('LEONIDA_MENU')) { $settings.LEONIDA_MENU = '0' }
 # 64 GB, 20 minutes: 21.9 GB in RAM against 26.6 (30.1 GB committed against 34.7), frame times the same or better.
 # -More @{LEONIDA_LEAN_RAM='0'}: as before.
 if (-not $settings.ContainsKey('LEONIDA_LEAN_RAM')) { $settings.LEONIDA_LEAN_RAM = '1' }
+# BTA dev (2026-12-03): switches that passed paired runs and clean three-scene tours; -More @{LEONIDA_<NAME>='0'}: off.
+foreach ($name in 'INDEX_HEAP_SPANS', 'TAKE_BLOCKS', 'COPY_SCOPED', 'PORT_DESCRIPTORS') {
+    if (-not $settings.ContainsKey("LEONIDA_$name")) { $settings["LEONIDA_$name"] = '1' }
+}
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
