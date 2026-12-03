@@ -34,6 +34,19 @@ same PC don't touch them (and it doesn't touch theirs):
 - Logs: `%LOCALAPPDATA%\BananaTheftAuto\logs`.
 - The shader cache stays shared: each build keeps its own entries in it, and nothing has to be prepared again.
 
+## Updating to the 2 Dec build (rebindable keys)
+
+1. Update as usual (**U**, then **Y**), or run `git pull` in your folder. Close the launcher and open it again.
+2. Choose **Play**. The first start rebuilds the runtime (a few minutes).
+
+What is new:
+- **Keys page in the launcher.** Pick an action, type the keys you want (for example `V` or `Space, V`), press **Set**, then **Save**.
+  It applies the next time you press Play. **Default** puts one action back, **Reset all** puts every action back.
+- **The defaults are GTA V's and FiveM's.** W, A, S, D, Left Shift to sprint, Space to jump, F to enter a vehicle, and so on.
+  The extra keys Y, I, J, K and L, which are not in either, now start unbound; you can bind them again.
+- The choices are saved in `%LOCALAPPDATA%\BananaTheftAuto\keys.ini`, one line per changed action (`jump = V`). Delete the file to go back
+  to the defaults. A line the game cannot read is skipped and noted in the log; the rest still apply.
+
 ## Updating to the 1 Dec build (a steady 30 fps on screen)
 
 1. Update as usual (**U**, then **Y**). **Play** rebuilds the runtime by itself.
