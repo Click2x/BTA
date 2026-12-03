@@ -2208,9 +2208,9 @@ mod tests {
         assert_eq!(got[..4], keys[..]);
         release(r);
 
-        // The pad: GTA V's layout on foot, where V is no trigger.
+        // The pad: GTA V's layout on foot, where V is no trigger and L (the old layout's right stick) is unbound.
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(r), PadState { buttons: A, left_y: 1.0, right_x: 1.0, ..Default::default() });
+        assert_eq!(pad(r), PadState { buttons: A, left_y: 1.0, ..Default::default() });
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));

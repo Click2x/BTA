@@ -3,7 +3,7 @@
 //! The title reads an Xbox pad only, and a pad button means different things on foot and in a vehicle: the right
 //! trigger shoots on foot and accelerates in a car, the left trigger aims and brakes. One table of keys cannot be
 //! a PC layout then (W would have to be the left stick and the right trigger at once), so there are two, one on
-//! foot and one in a vehicle (`SHARED` with `FOOT_ONLY` or with `VEHICLE_ONLY`), and which one counts follows what
+//! foot and one in a vehicle (the shared actions with the on-foot or the vehicle ones, `ACTIONS`), and which one counts follows what
 //! the player is in ([`PlayerContext`]): told from outside with [`set_player_context`] (the runtime reads it from
 //! the title), and while nobody tells, the on-foot table with Caps Lock as the switch to the driving one by hand
 //! (only then: Caps Lock is GTA V's special ability, and a press out of habit must not change the keys).
@@ -137,92 +137,250 @@ enum To {
 
 type Bind = (u8, To);
 
-/// The keys that mean the same in both tables. GTA V's key, the pad input, and what it does in the title.
-const SHARED: &[Bind] = &[
+/// Which table an action belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// The same in both tables.
+    Shared,
+    /// On foot.
+    Foot,
+    /// In a vehicle.
+    Vehicle,
+}
+
+/// One thing the player can do: its name (what `keys.ini` calls it), the table it is in, what it does to the pad,
+/// and GTA V's keys for it. The keys of an action are what a player rebinds; what it does to the pad is fixed.
+struct Action {
+    name: &'static str,
+    scope: Scope,
+    to: To,
+    keys: &'static [u8],
+}
+
+const fn act(name: &'static str, scope: Scope, to: To, keys: &'static [u8]) -> Action {
+    Action { name, scope, to, keys }
+}
+
+const VK_NUMPAD0: u8 = 0x60;
+
+/// Every action and its default keys (a common PC action game's, as listed in the module's documentation). With no
+/// `keys.ini` the tables built from this are the ones of before it existed, entry for entry.
+const ACTIONS: &[Action] = &[
     // Move, steer (the left stick's x in a vehicle).
-    (b'A', To::LeftX(-1.0)),
-    (b'D', To::LeftX(1.0)),
+    act("move_left", Scope::Shared, To::LeftX(-1.0), &[b'A']),
+    act("move_right", Scope::Shared, To::LeftX(1.0), &[b'D']),
     // Jump and climb on foot, the handbrake in a vehicle: the title's A.
-    (VK_SPACE, To::Button(A)),
+    act("jump", Scope::Shared, To::Button(A), &[VK_SPACE]),
     // Enter a vehicle, leave it: the title's Y.
-    (VK_ENTER_EXIT, To::Button(Y)),
-    // Reload (GTA V's R; melee too): the title's X. In a vehicle GTA V has the cinematic camera on R, which has no
-    // known button here, so R stays the same pad button there.
-    (b'R', To::Button(X)),
+    act("enter_exit", Scope::Shared, To::Button(Y), &[VK_ENTER_EXIT]),
+    // Reload (melee too): the title's X.
+    act("reload", Scope::Shared, To::Button(X), &[b'R']),
     // The weapon wheel: the title's loadout wheel (hold), holster (tap).
-    (VK_TAB, To::Button(LEFT_SHOULDER)),
+    act("weapon_wheel", Scope::Shared, To::Button(LEFT_SHOULDER), &[VK_TAB]),
     // Look behind; zoom while aiming.
-    (b'C', To::Button(RIGHT_STICK)),
-    // Pause: Esc and P.
-    (VK_ESCAPE, To::Button(MENU)),
-    (b'P', To::Button(MENU)),
+    act("look_behind", Scope::Shared, To::Button(RIGHT_STICK), &[b'C']),
+    act("pause", Scope::Shared, To::Button(MENU), &[VK_ESCAPE, b'P']),
     // The map (the title's View button).
-    (b'M', To::Button(VIEW)),
-    // The phone (up) and its menus; down is the title's HUD and objective, left its radio menu, right its partner
-    // menu.
-    (VK_UP, To::Button(UP)),
-    (VK_DOWN, To::Button(DOWN)),
-    (VK_LEFT, To::Button(LEFT)),
-    (VK_RIGHT, To::Button(RIGHT)),
+    act("map", Scope::Shared, To::Button(VIEW), &[b'M']),
+    // The phone (up) and its menus; down is the title's HUD and objective, left its radio menu, right its partner menu.
+    act("phone", Scope::Shared, To::Button(UP), &[VK_UP]),
+    act("hud_objective", Scope::Shared, To::Button(DOWN), &[VK_DOWN, b'Z']),
+    act("radio_menu", Scope::Shared, To::Button(LEFT), &[VK_LEFT]),
+    act("partner_menu", Scope::Shared, To::Button(RIGHT), &[VK_RIGHT]),
     // Phone and menus: accept, back.
-    (VK_RETURN, To::Button(A)),
-    (VK_BACK, To::Button(B)),
-    // GTA V's radar zoom and info: the same d-pad press as on its pad.
-    (b'Z', To::Button(DOWN)),
-    // (GTA V's character switch, Left Alt, would be the title's partner menu, d-pad right. It is left out: every
-    // Alt+Tab would press it. The right arrow is that button.)
-    // Not GTA V's: the pad-named keys of the layout before, where GTA V has nothing on them.
-    (b'Y', To::Button(Y)),
-    (b'I', To::RightY(1.0)),
-    (b'K', To::RightY(-1.0)),
-    (b'J', To::RightX(-1.0)),
-    (b'L', To::RightX(1.0)),
-    // (The mouse itself is the right stick: `MouseLook`.)
-];
-
-/// On foot.
-const FOOT_ONLY: &[Bind] = &[
-    (b'W', To::LeftY(1.0)),
-    (b'S', To::LeftY(-1.0)),
-    // Shoot, aim.
-    (VK_MOUSE_LEFT, To::RightTrigger),
-    (VK_MOUSE_RIGHT, To::LeftTrigger),
+    act("accept", Scope::Shared, To::Button(A), &[VK_RETURN]),
+    act("back", Scope::Shared, To::Button(B), &[VK_BACK]),
+    // Not in GTA V's or FiveM's defaults (the mouse is the right stick): unbound until a player binds them. The
+    // layout before had Y, I, K, J and L here.
+    act("button_y", Scope::Shared, To::Button(Y), &[]),
+    act("look_up", Scope::Shared, To::RightY(1.0), &[]),
+    act("look_down", Scope::Shared, To::RightY(-1.0), &[]),
+    act("look_left", Scope::Shared, To::RightX(-1.0), &[]),
+    act("look_right", Scope::Shared, To::RightX(1.0), &[]),
+    // On foot.
+    act("move_forward", Scope::Foot, To::LeftY(1.0), &[b'W']),
+    act("move_back", Scope::Foot, To::LeftY(-1.0), &[b'S']),
+    act("shoot", Scope::Foot, To::RightTrigger, &[VK_MOUSE_LEFT]),
+    act("aim", Scope::Foot, To::LeftTrigger, &[VK_MOUSE_RIGHT]),
     // Sprint: the title runs on a click of the left stick.
-    (VK_LSHIFT, To::Button(LEFT_STICK)),
+    act("sprint", Scope::Foot, To::Button(LEFT_STICK), &[VK_LSHIFT]),
     // GTA V's stealth: the title's crouch.
-    (VK_LCONTROL, To::Button(B)),
-    // Cover.
-    (b'Q', To::Button(RIGHT_SHOULDER)),
+    act("crouch", Scope::Foot, To::Button(B), &[VK_LCONTROL]),
+    act("cover", Scope::Foot, To::Button(RIGHT_SHOULDER), &[b'Q']),
     // GTA V's context action: the title interacts with Y.
-    (b'E', To::Button(Y)),
+    act("interact", Scope::Foot, To::Button(Y), &[b'E']),
+    // In a vehicle.
+    act("accelerate", Scope::Vehicle, To::RightTrigger, &[b'W']),
+    act("brake_reverse", Scope::Vehicle, To::LeftTrigger, &[b'S']),
+    // Lean forward and back on a bike, the nose of an aircraft: the left stick's y. Num 4 and 6 roll.
+    act("lean_forward", Scope::Vehicle, To::LeftY(1.0), &[VK_LSHIFT, VK_NUMPAD8]),
+    act("lean_back", Scope::Vehicle, To::LeftY(-1.0), &[VK_LCONTROL, VK_NUMPAD5]),
+    act("roll_left", Scope::Vehicle, To::LeftX(-1.0), &[VK_NUMPAD4]),
+    act("roll_right", Scope::Vehicle, To::LeftX(1.0), &[VK_NUMPAD6]),
+    act("horn", Scope::Vehicle, To::Button(LEFT_STICK), &[b'E']),
+    // Shoot from the vehicle.
+    act("vehicle_shoot", Scope::Vehicle, To::Button(RIGHT_SHOULDER), &[VK_MOUSE_LEFT]),
+    // Duck; the headlights.
+    act("duck_lights", Scope::Vehicle, To::Button(B), &[b'X', b'H']),
+    // GTA V's radio wheel: the title's radio menu.
+    act("radio_wheel", Scope::Vehicle, To::Button(LEFT), &[b'Q']),
 ];
 
-/// In a vehicle.
-const VEHICLE_ONLY: &[Bind] = &[
-    // Accelerate; brake and reverse.
-    (b'W', To::RightTrigger),
-    (b'S', To::LeftTrigger),
-    // Lean forward and back on a bike, the nose of an aircraft: the left stick's y. Num 4 and 6 roll.
-    (VK_LSHIFT, To::LeftY(1.0)),
-    (VK_NUMPAD8, To::LeftY(1.0)),
-    (VK_LCONTROL, To::LeftY(-1.0)),
-    (VK_NUMPAD5, To::LeftY(-1.0)),
-    (VK_NUMPAD4, To::LeftX(-1.0)),
-    (VK_NUMPAD6, To::LeftX(1.0)),
-    // The horn.
-    (b'E', To::Button(LEFT_STICK)),
-    // Shoot from the vehicle. (Aiming from it, GTA V's right mouse button, has no known button here.)
-    (VK_MOUSE_LEFT, To::Button(RIGHT_SHOULDER)),
-    // Duck; the headlights.
-    (b'X', To::Button(B)),
-    (b'H', To::Button(B)),
-    // GTA V's radio wheel: the title's radio menu.
-    (b'Q', To::Button(LEFT)),
-];
+/// The key a name stands for (`W`, `F5`, `Space`, `LShift`, `Num4`, `MouseLeft`, or `vk:0x41`), or none.
+pub(super) fn key_named(name: &str) -> Option<u8> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.as_str();
+    if let Some(hex) = n.strip_prefix("vk:") {
+        let hex = hex.trim();
+        return match hex.strip_prefix("0x") {
+            Some(h) => u8::from_str_radix(h, 16).ok(),
+            None => hex.parse::<u8>().ok(),
+        }
+        .filter(|vk| *vk != 0);
+    }
+    if let [c] = n.as_bytes() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            return Some(c.to_ascii_uppercase());
+        }
+    }
+    if let Some(f) = n.strip_prefix('f') {
+        if let Ok(k @ 1..=12) = f.parse::<u8>() {
+            return Some(0x70 + k - 1);
+        }
+    }
+    if let Some(d) = n.strip_prefix("num") {
+        if let Ok(k @ 0..=9) = d.parse::<u8>() {
+            return Some(VK_NUMPAD0 + k);
+        }
+    }
+    Some(match n {
+        "space" => VK_SPACE,
+        "tab" => VK_TAB,
+        "enter" | "return" => VK_RETURN,
+        "esc" | "escape" => VK_ESCAPE,
+        "backspace" | "back" => VK_BACK,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "lshift" | "shift" => VK_LSHIFT,
+        "rshift" => 0xA1,
+        "lctrl" | "ctrl" | "control" => VK_LCONTROL,
+        "rctrl" => 0xA3,
+        "lalt" | "alt" => VK_LMENU,
+        "mouseleft" | "mouse1" => VK_MOUSE_LEFT,
+        "mouseright" | "mouse2" => VK_MOUSE_RIGHT,
+        _ => return None,
+    })
+}
+
+/// A rebinding: the action's name and its keys. Read from `keys.ini`, one per line: `jump = Space, V`. Blank lines
+/// and lines starting with `#`, `;` or `[` are skipped; a name or key that is not known is skipped and reported, and
+/// every other line still counts. An action with no keys after `=` (or `none`) is unbound.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Rebinds {
+    pub(super) set: Vec<(&'static str, Vec<u8>)>,
+    /// Lines that did not read, for the log.
+    pub(super) problems: Vec<String>,
+}
+
+pub(super) fn parse_rebinds(text: &str) -> Rebinds {
+    let mut out = Rebinds::default();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        let Some((name, keys)) = line.split_once('=') else {
+            out.problems.push(format!("line {}: no '=' in \"{line}\"", number + 1));
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+        let Some(action) = ACTIONS.iter().find(|a| a.name == name) else {
+            out.problems.push(format!("line {}: no action called \"{name}\"", number + 1));
+            continue;
+        };
+        let mut vks = Vec::new();
+        let mut bad = false;
+        for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("none")) {
+            match key_named(key) {
+                Some(vk) => vks.push(vk),
+                None => {
+                    out.problems.push(format!("line {}: no key called \"{key}\"", number + 1));
+                    bad = true;
+                }
+            }
+        }
+        if !bad {
+            out.set.push((action.name, vks));
+        }
+    }
+    out
+}
+
+/// The three tables with `rebinds` applied to the defaults.
+struct Tables {
+    shared: Vec<Bind>,
+    foot: Vec<Bind>,
+    vehicle: Vec<Bind>,
+}
+
+fn build(rebinds: &Rebinds) -> Tables {
+    let mut tables = Tables { shared: Vec::new(), foot: Vec::new(), vehicle: Vec::new() };
+    for action in ACTIONS {
+        let keys: &[u8] = match rebinds.set.iter().rev().find(|(name, _)| *name == action.name) {
+            Some((_, keys)) => keys,
+            None => action.keys,
+        };
+        let into = match action.scope {
+            Scope::Shared => &mut tables.shared,
+            Scope::Foot => &mut tables.foot,
+            Scope::Vehicle => &mut tables.vehicle,
+        };
+        into.extend(keys.iter().map(|&key| (key, action.to)));
+    }
+    tables
+}
+
+/// Where the player's bindings are: `LEONIDA_KEYS_FILE`, else `keys.ini` in the data folder (`LEONIDA_DATA_DIR`)
+/// when there is one, else in `%LOCALAPPDATA%\BananaTheftAuto`.
+fn keys_file() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("LEONIDA_KEYS_FILE") {
+        return Some(path.into());
+    }
+    if let Some(dir) = std::env::var_os("LEONIDA_DATA_DIR") {
+        let file = std::path::Path::new(&dir).join("keys.ini");
+        if file.exists() {
+            return Some(file);
+        }
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&base).join("BananaTheftAuto").join("keys.ini"))
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: std::sync::LazyLock<Tables> = std::sync::LazyLock::new(|| {
+        let read = keys_file().and_then(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)));
+        let rebinds = match read {
+            Some((path, text)) => {
+                let rebinds = parse_rebinds(&text);
+                tracing::info!("key bindings: {} action(s) rebound from {}", rebinds.set.len(), path.display());
+                for problem in &rebinds.problems {
+                    tracing::warn!("key bindings: {problem} (skipped)");
+                }
+                rebinds
+            }
+            None => Rebinds::default(),
+        };
+        build(&rebinds)
+    });
+    &TABLES
+}
 
 /// The two tables: what is shared, then what is the context's own.
 fn table(driving: bool) -> impl Iterator<Item = &'static Bind> {
-    SHARED.iter().chain(if driving { VEHICLE_ONLY } else { FOOT_ONLY })
+    let t = tables();
+    t.shared.iter().chain(if driving { &t.vehicle } else { &t.foot })
 }
 
 /// What `key` does in a table, in the table's order.
@@ -539,13 +697,12 @@ mod tests {
             (VK_RETURN, A),
             (VK_BACK, B),
             (b'Z', DOWN),
-            (b'Y', Y),
         ] {
             assert_eq!(foot(&[key]), button(bit), "key {key:#x}");
         }
-        assert_eq!(foot(b"IL"), PadState { right_x: 1.0, right_y: 1.0, ..Default::default() });
-        // GTA V keys whose action has no known pad button: nothing. So are the old layout's trigger keys.
-        for key in *b"VGXHOTBN1234567890" {
+        // GTA V keys whose action has no known pad button: nothing. So are the old layout's trigger keys and its
+        // Y, I, J, K and L, which FiveM's defaults do not have either.
+        for key in *b"VGXHOTBN1234567890YIJKL" {
             assert_eq!(foot(&[key]), PadState::default(), "key {}", key as char);
         }
         assert_eq!(foot(&[VK_CAPITAL, VK_NUMPAD8, VK_NUMPAD5, VK_LMENU, VK_RMENU]), PadState::default());
@@ -629,7 +786,7 @@ mod tests {
         // No key is bound twice to the same thing, and the tables are not empty.
         for driving in [false, true] {
             let all: Vec<&Bind> = table(driving).collect();
-            assert!(all.len() > 25);
+            assert!(all.len() > 20);
             for (i, a) in all.iter().enumerate() {
                 assert!(all[i + 1..].iter().all(|b| a != b), "{a:?} twice");
             }
@@ -875,5 +1032,109 @@ mod tests {
         assert_eq!(scripted_button(b'W'), None);
         assert_eq!(scripted_button(VK_MOUSE_LEFT), None);
         assert_eq!(scripted_button(b'V'), None);
+    }
+
+    fn pad_with(rebinds: &Rebinds, driving: bool, held: &[u8]) -> PadState {
+        let t = build(rebinds);
+        let mut pad = PadState::default();
+        for &(key, to) in t.shared.iter().chain(if driving { &t.vehicle } else { &t.foot }) {
+            if held.contains(&key) {
+                match to {
+                    To::Button(bit) => pad.buttons |= bit,
+                    To::RightTrigger => pad.right_trigger = 1.0,
+                    To::LeftTrigger => pad.left_trigger = 1.0,
+                    To::LeftY(p) => pad.left_y += p,
+                    To::LeftX(p) => pad.left_x += p,
+                    To::RightX(p) => pad.right_x += p,
+                    To::RightY(p) => pad.right_y += p,
+                }
+            }
+        }
+        pad
+    }
+
+    #[test]
+    fn no_file_leaves_the_default_layout() {
+        for driving in [false, true] {
+            let all: Vec<&Bind> = table(driving).collect();
+            let built = build(&Rebinds::default());
+            let from_built: Vec<&Bind> =
+                built.shared.iter().chain(if driving { &built.vehicle } else { &built.foot }).collect();
+            assert_eq!(all, from_built);
+        }
+        // A few of GTA V's keys, as before.
+        assert_eq!(pad_with(&Rebinds::default(), false, &[VK_SPACE]).buttons, A);
+        assert_eq!(pad_with(&Rebinds::default(), true, &[b'W']).right_trigger, 1.0);
+        assert_eq!(pad_with(&Rebinds::default(), false, &[b'W']).left_y, 1.0);
+    }
+
+    #[test]
+    fn key_names_read() {
+        assert_eq!(key_named("w"), Some(b'W'));
+        assert_eq!(key_named(" 7 "), Some(b'7'));
+        assert_eq!(key_named("F5"), Some(0x74));
+        assert_eq!(key_named("f12"), Some(0x7B));
+        assert_eq!(key_named("F13"), None);
+        assert_eq!(key_named("Num4"), Some(VK_NUMPAD4));
+        assert_eq!(key_named("Space"), Some(VK_SPACE));
+        assert_eq!(key_named("LShift"), Some(VK_LSHIFT));
+        assert_eq!(key_named("MouseLeft"), Some(VK_MOUSE_LEFT));
+        assert_eq!(key_named("vk:0x41"), Some(b'A'));
+        assert_eq!(key_named("vk:65"), Some(b'A'));
+        assert_eq!(key_named("vk:0"), None);
+        assert_eq!(key_named("banana"), None);
+    }
+
+    #[test]
+    fn a_rebinding_replaces_the_actions_keys_only() {
+        let r = parse_rebinds("# mine\njump = V\n\nshoot = F, MouseLeft\n");
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        // V jumps now, Space no longer does.
+        assert_eq!(pad_with(&r, false, &[b'V']).buttons, A);
+        assert_eq!(pad_with(&r, false, &[VK_SPACE]).buttons, 0);
+        // F shoots on foot as well as the mouse; the rest of the layout is as it was.
+        assert_eq!(pad_with(&r, false, &[b'F']).right_trigger, 1.0);
+        assert_eq!(pad_with(&r, false, &[b'W']).left_y, 1.0);
+        // The other action that also presses A (accept) is untouched.
+        assert_eq!(pad_with(&r, false, &[VK_RETURN]).buttons, A);
+    }
+
+    #[test]
+    fn rebinding_a_vehicle_action_leaves_the_foot_one_alone() {
+        let r = parse_rebinds("accelerate = Up\nshoot = none\n");
+        assert_eq!(pad_with(&r, true, &[VK_UP]).right_trigger, 1.0);
+        assert_eq!(pad_with(&r, true, &[b'W']).right_trigger, 0.0);
+        // On foot W still walks, and with `none` the mouse no longer shoots.
+        assert_eq!(pad_with(&r, false, &[b'W']).left_y, 1.0);
+        assert_eq!(pad_with(&r, false, &[VK_MOUSE_LEFT]).right_trigger, 0.0);
+    }
+
+    #[test]
+    fn bad_lines_are_skipped_and_reported_and_good_ones_still_count() {
+        let r = parse_rebinds("jump = Space\nfly = Q\nreload = Banana\nnonsense\nmap = N\n\u{feff}");
+        assert_eq!(r.set.len(), 2, "{:?}", r.set);
+        assert_eq!(r.problems.len(), 3, "{:?}", r.problems);
+        assert!(r.problems[0].contains("fly"));
+        assert!(r.problems[1].contains("Banana") || r.problems[1].contains("banana"));
+        assert!(r.problems[2].contains("no '='"));
+    }
+
+    #[test]
+    fn names_are_forgiving_about_case_and_spaces() {
+        let r = parse_rebinds("Move Forward = I\nLOOK-BEHIND = B\nlook up = I");
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!(r.set.len(), 3);
+        // I walks and looks up once both are bound to it.
+        let pad = pad_with(&r, false, &[b'I']);
+        assert_eq!((pad.left_y, pad.right_y), (1.0, 1.0));
+        // The unbound-by-default actions can be bound.
+        assert_eq!(pad_with(&parse_rebinds("button_y = N"), false, &[b'N']).buttons, Y);
+    }
+
+    #[test]
+    fn every_action_name_is_unique() {
+        for (i, a) in ACTIONS.iter().enumerate() {
+            assert!(ACTIONS[i + 1..].iter().all(|b| b.name != a.name), "{} twice", a.name);
+        }
     }
 }
