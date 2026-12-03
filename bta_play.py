@@ -228,7 +228,10 @@ def main():
     # The saves as they are now go into the library first (the last 10 are kept), then the start point is set.
     try:
         if os.path.isdir(bta_saves.saves_dir()) and not (a.checkpoint or a.new_game):  # those two copy them first themselves
-            bta_saves.snapshot("before play", auto=True)
+            try:
+                bta_saves.snapshot("before play", auto=True)
+            except (OSError, RuntimeError) as e:  # a plain start is not held up by a failed safety copy (a stuck leonida.exe, a full disk)
+                print("saves: the copy before play was not made (starting anyway):", e)
         if a.checkpoint:
             bta_saves.restore(a.checkpoint)
         elif a.new_game:
