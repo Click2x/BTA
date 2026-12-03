@@ -386,8 +386,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
-        # BTA dev (2026-12-02): the target is raised to 30 rendered, 60 shown at 2x (was 14 / 28). Where the card or
-        # the scene cannot hold it the title simply runs below the limit; the measurements above were for 28.
+        # BTA dev (2026-12-02): no limit here (live keeps 28).
         $settings.LEONIDA_FG_LIMIT_FPS = '0'
     }
 }
