@@ -537,8 +537,8 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
         # paced (its own game step stops at 1/15 s). Measured with PresentMon on the boat ride, RTX 3090, Series S:
         # 29.4 shown a second, 33.1 ms between frames typically, the CPU a quarter less busy than uncapped (35 shown,
         # less even). A cap set in the F1 menu or -More (LEONIDA_FPS_CAP) stays as set.
-        # BTA dev (2026-12-02): uncapped (live keeps 15 rendered, 30 shown at 2x); 30 changed nothing outdoors on an RTX 3090.
-        if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '0' }
+        # BTA dev (2026-12-03): 20 (live keeps 15 rendered, 30 shown at 2x). Uncapped went uneven within minutes.
+        if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '20' }
     }
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
