@@ -148,6 +148,9 @@ $settings = @{
     LEONIDA_TEXTURE_NO_WAIT = '0'; LEONIDA_RELAY = '2'; LEONIDA_CARD_STEPS = '2'
     LEONIDA_WIDE_BACK = '1'; LEONIDA_CARD_REHASH_RUNS = '1'
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
+    # Dev (4 Dec 2026, balcony, in-run A/B, 58 phases, 8 s turns): the sender thread, the two-thread list ahead and the texture
+    # hash backoff, each alone and together: the frame's median 61.7 -> 56.8 ms, p90 -10.7, submitting thread -8.2 (log on).
+    LEONIDA_SUBMIT_SENDER = '1'; LEONIDA_AHEAD_SPLIT = '1'; LEONIDA_TEXTURE_HASH_BACKOFF = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
     # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
