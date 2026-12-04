@@ -51,6 +51,21 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
+    {
+        let d = [0, 1, 2, 3].map(|i| crate::shadow::COPYDIFF[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        if d[0] > 0 {
+            tracing::info!(
+                "plain copies of title memory per frame (LEONIDA_COPY_DIFF): {:.1} MB looked at, {:.1} MB of it already as the copy held it \
+                 ({:.0}%); {:.0} pages of 4 KiB, {:.0} of them the same ({:.0}%)",
+                mb(d[0]),
+                mb(d[1]),
+                100.0 * d[1] as f64 / d[0] as f64,
+                d[2] as f64 / frames.max(1.0),
+                d[3] as f64 / frames.max(1.0),
+                100.0 * d[3] as f64 / d[2].max(1) as f64,
+            );
+        }
+    }
     tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",

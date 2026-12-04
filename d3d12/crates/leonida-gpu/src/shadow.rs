@@ -2769,6 +2769,19 @@ fn take_blocks() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Diagnostics (`LEONIDA_COPY_DIFF=1`), since the last frame-rate line: of the bytes the plain copy
+/// ([`Shadow::copy`]) took from title memory, [0] bytes looked at, [1] bytes the copy held already
+/// (the same as the title's), [2] pages of 4 KiB looked at, [3] pages that were the same. Counted
+/// before the copy; the copy itself is unchanged.
+pub(crate) static COPYDIFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether [`COPYDIFF`] is counted (`LEONIDA_COPY_DIFF=1`; it reads each copied range twice).
+#[cfg(feature = "diagnostics")]
+fn copy_diff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COPY_DIFF").is_some_and(|v| v == "1"))
+}
+
 // Write-combined title memory without write-back (`LEONIDA_WC_NO_BACK`). Ported from
 // trustno1-coder/VIctory-NVIDIA 50c15a1 and 2f81d0c (readmet3xt-lab, the foxhound base; GPL-3.0, as
 // this); its mapped-copy half (VICTORY_WC_BAR) is not ported.
@@ -5263,6 +5276,30 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        #[cfg(feature = "diagnostics")]
+        if from < to && copy_diff() {
+            thread_local! {
+                static SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            SEEN.with_borrow_mut(|title| {
+                title.resize(to - from, 0);
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // SAFETY: inside the mapping of the copy's CPU side; only read here.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+                let mut o = 0;
+                while o < title.len() {
+                    let n = (KERNEL_PAGE - (from + o) % KERNEL_PAGE).min(title.len() - o);
+                    COPYDIFF[0].fetch_add(n as u64, Ordering::Relaxed);
+                    COPYDIFF[2].fetch_add(1, Ordering::Relaxed);
+                    if title[o..o + n] == held[o..o + n] {
+                        COPYDIFF[1].fetch_add(n as u64, Ordering::Relaxed);
+                        COPYDIFF[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    o += n;
+                }
+            });
+        }
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
