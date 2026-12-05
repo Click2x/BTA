@@ -14,6 +14,8 @@ mod replay;
 #[cfg(windows)]
 mod game_actions;
 #[cfg(windows)]
+mod teleport;
+#[cfg(windows)]
 mod player;
 #[cfg(windows)]
 mod player_context;
