@@ -222,12 +222,17 @@ impl Blob {
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
+        Blob::at(&path)
+    }
+
+    /// The file at `path`: mapped, else read.
+    fn at(path: &std::path::Path) -> Blob {
         if mapped()
-            && let Some(file) = Mapped::open(&path)
+            && let Some(file) = Mapped::open(path)
         {
             return Blob::Mapped(file);
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
             _ => Blob::None,
         }
@@ -446,6 +451,12 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// The library file of the save before the last one.
+const BACKUP_FILE: &str = "host-pipelines.bak";
+/// A library file the host rejected, kept until the next one it rejects.
+const REJECTED_FILE: &str = "host-pipelines.rejected";
+/// A library too large to be written at every new pipeline is written at least this much new apart.
+const NOW_AND_THEN_LEAST: u64 = 25;
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
@@ -497,58 +508,81 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
+            let library = match DIR.get() {
+                Some(dir) => open_in(&device, dir),
+                None => open(&device, Blob::None),
+            };
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+            } else if DIR.get().is_some() {
+                save_now_and_then();
             }
             library
         })
         .as_ref()
 }
 
+/// The library of `dir`: its file, else the one kept from the save before ([`BACKUP_FILE`]), else an empty one.
+/// A file the host rejects is set aside ([`REJECTED_FILE`]), so that the next save does not take it for a backup.
+fn open_in(device: &ID3D12Device1, dir: &std::path::Path) -> Option<Library> {
+    let blob = Blob::of(dir);
+    if !blob.bytes().is_empty() {
+        if let Some(library) = accept(device, blob) {
+            return Some(library);
+        }
+        if let Err(e) = std::fs::rename(dir.join(LIBRARY_FILE), dir.join(REJECTED_FILE)) {
+            tracing::warn!(error = %e, "the rejected host pipeline library could not be set aside");
+        }
+    }
+    let backup = Blob::at(&dir.join(BACKUP_FILE));
+    if !backup.bytes().is_empty()
+        && let Some(library) = accept(device, backup)
+    {
+        tracing::warn!("host pipeline library: using the one kept from the save before");
+        return Some(library);
+    }
+    open(device, Blob::None)
+}
+
+/// The library in `blob`, if it holds one the host takes.
+fn accept(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+    if blob.bytes().is_empty() {
+        return None;
+    }
+    match make_library(device, blob.bytes()) {
+        Ok(library) => {
+            let bytes = blob.bytes().len();
+            BLOB.store(bytes as u64, Ordering::Relaxed);
+            tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+            if let Blob::Mapped(file) = &blob {
+                VIEW[1].store(file.len, Ordering::Relaxed);
+                VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            }
+            Some(Library { library, _blob: blob, added: AtomicU64::new(0), saving: RwLock::new(()) })
+        }
+        // The rejected bytes are let go (a mapped file is unmapped) with `blob`.
+        Err(e) => {
+            tracing::info!(error = %e, "host pipeline library rejected");
+            None
+        }
+    }
+}
+
+fn make_library(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    // SAFETY: the bytes outlive the library (kept beside it).
+    unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast() }
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
-    };
-    if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
-            Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
-            }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
-        }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
+    if let Some(library) = accept(device, blob) {
+        return Some(library);
     }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(&[]).ok()?;
-    Some(Library {
-        library,
-        _blob: Blob::None,
-        added: AtomicU64::new(0),
-        saving: RwLock::new(()),
-    })
+    tracing::info!("starting an empty host pipeline library");
+    let library = make_library(device, &[]).ok()?;
+    Some(Library { library, _blob: Blob::None, added: AtomicU64::new(0), saving: RwLock::new(()) })
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -650,13 +684,68 @@ fn in_play_most() -> u64 {
     })
 }
 
+/// Seconds between writes of a library larger than [`in_play_most`] while the title runs
+/// (`LEONIDA_LIBRARY_PLAY_SAVE_SECS`, 600 when unset; 0: only the end of the run writes it, as before). A crash or a
+/// kill then loses at most about this much of what was made.
+fn now_and_then_secs() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        std::env::var("LEONIDA_LIBRARY_PLAY_SAVE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600)
+    })
+}
+
+/// When the large library was last written (at first: when first asked).
+static WRITTEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether such a write is due: `since` the last one, with `added` new pipelines and `waiting` ones still to make
+/// (a write holds back every load and store, so not while any are queued).
+fn due(since: std::time::Duration, every: u64, added: u64, waiting: u64) -> bool {
+    every != 0 && since.as_secs() >= every && added >= NOW_AND_THEN_LEAST && waiting == 0
+}
+
+fn due_now(library: &Library) -> bool {
+    let since = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::time::Instant::now).elapsed();
+    due(since, now_and_then_secs(), library.added.load(Ordering::Relaxed), super::make::waiting())
+}
+
+/// Asks every half minute whether the large library is due: after a wave of new pipelines nothing else would.
+fn save_now_and_then() {
+    if now_and_then_secs() == 0 {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("leonida-library".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if library().is_some_and(due_now) {
+                save(false);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the host pipeline library is written at the end of the run only");
+    }
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // One save at a time: they share the staging file. The run's last waits for one under way; others leave.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = if now {
+        SAVING.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SAVING.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
+    let periodic = !now && due_now(library);
+    let began = std::time::Instant::now();
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !now && !periodic && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -682,7 +771,7 @@ pub(crate) fn save(now: bool) {
         let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
         if added == 0 {
             0
-        } else if !now && size as u64 > in_play_most() {
+        } else if !now && !periodic && size as u64 > in_play_most() {
             // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
             // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
             // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
@@ -694,7 +783,7 @@ pub(crate) fn save(now: bool) {
                 tracing::info!(
                     bytes = size,
                     most = in_play_most(),
-                    "host pipeline library: not written while the title runs (it is larger than LEONIDA_LIBRARY_PLAY_SAVE_MB); the end of the run writes it"
+                    "host pipeline library: larger than LEONIDA_LIBRARY_PLAY_SAVE_MB, so written now and then (LEONIDA_LIBRARY_PLAY_SAVE_SECS) and at the end of the run"
                 )
             });
             0
@@ -706,6 +795,7 @@ pub(crate) fn save(now: bool) {
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
+            *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             SAVED.store(size as u64, Ordering::Relaxed);
             size
         }
@@ -747,6 +837,8 @@ pub(crate) fn save(now: bool) {
         Ok(()) => tracing::info!(
             bytes,
             early = used.len(),
+            periodic,
+            ms = began.elapsed().as_millis() as u64,
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
@@ -782,7 +874,23 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
+    if let Err(e) = keep_backup(dir) {
+        tracing::warn!(error = %e, "the host pipeline library of the save before is not kept");
+    }
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+}
+
+/// Keeps the library's file as it is under [`BACKUP_FILE`] before a save replaces it: a second name for the same
+/// file, so nothing is copied, and the library's own name never goes missing.
+fn keep_backup(dir: &std::path::Path) -> std::io::Result<()> {
+    let path = dir.join(LIBRARY_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let staged = dir.join(BACKUP_FILE).with_extension("bak.tmp");
+    let _ = std::fs::remove_file(&staged);
+    std::fs::hard_link(&path, &staged)?;
+    std::fs::rename(&staged, dir.join(BACKUP_FILE))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -981,6 +1089,49 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    #[test]
+    fn a_large_library_is_due_after_the_interval_with_new_pipelines_and_an_empty_queue() {
+        let s = std::time::Duration::from_secs;
+        assert!(due(s(600), 600, NOW_AND_THEN_LEAST, 0));
+        assert!(!due(s(599), 600, NOW_AND_THEN_LEAST, 0));
+        assert!(!due(s(600), 600, NOW_AND_THEN_LEAST - 1, 0));
+        assert!(!due(s(600), 600, NOW_AND_THEN_LEAST, 1));
+        assert!(!due(s(6000), 0, 1000, 0));
+    }
+
+    #[test]
+    fn the_save_before_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        for (n, bytes) in [b"one", b"two", b"six"].into_iter().enumerate() {
+            let tmp = dir.path().join("new");
+            std::fs::write(&tmp, bytes).unwrap();
+            replace_library(dir.path(), &tmp).unwrap();
+            assert_eq!(read(LIBRARY_FILE), bytes);
+            assert_eq!(dir.path().join(BACKUP_FILE).exists(), n > 0);
+        }
+        assert_eq!(read(BACKUP_FILE), b"two");
+    }
+
+    #[test]
+    fn a_rejected_file_is_set_aside_and_the_backup_used() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let empty = open(&device, Blob::None).expect("an empty library");
+        // SAFETY: a plain query, and a buffer of that size.
+        let mut good = vec![0u8; unsafe { empty.library.GetSerializedSize() }];
+        // SAFETY: as above.
+        unsafe { empty.library.Serialize(&mut good) }.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"not a pipeline library".repeat(16)).unwrap();
+        std::fs::write(dir.path().join(BACKUP_FILE), &good).unwrap();
+        let library = open_in(&device, dir.path()).expect("a library");
+        assert!(!matches!(library._blob, Blob::None));
+        assert!(!dir.path().join(LIBRARY_FILE).exists());
+        assert!(dir.path().join(REJECTED_FILE).exists());
     }
 
     #[test]
