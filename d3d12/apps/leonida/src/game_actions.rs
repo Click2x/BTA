@@ -28,6 +28,7 @@ use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_menu::model::Value;
 
 use crate::player::mem;
+use crate::teleport;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -62,6 +63,13 @@ pub enum Request {
     /// The ped's position written for so many frames (`LEONIDA_GAME_ACTIONS_WARP=1`). Relative: added to where
     /// the ped is when the request is taken.
     Warp { to: [f32; 3], relative: bool, frames: u32 },
+    /// BTA: the player (or the vehicle they are in) moved anywhere in the world by the title's own setter, held
+    /// so many frames, turned to `heading` degrees if given (`LEONIDA_GAME_ACTIONS_WARP=1`).
+    Teleport { to: [f32; 3], heading: Option<f32>, frames: u32 },
+    /// BTA: one line of the world position and heading, into the log.
+    Where,
+    /// BTA: as [`Request::Weather`], and asked of the title to keep it locked.
+    WeatherLock(u32),
     /// What the runtime sees of the title, into the log.
     Info,
     /// BTA: one line of where the player is (position, vehicle, clock), into the log and `positions.csv`.
@@ -99,6 +107,9 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
+/// BTA: the place a teleport holds, its heading, and for how many more frames.
+type Held = ([f32; 3], Option<f32>, u32);
+static TELEPORT: Mutex<Option<Held>> = Mutex::new(None);
 /// The deferred call copies four bytes of this; what they are does not matter.
 static TICKET: AtomicU64 = AtomicU64::new(0);
 
@@ -157,6 +168,8 @@ fn index_of(hashes: &[u32], hash: u32) -> Option<usize> {
 enum Command {
     Do(Request),
     WeatherNamed(String),
+    /// BTA: `weatherlock <name>`.
+    WeatherLockNamed(String),
     /// BTA: a screenshot of the next frame, `shots\<name>.png` in the actions' folder.
     Shot(String),
 }
@@ -201,6 +214,23 @@ fn parse_command(text: &str) -> Result<Command, String> {
             to: [float(0)?, float(1)?, float(2)?],
             relative: false,
             frames: if rest.len() > 3 { int(3)?.clamp(1, 900) as u32 } else { 150 },
+        },
+        // BTA: `tp x y z [heading or -] [frames]`, world coordinates.
+        "tp" => Request::Teleport {
+            to: [float(0)?, float(1)?, float(2)?],
+            heading: match rest.get(3) {
+                None | Some(&"-") => None,
+                Some(_) => Some(float(3)?),
+            },
+            frames: if rest.len() > 4 { int(4)?.clamp(1, 900) as u32 } else { 150 },
+        },
+        "wpos" => Request::Where,
+        "weatherlock" => match rest.first().copied() {
+            Some(word) => match word.parse::<u32>() {
+                Ok(index) => Request::WeatherLock(index),
+                Err(_) => return Ok(Command::WeatherLockNamed(word.to_owned())),
+            },
+            None => return Err("weatherlock: a type's number or name".into()),
         },
         "pos" => Request::Pos,
         "stats" => Request::Info,
@@ -317,6 +347,52 @@ impl Game {
 
     fn forward(&self) -> Option<[f32; 3]> {
         read_vector(self.ped()? + places::ENTITY_FORWARD_AT)
+    }
+
+    /// BTA: the vehicle the player is in, else the ped; and whether it is the vehicle.
+    fn mover(&self) -> Option<(usize, bool)> {
+        let ped = self.ped()?;
+        let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64).unwrap_or(0) as usize;
+        Some(if vehicle > 0x10000 { (vehicle, true) } else { (ped, false) })
+    }
+
+    /// BTA: an entity's matrix.
+    fn matrix(entity: usize) -> Option<teleport::Matrix> {
+        let bytes = mem::read_vec(entity + teleport::MATRIX_AT, 64)?;
+        Some(teleport::Matrix::from_bytes(&bytes.try_into().ok()?))
+    }
+
+    /// BTA: the player (or their vehicle) moved by the title's own setter.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn teleport(&self, to: [f32; 3], heading: Option<f32>) -> Result<(), String> {
+        let site = mem::read_vec(self.base + teleport::CALL_SITE, teleport::CALL_SITE_BYTES.len());
+        if site.as_deref() != Some(&teleport::CALL_SITE_BYTES[..]) {
+            return Err("this executable is not the build the move is known for".into());
+        }
+        let (entity, _) = self.mover().ok_or("no player")?;
+        let now = Self::matrix(entity).ok_or("the entity's matrix does not read")?;
+        let table = mem::read_u64(entity).ok_or("the entity's table does not read")? as usize;
+        let set = mem::read_u64(table + teleport::SET_MATRIX_ENTRY).ok_or("the table's entry does not read")? as usize;
+        if !(self.base..self.base + self.size).contains(&set) {
+            return Err("the table's entry is not code of the title".into());
+        }
+        let target = now.moved(to, heading);
+        let set: unsafe extern "win64" fn(usize, *const teleport::Matrix, u8, u8, u8) =
+            // SAFETY: an entry of the live entity's table, inside the title's image, in a checked build.
+            unsafe { std::mem::transmute(set) };
+        // SAFETY: the title's own setter on its own thread, with an aligned matrix and the flags its caller passes.
+        unsafe { set(entity, &target, 1, 1, 1) };
+        Ok(())
+    }
+
+    /// BTA: world position, heading and square of the player or their vehicle, as a line.
+    fn whereabouts(&self) -> Option<String> {
+        let (entity, vehicle) = self.mover()?;
+        let m = Self::matrix(entity)?;
+        let at = m.world();
+        Some(format!("wpos {:.2} {:.2} {:.2} heading {:.1} vehicle {}", at[0], at[1], at[2], m.heading(), u8::from(vehicle)))
     }
 
     /// Hour, minute, second.
@@ -493,6 +569,31 @@ impl Game {
                 *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, frames.max(1)));
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
+            Request::Teleport { to, heading, frames } => {
+                if !warp_allowed() {
+                    return Err("moving the ped is an experiment: LEONIDA_GAME_ACTIONS_WARP=1 allows it".into());
+                }
+                let before = self.whereabouts().ok_or("no player")?;
+                // SAFETY: forwarded from this function's contract.
+                unsafe { self.teleport(to, heading) }?;
+                *TELEPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, heading, frames.max(1)));
+                let after = self.whereabouts().unwrap_or_else(|| "unreadable".into());
+                Ok(format!("tp to {to:?} from [{before}], now [{after}], held {frames} frames"))
+            }
+            Request::Where => self.whereabouts().ok_or_else(|| "no player".into()),
+            Request::WeatherLock(index) => {
+                let weather = self.weather().ok_or("the weather table does not read")?;
+                if index as usize >= weather.hashes.len() {
+                    return Err(format!("weather {index}: the title has {} types", weather.hashes.len()));
+                }
+                let Some(force) = self.at(Site::WeatherForce) else { return Err(missing.into()) };
+                let force: unsafe extern "win64" fn(u32, u32) =
+                    // SAFETY: the address of the title's function, found by its pattern.
+                    unsafe { std::mem::transmute(force) };
+                // SAFETY: the title's own function, with a type index below its count and its lock flag.
+                unsafe { force(index, 1) };
+                Ok(format!("weather type {index} locked"))
+            }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
             Request::Pos => {
@@ -606,6 +707,18 @@ impl Game {
                 let _ = unsafe { self.perform(&Request::Time { hour, minute, second }, frame) };
             }
         }
+        let held = *TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((to, heading, left)) = held {
+            // SAFETY: forwarded from this function's contract.
+            let moved = unsafe { self.teleport(to, heading) };
+            let mut slot = TELEPORT.lock().unwrap_or_else(|e| e.into_inner());
+            if left <= 1 || moved.is_err() {
+                log(&format!("update {frame}: teleport hold ended ({moved:?}); {:?}", self.whereabouts()));
+                *slot = None;
+            } else {
+                *slot = Some((to, heading, left - 1));
+            }
+        }
         let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((to, left)) = *warp {
             let mut bytes = [0u8; 12];
@@ -635,6 +748,7 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        || TELEPORT.try_lock().is_ok_and(|w| w.is_some())
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
 }
@@ -851,6 +965,13 @@ fn to_request(command: Command, said: &str) -> Option<Request> {
             }
             found.map(|index| Request::Weather(index as u32))
         }
+        Command::WeatherLockNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            if found.is_none() {
+                log(&format!("{said}: the title has no weather type named {name}"));
+            }
+            found.map(|index| Request::WeatherLock(index as u32))
+        }
         Command::Shot(name) => {
             let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
             let path = out_dir().join("shots").join(format!("{}.png", if name.is_empty() { "shot" } else { &name }));
@@ -1053,6 +1174,13 @@ mod tests {
         assert_eq!(parse_command("weather free"), d(Request::WeatherFree));
         assert_eq!(parse_command("weather freeze"), d(Request::WeatherFreeze));
         assert_eq!(parse_command("weather RAIN"), Ok(Command::WeatherNamed("RAIN".into())));
+        assert_eq!(parse_command("weatherlock CLEAR"), Ok(Command::WeatherLockNamed("CLEAR".into())));
+        assert_eq!(parse_command("wpos"), d(Request::Where));
+        assert_eq!(
+            parse_command("tp -2139.2 -5542.18 5.08 8.8 300"),
+            d(Request::Teleport { to: [-2139.2, -5542.18, 5.08], heading: Some(8.8), frames: 300 })
+        );
+        assert_eq!(parse_command("tp 1 2 3"), d(Request::Teleport { to: [1.0, 2.0, 3.0], heading: None, frames: 150 }));
         assert_eq!(
             parse_command("nudge 0 0 1.5"),
             d(Request::Warp { to: [0.0, 0.0, 1.5], relative: true, frames: 30 })
