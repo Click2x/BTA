@@ -5,11 +5,25 @@
 //! the three numbers alone therefore stays in the square the entity is in. A move anywhere goes through the
 //! entity's own function (its table's entry at 170h), which keeps the title's other records of it right.
 //!
+//! Read in the title's code (1.0.2.1): its reader of a position sign-extends the fourth word's two halves, x's
+//! the low one, and adds 32 times each to the offsets; where it makes such a row itself it rounds towards zero
+//! (`vroundps` 3), so the offsets carry the sign of the place, and it saturates the squares to 16 bits. What the
+//! entry does with its three flags is not read: they are passed as the title's caller passes them.
+//!
 //! The format and the call are taken from ReVictory-RDNA3 (`victory-hle/src/bench.rs`, VGLALALA and the
 //! ReVIctory authors, GPL-3.0-or-later), whose title build is ours.
 
 /// The side of a square, metres.
 const SQUARE: f32 = 32.0;
+/// How far from the origin a place may be asked for, and how high or low: well inside what sixteen bits of
+/// squares hold, and far outside the title's world.
+pub const FARTHEST: f32 = 100_000.0;
+pub const HIGHEST: f32 = 20_000.0;
+
+/// Whether a place can be asked for.
+pub fn askable(at: [f32; 3]) -> bool {
+    at.iter().all(|v| v.is_finite()) && at[0].abs() <= FARTHEST && at[1].abs() <= FARTHEST && at[2].abs() <= HIGHEST
+}
 /// Where the matrix starts in an entity.
 pub const MATRIX_AT: usize = 0x40;
 /// The entry of an entity's table that sets its matrix.
@@ -41,9 +55,16 @@ impl Matrix {
         unpack(self.0[3])
     }
 
-    /// Degrees from +y, turning towards -x, 0 to 360. The second row is the forward axis.
+    /// Degrees from +y, turning towards -x, from 0 up to (not at) 360. The second row is the forward axis; 0
+    /// when it points straight up or down.
     pub fn heading(&self) -> f32 {
-        (-self.0[1][0]).atan2(self.0[1][1]).to_degrees().rem_euclid(360.0)
+        let (x, y) = (self.0[1][0], self.0[1][1]);
+        if !(x.is_finite() && y.is_finite()) || (x == 0.0 && y == 0.0) {
+            return 0.0;
+        }
+        // A hair below 0 rounds up to 360 itself.
+        let degrees = (-x).atan2(y).to_degrees().rem_euclid(360.0);
+        if degrees < 360.0 { degrees } else { 0.0 }
     }
 
     /// This matrix at another place, upright and turned to `heading` if one is given. The first three rows'
@@ -91,6 +112,67 @@ mod tests {
         assert!(row[0].abs() < SQUARE && row[1].abs() < SQUARE);
         assert_eq!(row[3].to_bits(), u32::from(-66i16 as u16) | (u32::from(-173i16 as u16) << 16));
         assert!(near(unpack(row), at));
+    }
+
+    #[test]
+    fn squares_round_towards_zero_as_the_titles_do() {
+        // (a place, its row's two offsets, its squares)
+        for (at, local, squares) in [
+            ([0.0, 0.0, 1.0], [0.0, 0.0], [0i16, 0i16]),
+            ([31.5, -31.5, 0.0], [31.5, -31.5], [0, 0]),
+            ([32.0, -32.0, 0.0], [0.0, 0.0], [1, -1]),
+            ([-33.0, 65.0, 0.0], [-1.0, 1.0], [-1, 2]),
+            ([-2139.20, -5542.18, 5.08], [-27.2, -6.18], [-66, -173]),
+            ([4000.25, -7999.75, -3.0], [0.25, -31.75], [125, -249]),
+        ] {
+            let row = pack(at);
+            assert!((row[0] - local[0]).abs() < 0.01 && (row[1] - local[1]).abs() < 0.01, "{at:?}: {row:?}");
+            assert_eq!(row[3].to_bits().to_le_bytes(), {
+                let (x, y) = (squares[0].to_le_bytes(), squares[1].to_le_bytes());
+                [x[0], x[1], y[0], y[1]]
+            });
+            // An offset never has the other sign than its place.
+            assert!(row[0] * at[0] >= 0.0 && row[1] * at[1] >= 0.0, "{at:?}: {row:?}");
+            assert!(near(unpack(row), at));
+        }
+    }
+
+    #[test]
+    fn the_titles_bytes_read_as_a_place() {
+        // A row as the title keeps it: offsets -27.2 and -6.18, height 5.08, squares -66 (BEh FFh) and -173.
+        let mut bytes = [0u8; 64];
+        for (i, v) in [-27.2f32, -6.18, 5.08].iter().enumerate() {
+            bytes[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        bytes[60..64].copy_from_slice(&[0xbe, 0xff, 0x53, 0xff]);
+        bytes[16..20].copy_from_slice(&(-1.0f32).to_le_bytes());
+        let m = Matrix::from_bytes(&bytes);
+        assert!(near(m.world(), [-2139.2, -5542.18, 5.08]));
+        // Forward along -x is a quarter turn from +y.
+        assert!((m.heading() - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_heading_is_below_a_full_turn() {
+        let mut m = Matrix([[0.0; 4]; 4]);
+        assert_eq!(m.heading(), 0.0);
+        m.0[1] = [1.0e-9, 1.0, 0.0, 0.0];
+        assert!((0.0..360.0).contains(&m.heading()));
+        m.0[1] = [f32::NAN, 1.0, 0.0, 0.0];
+        assert_eq!(m.heading(), 0.0);
+        for degrees in [0.0f32, 8.8, 90.0, 180.0, 270.0, 359.9] {
+            let turned = m.moved([0.0; 3], Some(degrees));
+            assert!((turned.heading() - degrees).abs() < 0.01, "{degrees}: {}", turned.heading());
+        }
+        // 0 faces +y, 90 faces -x.
+        assert!(m.moved([0.0; 3], Some(90.0)).0[1][0] < -0.99);
+    }
+
+    #[test]
+    fn only_places_of_a_world_are_askable() {
+        assert!(askable([-2139.2, -5542.18, 5.08]) && askable([0.0; 3]));
+        assert!(!askable([2.0e5, 0.0, 0.0]) && !askable([0.0, -2.0e5, 0.0]) && !askable([0.0, 0.0, 3.0e4]));
+        assert!(!askable([f32::NAN, 0.0, 0.0]) && !askable([0.0, f32::INFINITY, 0.0]));
     }
 
     #[test]
