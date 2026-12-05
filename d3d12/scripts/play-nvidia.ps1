@@ -159,6 +159,9 @@ $settings = @{
     # arguments before they were written: the sea's surface missing for a frame). Waterside save, 1440p, RTX 4060 Ti
     # (2026-11-28), in turns of 4 s against 1: standing -2.15 ms a frame (+-0.39, of 60 to 82; 2: -3.77), walking
     # -1.6 (+-1.6); 900 to 1,000 batch passes a frame against 1,150. No sea fault found in 1,116 recorded frames.
+    # Dev (4 Dec 2026): six threads translate the title's lists instead of eight, as the upstream launcher starts them.
+    # Balcony, four in-run A/Bs of 8 s turns (THIN_PARK, log on): about 0.6 ms of a 57 ms frame (+-0.35).
+    LEONIDA_THIN_THREADS = '6'
     LEONIDA_INDIRECT_BATCH = '4'; LEONIDA_MAP_THREADS = '1'; LEONIDA_TITLE_PRIORITIES = '0'
     # Leonida: renderer port #6, the guards' lock shared by the title's write faults, a block's claim for what
     # changes it (watch.rs). The title's threads waited 76 ms a frame in all for that lock, 337 times, the submitting
