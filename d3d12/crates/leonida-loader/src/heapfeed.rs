@@ -232,7 +232,7 @@ const EVENT_NAMES: [&str; 9] = [
 ];
 
 /// Per event: calls and bytes (all of each call, before cutting).
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static COUNTS: [AtomicU64; 2 * EVENT_NAMES.len()] = [const { AtomicU64::new(0) }; 2 * EVENT_NAMES.len()];
 /// Bytes refused (the card's own ranges), bytes outside the heap, calls
 /// dropped (before the model), ns the model's lock was held by announcements.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -603,7 +603,7 @@ static LAYOUT: Mutex<String> = Mutex::new(String::new());
 /// Every 10 s: the announcements by kind, the check's totals, what the
 /// detours saw, and (now and then) the layout.
 fn report() {
-    let mut last = [0u64; 16];
+    let mut last = [0u64; 2 * EVENT_NAMES.len()];
     let mut lines = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
