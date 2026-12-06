@@ -4423,6 +4423,14 @@ impl Shadow {
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
             return;
         }
+        // LOCAL (6 Dec 2026), heap feed stage B (`LEONIDA_HEAP_NO_BACK=1`, or in-run with `LEONIDA_AB`): what
+        // shaders write in the title's graphics heap (the one copy of its size, 0xae00000) stays on the card, as
+        // CNF's fed heap (gamingwithhomie/larp heapfeed.rs, GPL-3.0-or-later) has it. Tests its claim that the
+        // CPU reads none of those bytes. Off by default: it can change the picture.
+        if self.card.is_some() && self.len == 0xae0_0000 && heap_no_back() {
+            HEAP_LEFT.fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         // Ported from maren-halv/VIctory-DXR dd83629 (GPL-3.0): a copy nothing but shaders has written for a
         // while is not declared, so not compared, fetched or landed (`elide`, `LEONIDA_COPYBACK_ELIDE`).
         if self.elide_skip() {
@@ -7909,4 +7917,83 @@ mod window_memory_tests {
         assert!(memory.get(0x1000, 8, (1, 1)).is_none());
         assert_eq!(memory.get(0x1000, 8, (2, 1)).as_deref(), Some(&2));
     }
+}
+
+/// LOCAL (6 Dec 2026), diagnostics for the heap feed (`LEONIDA_HEAP_SHARE=1`): how much of what goes up to the
+/// card's copies lies in the title's graphics heap (larp's `heapfeed.rs` range, 0x10340000 + 0xae00000), and how
+/// much of the copies themselves. Logged every 10 s.
+const GRAPHICS_HEAP: (u64, u64) = (0x1034_0000, 0x1034_0000 + 0xae0_0000);
+static HEAP_SHARE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HEAP_SHARE_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+pub(crate) fn heap_share(dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LEONIDA_HEAP_SHARE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let (lo, hi) = GRAPHICS_HEAP;
+    for (shadow, ranges) in dirty {
+        let bytes: u64 = ranges.iter().map(|&(from, to)| (to - from) as u64).sum();
+        HEAP_SHARE[0].fetch_add(bytes, Ordering::Relaxed);
+        if shadow.start < hi && shadow.start + shadow.len > lo {
+            HEAP_SHARE[1].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    HEAP_SHARE[2].fetch_add(1, Ordering::Relaxed);
+    let mut at = HEAP_SHARE_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = *at.get_or_insert(now);
+    if now.duration_since(since).as_secs_f64() < 10.0 {
+        return;
+    }
+    *at = Some(now);
+    let secs = now.duration_since(since).as_secs_f64();
+    let [all, heap, sends] = HEAP_SHARE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let (mut copies, mut copies_heap, mut n, mut n_heap) = (0u64, 0u64, 0u64, 0u64);
+    for (start, len, _) in spans() {
+        copies += len;
+        n += 1;
+        if start < hi && start + len > lo {
+            copies_heap += len;
+            n_heap += 1;
+        }
+    }
+    {
+        let mut all_spans = spans();
+        all_spans.sort_by_key(|s| std::cmp::Reverse(s.1));
+        let top: Vec<String> = all_spans.iter().take(12).map(|(s, l, loose)| format!("{s:#x}+{l:#x}{}", if *loose { " loose" } else { "" })).collect();
+        let lowest = all_spans.iter().map(|s| s.0).min().unwrap_or(0);
+        let highest = all_spans.iter().map(|s| s.0 + s.1).max().unwrap_or(0);
+        tracing::info!("heap share: copies span {lowest:#x}..{highest:#x}; largest: {}", top.join(", "));
+    }
+    tracing::info!(
+        "heap share (LEONIDA_HEAP_SHARE): sent to the card's copies {:.1} MB/s, of it in the graphics heap {:.1} MB/s ({:.0}%), {:.0} sends/s; copies {} of {:.0} MB, in the heap {} of {:.0} MB",
+        all as f64 / secs / 1e6,
+        heap as f64 / secs / 1e6,
+        if all > 0 { heap as f64 * 100.0 / all as f64 } else { 0.0 },
+        sends as f64 / secs,
+        n,
+        copies as f64 / 1e6,
+        n_heap,
+        copies_heap as f64 / 1e6
+    );
+}
+
+/// Bytes shaders wrote in the graphics heap left on the card (`LEONIDA_HEAP_NO_BACK`).
+pub(crate) static HEAP_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the graphics heap's shader writes stay on the card (`LEONIDA_HEAP_NO_BACK=1`; in-run with
+/// `LEONIDA_AB=<s>,LEONIDA_HEAP_NO_BACK`).
+fn heap_no_back() -> bool {
+    if let Some(on) = crate::ab::pick("LEONIDA_HEAP_NO_BACK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LEONIDA_HEAP_NO_BACK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LEONIDA_HEAP_NO_BACK=1: shader writes in the graphics heap stay on the card");
+        }
+        on
+    })
 }
