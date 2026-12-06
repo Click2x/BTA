@@ -50,7 +50,16 @@ pub fn run(
     let in_library = library_done(&dir, &fingerprint);
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(&dir);
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    // Leonida: pipelines drawn with that the title never created (masked twins) are looked for first.
+    if twins_on() {
+        let looked = Instant::now();
+        let found = known::find_twins(&dir, early.lines());
+        if found > 0 {
+            println!("{found} masked pipelines of earlier runs found in {:.0} s", looked.elapsed().as_secs_f64());
+        }
+    }
+    let keys = if twins_on() { known::all_keys(&dir) } else { known::booked_keys(&dir) };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -62,7 +71,6 @@ pub fn run(
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     // The list is in the order the title first asked for each pipeline (BTA): its position is the
     // order they are made in, and --first N keeps the first N of it (the opening of the game).
     let mut early_at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -72,7 +80,8 @@ pub fn run(
     }
     let cut = first.unwrap_or(usize::MAX);
     // Those earlier runs drew with first, in the order the title met them; the others by key.
-    let mut all: Vec<usize> = (0..keys.len())
+    let mut all: Vec<usize> = keys
+        .numbers()
         .filter(|&n| {
             let key = keys[n].as_str();
             let at = early_at.get(key).copied();
@@ -168,7 +177,8 @@ pub fn run(
         .filter(|(of, _)| *of == mark)
         .map(|(_, key)| key)
         .collect();
-    let mut todo: Vec<usize> = (0..keys.len())
+    let mut todo: Vec<usize> = keys
+        .numbers()
         .filter(|&n| {
             let key = keys[n].as_str();
             let (made, kept) = (made_now.contains(key), in_library.contains(key));
@@ -213,6 +223,12 @@ fn library_done(dir: &Path, fingerprint: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Leonida: whether the precompile also makes the masked pipelines drawn with (`LEONIDA_WARM_MASKED`,
+/// on unless `0`).
+fn twins_on() -> bool {
+    std::env::var("LEONIDA_WARM_MASKED").map_or(true, |v| v.trim() != "0")
+}
+
 /// Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`,
 /// on unless `0`).
 fn library_store_on() -> bool {
@@ -233,7 +249,7 @@ fn library_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling. The game loads
 /// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Keys, todo: &[usize]) {
     if !library_store_on() || todo.is_empty() {
         return;
     }

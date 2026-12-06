@@ -197,6 +197,149 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Masked twins the precompile found: `key number row` lines, or `key -` for a key that is no twin
+/// of a booked pipeline. Only ever appended to, so a line's place stays its number.
+const MASKED: &str = "known-masked.txt";
+/// Numbers from here up are masked twins (their line in [`MASKED`] among those that name one); those
+/// below are pipelines of the book. Both only grow while processes of a precompile look.
+const TWINS: usize = 1 << 40;
+/// The vertex outputs a sample mask's position can come from that are tried.
+const ROWS: u32 = 32;
+
+/// The key of every pipeline that can be made, by its number: the book's, and the masked twins.
+pub struct Keys {
+    booked: Vec<String>,
+    twins: Vec<String>,
+}
+
+impl Keys {
+    pub fn numbers(&self) -> impl Iterator<Item = usize> + use<> {
+        (0..self.booked.len()).chain(TWINS..TWINS + self.twins.len())
+    }
+
+    pub fn len(&self) -> usize {
+        self.booked.len() + self.twins.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl std::ops::Index<usize> for Keys {
+    type Output = String;
+    fn index(&self, n: usize) -> &String {
+        match n.checked_sub(TWINS) {
+            Some(t) => &self.twins[t],
+            None => &self.booked[n],
+        }
+    }
+}
+
+/// The book's keys alone.
+pub fn booked_keys(dir: &Path) -> Keys {
+    Keys { booked: keys(dir), twins: Vec::new() }
+}
+
+/// The book's keys and those of the masked twins found before ([`find_twins`]).
+pub fn all_keys(dir: &Path) -> Keys {
+    Keys { booked: keys(dir), twins: twins(dir).into_iter().map(|t| t.0).collect() }
+}
+
+/// The twins in [`MASKED`]: key, book number, position row.
+fn twins(dir: &Path) -> Vec<(String, usize, Option<u32>)> {
+    let listed = std::fs::read_to_string(dir.join(MASKED)).unwrap_or_default();
+    listed
+        .split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let (key, n, row) = (words.next()?, words.next()?.parse().ok()?, words.next()?);
+            let row = match row {
+                "none" => None,
+                row => Some(row.parse().ok()?),
+            };
+            Some((key.to_owned(), n, row))
+        })
+        .collect()
+}
+
+/// The pipelines the title drew with that the book does not have are mostly masked twins
+/// (`super::host_pipeline_masked`): the title never creates those, so the book never saw them, and a
+/// precompile left each to be made in the world. A twin's key follows from the booked pipeline's and
+/// the position row of its mask, so those of `used` that are new here are looked for among all of
+/// both, and what is found is listed in [`MASKED`]. How many were found now.
+pub fn find_twins<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) -> usize {
+    let listed = std::fs::read_to_string(dir.join(MASKED)).unwrap_or_default();
+    let seen: HashSet<&str> = listed.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    let booked: HashSet<String> = keys(dir).into_iter().collect();
+    let mut wanted: HashSet<&str> = used.filter(|k| !k.is_empty() && !seen.contains(k) && !booked.contains(*k)).collect();
+    if wanted.is_empty() {
+        return 0;
+    }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    let Ok(bytes) = std::fs::read(dir.join(SHADERS)) else { return 0 };
+    // Each container's hash as keys have it, worked out once.
+    let mut hashes: HashMap<[u8; 32], String> = HashMap::new();
+    let mut found = String::new();
+    let mut count = 0;
+    walk_pipelines(dir, |n, entry| {
+        if wanted.is_empty() {
+            return;
+        }
+        let Some((&shaders, mut rest)) = entry.get(16..).and_then(<[u8]>::split_first) else { return };
+        let mut stages = Vec::new();
+        for _ in 0..shaders {
+            let Some((head, after)) = rest.split_first_chunk::<33>() else { return };
+            rest = after;
+            let mut hash = [0; 32];
+            hash.copy_from_slice(&head[1..]);
+            let Some(&stage) = STAGES.get(usize::from(head[0])) else { return };
+            if !hashes.contains_key(&hash) {
+                let Some(&(_, at, len)) = places.get(&hash) else { return };
+                let Some(container) = bytes.get(at as usize..at as usize + len as usize) else { return };
+                hashes.insert(hash, super::shader(stage, container).hash.clone());
+            }
+            stages.push((stage, hash));
+        }
+        if !stages.iter().any(|s| s.0 == "pixel") {
+            return;
+        }
+        let Some((&1, rest)) = rest.split_first() else { return };
+        let Some(state) = GraphicsState::get(rest).map(|g| g.describe()) else { return };
+        for row in std::iter::once(None).chain((0..ROWS).map(Some)) {
+            let key = super::make::key_of(
+                stages.iter().map(|(stage, hash)| {
+                    let mask = (*stage == "pixel").then_some(leonida_shader::emit::PixelMask { position_row: row });
+                    (*stage, hashes[hash].as_str(), mask)
+                }),
+                &state,
+            );
+            if let Some(key) = wanted.take(key.as_str()) {
+                let row = row.map_or_else(|| "none".to_owned(), |r| r.to_string());
+                found.push_str(&format!("{key} {n} {row}\n"));
+                count += 1;
+            }
+        }
+    });
+    for key in wanted {
+        found.push_str(&format!("{key} -\n"));
+    }
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(MASKED))
+        .and_then(|mut f| f.write_all(found.as_bytes()));
+    match written {
+        Ok(()) => count,
+        Err(e) => {
+            tracing::warn!(error = %e, "the masked twins found are not written down");
+            0
+        }
+    }
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -259,7 +402,13 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let twins = twins(dir);
+    // The book entry a number is made from, and for a twin the position row of its mask.
+    let from = |n: usize| match n.checked_sub(TWINS) {
+        Some(t) => twins.get(t).map(|t| (t.1, Some(t.2))),
+        None => Some((n, None)),
+    };
+    let wanted: HashSet<usize> = which.iter().filter_map(|&n| Some(from(n)?.0)).collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
@@ -274,11 +423,18 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let Some((at, mask)) = from(*n) else { continue };
+        let Some(entry) = entries.get(&at) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(mut shaders, g)| {
+                if let Some(position_row) = mask {
+                    let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+                    shaders[ps] = shaders[ps].masked(leonida_shader::emit::PixelMask { position_row });
+                }
+                HostPipeline::new(&shaders, g.as_deref())
+            })
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
@@ -487,6 +643,56 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn a_drawn_masked_twin_is_found_once_and_numbered_apart() {
+        let dir = std::env::temp_dir().join(format!("leonida-twins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let container = [1u8, 2, 3, 4];
+        let pixel = super::super::shader("pixel", &container);
+        let held = *blake3::hash(&container).as_bytes();
+        let stage = STAGES.iter().position(|&x| x == "pixel").unwrap() as u8;
+        let mut shaders = vec![stage];
+        shaders.extend(held);
+        shaders.extend(4u32.to_le_bytes());
+        shaders.extend(container);
+        std::fs::write(dir.join(SHADERS), &shaders).unwrap();
+        let g = GraphicsState::default();
+        let mut entry = vec![7u8; 16];
+        entry.push(1);
+        entry.push(stage);
+        entry.extend(held);
+        entry.push(1);
+        g.put(&mut entry);
+        let mut book = (entry.len() as u32).to_le_bytes().to_vec();
+        book.extend(entry);
+        std::fs::write(dir.join(PIPELINES), &book).unwrap();
+        let mask = leonida_shader::emit::PixelMask { position_row: Some(3) };
+        let twin = super::super::make::Pending::new(vec![pixel.masked(mask)], Some(Box::new(g)));
+        let used = [twin.key().to_owned(), "ab".repeat(16)];
+        assert_eq!(find_twins(&dir, used.iter().map(String::as_str)), 1);
+        assert_eq!(find_twins(&dir, used.iter().map(String::as_str)), 0);
+        let all = all_keys(&dir);
+        let numbers: Vec<usize> = all.numbers().collect();
+        assert_eq!(numbers, [0, TWINS]);
+        assert_eq!(all[TWINS], used[0]);
+        assert_eq!(twins(&dir)[0].2, Some(3));
+        assert_eq!(std::fs::read_to_string(dir.join(MASKED)).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What [`find_twins`] makes of a pipeline folder (`LEONIDA_TEST_KNOWN_DIR`: a copy; it is
+    /// written to).
+    #[test]
+    #[ignore]
+    fn twins_in_a_pipeline_folder() {
+        let Some(dir) = std::env::var_os("LEONIDA_TEST_KNOWN_DIR").map(std::path::PathBuf::from) else { return };
+        let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).expect("early list");
+        let began = std::time::Instant::now();
+        let found = find_twins(&dir, early.lines());
+        println!("{found} found in {:.1} s; {} numbers in all", began.elapsed().as_secs_f64(), all_keys(&dir).len());
     }
 
     #[test]
