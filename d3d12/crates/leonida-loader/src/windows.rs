@@ -100,6 +100,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         let placed = unsafe { crate::heapcount::place(loaded.base()) };
         tracing::info!(placed, "heap event detours ({})", crate::heapcount::ENV);
     }
+    // LOCAL (6 Dec 2026): heap feed stage A, the title's heap statements heard and checked against a model
+    // (LEONIDA_HEAP_FEED=tell|check), on 1.0.2.1; not with the counting stubs above (same functions).
+    if loaded.build_1_0_2_1 && crate::heapfeed::asked() && !crate::heapcount::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let placed = unsafe { crate::heapfeed::place(loaded.base()) };
+        tracing::info!(placed, "heap feed detours ({})", crate::heapfeed::ENV);
+    }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {
