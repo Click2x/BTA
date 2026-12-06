@@ -106,6 +106,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         let placed = unsafe { crate::heapfeed::place(loaded.base()) };
         tracing::info!(placed, "heap feed detours ({})", crate::heapfeed::ENV);
+        crate::heapfeed::placed(placed, 17);
     }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };

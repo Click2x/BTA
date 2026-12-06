@@ -34,6 +34,7 @@ mod heapfeed;
 /// LOCAL (6 Dec 2026): where the title's heap statements go under `LEONIDA_HEAP_FEED=on`.
 pub use heapfeed::set_sink as set_heap_feed_sink;
 pub use heapfeed::layer_wrote as heap_layer_wrote;
+pub use heapfeed::set_hooked as set_heap_feed_hooked;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions

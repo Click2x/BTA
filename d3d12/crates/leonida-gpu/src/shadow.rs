@@ -8129,15 +8129,25 @@ pub(crate) fn is_fed(shadow: &Shadow) -> bool {
 /// Announced bytes taken, and calls, since the start.
 static FED_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the graphics heap's copy is fed: asked for (on by default since 6 Dec 2026; `LEONIDA_HEAP_FEED=off`, `0`,
+/// `tell` or `check`: not), and the loader placed every one of its detours ([`heap_feed_hooked`]; never on another
+/// build of the title).
 pub(crate) fn fed_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LEONIDA_HEAP_FEED").is_ok_and(|v| v.trim() == "on");
-        if on {
-            tracing::info!("LEONIDA_HEAP_FEED=on: the graphics heap's copy is fed from the title's statements");
-        }
-        on
-    })
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        !std::env::var("LEONIDA_HEAP_FEED").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "tell" | "check"))
+    });
+    asked && FED_HOOKED.load(Ordering::Acquire)
+}
+
+/// The loader placed every detour of the heap feed.
+static FED_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Told by the loader (through the app's main) once the heap feed's detours are all placed.
+pub fn heap_feed_hooked() {
+    if !FED_HOOKED.swap(true, Ordering::AcqRel) {
+        tracing::info!("LEONIDA_HEAP_FEED: the graphics heap's copy is fed from the title's statements (on by default; off: LEONIDA_HEAP_FEED=off)");
+    }
 }
 
 /// Whether `shadow` is the copy to feed.
