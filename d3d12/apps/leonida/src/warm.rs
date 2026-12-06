@@ -280,6 +280,10 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Key
         if count % 1000 == 0 {
             println!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
         }
+        // BTA: a machine line for the launch progress window (bta_play.py).
+        if count % 10 == 0 || count == todo.len() {
+            println!("@@pipelines {count} {}", todo.len());
+        }
     });
     let _ = std::fs::remove_file(&listed);
     match ended {
@@ -320,11 +324,10 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::store(dir, &these, |n, came| {
-        let told = match came {
-            None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-        };
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = std::env::var("LEONIDA_WARM_STORE_JOBS").ok().and_then(|v| v.trim().parse().ok());
+    known::store(dir, &these, jobs.unwrap_or(cores * 2 / 3), |n, ms, there| {
+        let told = writeln!(out, "made {n} {ms:.2} {}", u8::from(there));
         if told.and_then(|()| out.flush()).is_err() {
             std::process::exit(1);
         }
