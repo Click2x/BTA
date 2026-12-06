@@ -201,6 +201,9 @@ fn main() -> Result<()> {
     // graphics heap's copy (`LEONIDA_HEAP_FEED=on`; nothing happens otherwise).
     #[cfg(windows)]
     leonida_loader::set_heap_feed_sink(leonida_gpu::heap_fed_written);
+    // Our own writes into the heap are announced too (after larp's `layer_wrote`).
+    #[cfg(windows)]
+    leonida_gpu::set_heap_layer_wrote(leonida_loader::heap_layer_wrote);
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {

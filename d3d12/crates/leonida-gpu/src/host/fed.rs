@@ -1,0 +1,469 @@
+//! The heap feed's transport, one copy (`LEONIDA_HEAP_FEED=on`; `LEONIDA_HEAP_FEED_DIRECT=0`: the staging path
+//! of `crate::shadow::fed_written`, as before).
+//!
+//! The title's threads (the loader's hooks, and our own layer's writes) copy each announced range of the graphics
+//! heap straight from title memory into upload memory of ours, once, and note it as a piece: where in the heap, where
+//! in the memory, how long. Nothing goes through the heap's CPU side, its dirty list, the submission's own bytes
+//! (`send`), page rounding or the card's hashes. Before each submission [`take`] closes the pieces gathered since the
+//! last, keeps the newest bytes of each heap byte (an older piece under a newer one is cut away), and records one
+//! copy per run into a list of its own, run on the card ahead of the submission: on the drawing queue, or on a copy
+//! queue of its own that the drawing queue waits for (`LEONIDA_HEAP_FEED_QUEUE=copy`).
+//!
+//! The memory goes back when the submission has run (`Host::card_done`).
+//!
+//! LOCAL (6 Dec 2026), after gamingwithhomie/larp `heapfeed.rs` (`Feed::queue`, `send`, GPL-3.0-or-later) and
+//! review 07 (devsite/docs/reviews/07-heapfeed-gap.md): our first cut copied twice and sent 4 KiB pages.
+
+use super::*;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize};
+
+/// Whether the fed heap uses this transport (`LEONIDA_HEAP_FEED_DIRECT=0`: the staging path).
+pub(crate) fn direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_HEAP_FEED_DIRECT").is_none_or(|v| v != "0");
+        if crate::shadow::fed_on() {
+            tracing::info!(
+                "LEONIDA_HEAP_FEED_DIRECT={}: the fed heap's bytes go {}",
+                u8::from(on),
+                if on { "into upload memory once, on the title's thread" } else { "through its CPU side, as before" }
+            );
+        }
+        on
+    })
+}
+
+/// Whether the fed copies run on a copy queue of their own (`LEONIDA_HEAP_FEED_QUEUE=copy`), else on the drawing
+/// queue.
+fn on_copy_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_FEED_QUEUE").is_ok_and(|v| v.trim() == "copy"))
+}
+
+/// A segment's first memory, and the size of a further piece of memory when that is full.
+const MAIN: usize = 16 << 20;
+/// Pieces a segment notes without a lock.
+const PIECES: usize = 1 << 16;
+
+/// Upload memory, mapped.
+struct Chunk {
+    buffer: ID3D12Resource,
+    data: usize,
+    size: usize,
+}
+
+// SAFETY: a D3D12 object (free-threaded) and its mapping.
+unsafe impl Send for Chunk {}
+unsafe impl Sync for Chunk {}
+
+/// More memory and pieces of a segment, past its first (under a lock: rare).
+#[derive(Default)]
+struct Extra {
+    /// Each with the bytes used.
+    chunks: Vec<(Chunk, usize)>,
+    /// Pieces past [`PIECES`]: number, then as in [`Segment::pieces`].
+    pieces: Vec<(usize, u64, u64)>,
+}
+
+/// The pieces gathered for one submission.
+struct Segment {
+    main: Chunk,
+    used: AtomicUsize,
+    /// Title threads putting a piece in it now.
+    writers: AtomicUsize,
+    /// Pieces numbered (their order).
+    count: AtomicUsize,
+    /// Per piece: `heap offset << 32 | length`, then `chunk << 40 | offset in it` (chunk 0 the main one, k the
+    /// k-th extra one). A first word of 0: none.
+    pieces: Box<[[AtomicU64; 2]]>,
+    extra: Mutex<Extra>,
+}
+
+/// Where pieces go now (none before the fed heap is made). Segments are never freed (a title thread may still
+/// look at one it found here): they go back to [`SPARE`].
+static CURRENT: AtomicPtr<Segment> = AtomicPtr::new(std::ptr::null_mut());
+static SPARE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Extra memory given back, for the next that needs it.
+static SPARE_CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+
+/// Since the start: pieces, bytes put, bytes sent after cutting, copies recorded, extra chunks made, takes,
+/// microseconds of taking, pieces put on the staging path (no segment yet).
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn chunk(size: usize) -> Option<Chunk> {
+    {
+        let mut spare = SPARE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = spare.iter().position(|c| c.size >= size) {
+            return Some(spare.swap_remove(i));
+        }
+    }
+    let size = size.max(MAIN).next_power_of_two();
+    let (buffer, data) = host()?.upload_buffer(size as u64)?;
+    name(&buffer, || "leonida: the fed heap's bytes".into());
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+        size,
+    })
+}
+
+fn segment() -> Option<*mut Segment> {
+    if let Some(p) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(p as *mut Segment);
+    }
+    let main = chunk(MAIN)?;
+    Some(Box::into_raw(Box::new(Segment {
+        main,
+        used: AtomicUsize::new(0),
+        writers: AtomicUsize::new(0),
+        count: AtomicUsize::new(0),
+        pieces: (0..PIECES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect(),
+        extra: Mutex::new(Extra::default()),
+    })))
+}
+
+/// The fed heap is made: pieces are gathered from here on.
+pub(crate) fn start() {
+    if !CURRENT.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if let Some(s) = segment()
+        && CURRENT.compare_exchange(std::ptr::null_mut(), s, Ordering::SeqCst, Ordering::SeqCst).is_err()
+    {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(s as usize);
+    }
+}
+
+/// Whether pieces are gathered (else the caller uses the staging path).
+pub(crate) fn started() -> bool {
+    !CURRENT.load(Ordering::Acquire).is_null()
+}
+
+/// The title wrote heap offset `at`, `len` bytes, from title memory `src`: into upload memory now. `false` if no
+/// segment is there yet.
+pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
+    let seg = loop {
+        let p = CURRENT.load(Ordering::SeqCst);
+        if p.is_null() {
+            return false;
+        }
+        // SAFETY: segments are never freed.
+        let seg = unsafe { &*p };
+        seg.writers.fetch_add(1, Ordering::SeqCst);
+        // (Taken meanwhile: its taker may have found no writer. The next one.)
+        if CURRENT.load(Ordering::SeqCst) == p {
+            break seg;
+        }
+        seg.writers.fetch_sub(1, Ordering::SeqCst);
+    };
+    let i = seg.count.fetch_add(1, Ordering::Relaxed);
+    let from = seg.used.fetch_add(len, Ordering::Relaxed);
+    let place = if from + len <= seg.main.size {
+        copy_mapped((seg.main.data + from) as *mut u8, src as *const u8, len, false);
+        from as u64
+    } else {
+        // The first memory is full: more, under the lock.
+        let mut extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
+        let k = match extra.chunks.iter().rposition(|(c, used)| used + len <= c.size) {
+            Some(k) => k,
+            None => {
+                let Some(c) = chunk(len) else {
+                    fail(format_args!("no upload memory for the fed heap ({len} bytes)"));
+                };
+                STATS[4].fetch_add(1, Ordering::Relaxed);
+                extra.chunks.push((c, 0));
+                extra.chunks.len() - 1
+            }
+        };
+        let (c, used) = &mut extra.chunks[k];
+        copy_mapped((c.data + *used) as *mut u8, src as *const u8, len, false);
+        let place = ((k as u64 + 1) << 40) | *used as u64;
+        *used += len;
+        place
+    };
+    let first = ((at as u64) << 32) | len as u64;
+    if i < PIECES {
+        seg.pieces[i][1].store(place, Ordering::Relaxed);
+        seg.pieces[i][0].store(first, Ordering::Release);
+    } else {
+        seg.extra.lock().unwrap_or_else(|e| e.into_inner()).pieces.push((i, first, place));
+    }
+    seg.writers.fetch_sub(1, Ordering::Release);
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+    true
+}
+
+/// What one submission sends of the fed heap, kept until it has run.
+pub(crate) struct Taken {
+    segment: usize,
+    /// With the copy queue: its list, given back with the segment.
+    list: Option<CopyList>,
+}
+
+// SAFETY: the segment is this one's alone until given back; the list is a D3D12 object.
+unsafe impl Send for Taken {}
+
+struct CopyList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+}
+
+/// Lists of the copy queue whose run is over.
+static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+
+/// The copy queue and its fence (`LEONIDA_HEAP_FEED_QUEUE=copy`), with the fence's last value.
+struct CopyQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: AtomicU64,
+}
+
+// SAFETY: D3D12 objects, free-threaded.
+unsafe impl Send for CopyQueue {}
+unsafe impl Sync for CopyQueue {}
+
+fn copy_queue(host: &Host) -> Option<&'static CopyQueue> {
+    static QUEUE: OnceLock<Option<CopyQueue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<CopyQueue> {
+                    let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })?;
+                    name(&queue, || "leonida: the fed heap's copies".into());
+                    Ok(CopyQueue {
+                        queue,
+                        fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        value: AtomicU64::new(0),
+                    })
+                })()
+            };
+            made.inspect_err(|e| tracing::warn!(error = %e, "no copy queue for the fed heap: its copies go on the drawing queue"))
+                .ok()
+        })
+        .as_ref()
+}
+
+fn copy_list(host: &Host) -> Option<CopyList> {
+    if let Some(l) = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(l);
+    }
+    // SAFETY: plain object creation.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        list.Close().ok()?;
+        Some(CopyList { allocator, list })
+    }
+}
+
+/// The runs to copy: (chunk, offset in it, heap offset, bytes), apart, the newest bytes of each heap byte.
+fn runs(seg: &Segment) -> Vec<(usize, usize, usize, usize)> {
+    let n = seg.count.load(Ordering::Acquire);
+    let mut pieces: Vec<(u64, u64)> = Vec::with_capacity(n);
+    for p in seg.pieces.iter().take(n.min(PIECES)) {
+        let first = p[0].swap(0, Ordering::Acquire);
+        if first != 0 {
+            pieces.push((first, p[1].load(Ordering::Relaxed)));
+        }
+    }
+    {
+        let mut extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
+        extra.pieces.sort_unstable_by_key(|p| p.0);
+        pieces.extend(extra.pieces.drain(..).map(|p| (p.1, p.2)));
+    }
+    // Newest first; what a newer piece covers is left out of an older one.
+    let mut covered: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut out: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(pieces.len());
+    for &(first, place) in pieces.iter().rev() {
+        let (at, len) = ((first >> 32) as usize, (first & 0xffff_ffff) as usize);
+        let (chunk, from) = ((place >> 40) as usize, (place & ((1 << 40) - 1)) as usize);
+        let end = at + len;
+        // The covered ranges that meet [at, end), in order.
+        let mut meets: Vec<(usize, usize)> = Vec::new();
+        if let Some((&a, &b)) = covered.range(..at).next_back()
+            && b > at
+        {
+            meets.push((a, b));
+        }
+        meets.extend(covered.range(at..end).map(|(&a, &b)| (a, b)));
+        let mut cursor = at;
+        for &(a, b) in &meets {
+            if a > cursor {
+                out.push((chunk, from + (cursor - at), cursor, a - cursor));
+            }
+            cursor = cursor.max(b);
+        }
+        if cursor < end {
+            out.push((chunk, from + (cursor - at), cursor, end - cursor));
+        }
+        let (lo, hi) = meets.iter().fold((at, end), |m, &(a, b)| (m.0.min(a), m.1.max(b)));
+        for (a, _) in &meets {
+            covered.remove(a);
+        }
+        // (Touching ranges join too.)
+        let mut lo = lo;
+        let mut hi = hi;
+        if let Some((&a, &b)) = covered.range(..lo).next_back()
+            && b == lo
+        {
+            covered.remove(&a);
+            lo = a;
+        }
+        if let Some(&b) = covered.get(&hi) {
+            covered.remove(&hi);
+            hi = b;
+        }
+        covered.insert(lo, hi);
+    }
+    // In heap order, and runs that follow on in both places as one.
+    out.sort_unstable_by_key(|r| r.2);
+    let mut joined: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(out.len());
+    for r in out {
+        match joined.last_mut() {
+            Some(l) if l.0 == r.0 && l.1 + l.3 == r.1 && l.2 + l.3 == r.2 => l.3 += r.3,
+            _ => joined.push(r),
+        }
+    }
+    joined
+}
+
+impl Segment {
+    fn chunk_buffer<'a>(&'a self, extra: &'a Extra, k: usize) -> &'a ID3D12Resource {
+        if k == 0 { &self.main.buffer } else { &extra.chunks[k - 1].0.buffer }
+    }
+
+    /// Empty again, its extra memory given back.
+    fn reset(&self) {
+        let mut extra = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = SPARE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extend(extra.chunks.drain(..).map(|(c, _)| c));
+        // (At most 256 MiB kept.)
+        spare.sort_by_key(|c| std::cmp::Reverse(c.size));
+        while spare.iter().map(|c| c.size).sum::<usize>() > 256 << 20 {
+            spare.remove(0);
+        }
+        extra.pieces.clear();
+        drop(spare);
+        drop(extra);
+        self.used.store(0, Ordering::Relaxed);
+        self.count.store(0, Ordering::Release);
+    }
+}
+
+/// Before a submission: the pieces gathered since the last are closed and their copies go to the card ahead of
+/// it (on `prelude`, a list of the drawing queue's that the caller runs, or on the copy queue, run here, which
+/// the drawing queue then waits for). `None`: nothing gathered.
+///
+/// # Safety
+/// The caller holds the queue's order; `prelude`, if given, is reset and open for recording.
+pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOnce() -> Option<ID3D12GraphicsCommandList>) -> Option<(Taken, bool)> {
+    let p = CURRENT.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: segments are never freed.
+    if unsafe { &*p }.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let fresh = segment()?;
+    let old = CURRENT.swap(fresh, Ordering::SeqCst);
+    // SAFETY: as above.
+    let seg = unsafe { &*old };
+    while seg.writers.load(Ordering::SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
+    let runs = runs(seg);
+    let extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: usize = runs.iter().map(|r| r.3).sum();
+    STATS[2].fetch_add(bytes as u64, Ordering::Relaxed);
+    STATS[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    STATS[5].fetch_add(1, Ordering::Relaxed);
+    let record = |list: &ID3D12GraphicsCommandList| {
+        for &(k, from, at, n) in &runs {
+            // SAFETY: the caller's; live buffers, ranges inside them.
+            unsafe { list.CopyBufferRegion(heap, at as u64, seg.chunk_buffer(&extra, k), from as u64, n as u64) };
+        }
+    };
+    let mut taken = Taken {
+        segment: old as usize,
+        list: None,
+    };
+    let mut on_draw = false;
+    let queue = if on_copy_queue() { copy_queue(host) } else { None };
+    match queue {
+        Some(q) => {
+            let Some(l) = copy_list(host) else {
+                fail(format_args!("no copy list for the fed heap"));
+            };
+            // SAFETY: the list's last run is over (given back after its submission ran); live objects.
+            let done = unsafe {
+                (|| -> windows::core::Result<()> {
+                    l.allocator.Reset()?;
+                    l.list.Reset(&l.allocator, None)?;
+                    record(&l.list);
+                    l.list.Close()?;
+                    q.queue.ExecuteCommandLists(&[Some(l.list.cast()?)]);
+                    let v = q.value.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.queue.Signal(&q.fence, v)?;
+                    host.queue.Wait(&q.fence, v)?;
+                    Ok(())
+                })()
+            };
+            if let Err(e) = done {
+                fail(format_args!("the fed heap's copies could not be sent ({e})"));
+            }
+            taken.list = Some(l);
+        }
+        None => {
+            if let Some(list) = prelude() {
+                record(&list);
+                on_draw = true;
+            }
+        }
+    }
+    drop(extra);
+    STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some((taken, on_draw))
+}
+
+/// The submission has run: its segment (and list) back.
+pub(crate) fn give_back(taken: Taken) {
+    // SAFETY: segments are never freed.
+    let seg = unsafe { &*(taken.segment as *const Segment) };
+    seg.reset();
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(taken.segment);
+    if let Some(l) = taken.list {
+        COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(l);
+    }
+}
+
+/// For the "heap fed" line: since the last call.
+pub(crate) fn line() -> String {
+    static LAST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    let d: Vec<u64> = STATS
+        .iter()
+        .zip(&LAST)
+        .map(|(s, l)| {
+            let now = s.load(Ordering::Relaxed);
+            now - l.swap(now, Ordering::Relaxed)
+        })
+        .collect();
+    format!(
+        "direct: {} pieces, {:.1} MB put, {:.1} MB sent in {} copies over {} takes ({:.2} ms a take), {} more memory made, {} pieces before it was there",
+        d[0],
+        d[1] as f64 / 1e6,
+        d[2] as f64 / 1e6,
+        d[3],
+        d[5],
+        if d[5] > 0 { d[6] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        d[4],
+        d[7]
+    )
+}
