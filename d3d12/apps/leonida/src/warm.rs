@@ -170,6 +170,8 @@ pub fn run(
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
     // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
+    // Not cut to `--first`: what is made already goes in too, or what the precompile beside the game made
+    // (it leaves the library alone) would never get there.
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
         .lines()
@@ -183,7 +185,6 @@ pub fn run(
             let key = keys[n].as_str();
             let (made, kept) = (made_now.contains(key), in_library.contains(key));
             (made || kept) && (again || !(made && kept)) && !bad.contains(key) && (!used || early_at.contains_key(key))
-                && (first.is_none() || early_at.get(key).is_some_and(|&at| at < cut))
         })
         .collect();
     todo.sort_by_key(|&n| (early_at.get(keys[n].as_str()).copied().unwrap_or(usize::MAX), &keys[n]));
