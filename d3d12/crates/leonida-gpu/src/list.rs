@@ -1106,6 +1106,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            // BTA: frame generation's own copy of the depth and motion vectors this upscale read (crate::fg).
+            crate::fg::snapshot(list, up.depth, up.motion);
         }
         state.replay(list);
     });

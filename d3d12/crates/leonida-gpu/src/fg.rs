@@ -1713,6 +1713,110 @@ mod hudless_tests {
     }
 }
 
+/// BTA: copies of the upscale's depth and motion vectors for FidelityFX's generation, taken in the upscale's own list.
+/// The title's textures are read there at the right moment; at the present, which is served later, they can already
+/// hold the next frame's passes (generated frames came out grainy with doubled shadows, 5 Dec 2026, and were clean
+/// with generation off). `LEONIDA_FG_SNAPSHOT=0`: the title's textures as they stand at the present, as before.
+const SNAPSHOT_SLOTS: usize = 4;
+/// D3D12's non-pixel shader resource state: the copies rest in it.
+const SNAPSHOT_READ: u32 = 0x40;
+
+struct SnapshotSlot {
+    depth: ID3D12Resource,
+    motion: ID3D12Resource,
+    /// The descriptions of the title's host copies they were made like.
+    like: [(u64, u32, i32); 2],
+    /// Whether a copy has been recorded into them: they rest in [`SNAPSHOT_READ`] then, else in the copy's state.
+    read: bool,
+}
+
+struct SnapshotRing {
+    slots: [Option<SnapshotSlot>; SNAPSHOT_SLOTS],
+    next: usize,
+    /// The textures of the last copy, until a present takes them.
+    ready: Option<(ID3D12Resource, ID3D12Resource)>,
+}
+
+// SAFETY: D3D12 resources may be used from any thread; the ring is behind its lock.
+unsafe impl Send for SnapshotRing {}
+
+static SNAPSHOTS: Mutex<SnapshotRing> = Mutex::new(SnapshotRing { slots: [None, None, None, None], next: 0, ready: None });
+
+fn snapshot_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_SNAPSHOT").is_none_or(|v| v != "0"))
+}
+
+/// BTA: after an upscale recorded in `list` that read the title's `depth` and `motion`: copies them for the next
+/// present ([`inputs_for_present`]). FidelityFX's generation only; Streamline takes its tags itself.
+pub(crate) fn snapshot(list: &crate::host::HostList, depth: u64, motion: u64) {
+    if !crate::fsr::live_swap_chain() || !snapshot_on() || depth == 0 || motion == 0 {
+        return;
+    }
+    let titles = [depth as usize as crate::object::This, motion as usize as crate::object::This];
+    let (Some(depth_copy), Some(motion_copy), Some(host)) =
+        (crate::resource::host_resource(titles[0]), crate::resource::host_resource(titles[1]), crate::host::host())
+    else {
+        return;
+    };
+    let sources = [depth_copy, motion_copy];
+    // SAFETY: live textures.
+    let descs = sources.map(|t| unsafe { t.GetDesc() });
+    let like = descs.map(|d| (d.Width, d.Height, d.Format.0));
+    let mut ring = lock(&SNAPSHOTS);
+    let at = ring.next;
+    if ring.slots[at].as_ref().is_none_or(|s| s.like != like) {
+        let made = descs.map(|desc| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: a description taken from a live texture, in our own committed memory.
+            let r = unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+            };
+            r.ok().and(texture)
+        });
+        let [Some(depth), Some(motion)] = made else {
+            static TOLD: AtomicBool = AtomicBool::new(false);
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                tracing::warn!("frame generation: no textures for copies of the depth and motion vectors; the title's are read at the present");
+            }
+            ring.ready = None;
+            return;
+        };
+        // (One made before may still be read by a list on the card: the upscale's list holds it until it has run.)
+        if let Some(old) = ring.slots[at].take() {
+            list.keep(&old.depth);
+            list.keep(&old.motion);
+        }
+        ring.slots[at] = Some(SnapshotSlot { depth, motion, like, read: false });
+    }
+    ring.next = (at + 1) % SNAPSHOT_SLOTS;
+    let Some(slot) = ring.slots[at].as_mut() else { return };
+    const COPY_DEST: i32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let ours = [slot.depth.clone(), slot.motion.clone()];
+    for ((title, source), to) in titles.into_iter().zip(sources).zip(&ours) {
+        crate::list::ensure_state(list, title, COPY_SOURCE);
+        // SAFETY: an open list; our texture is made like the source and rests in the state named.
+        unsafe {
+            if slot.read {
+                list.list.ResourceBarrier(&[crate::host::transition(to, D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32), D3D12_RESOURCE_STATES(COPY_DEST))]);
+            }
+            list.list.CopyResource(to, source);
+            list.list.ResourceBarrier(&[crate::host::transition(to, D3D12_RESOURCE_STATES(COPY_DEST), D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32))]);
+        }
+        crate::list::ensure_state(list, title, SNAPSHOT_READ);
+        list.keep(to);
+    }
+    slot.read = true;
+    let [depth, motion] = ours;
+    ring.ready = Some((depth, motion));
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::warn!(depth = ?like[0], motion = ?like[1], "frame generation: depth and motion vectors are copied at the upscale (first time; LEONIDA_FG_SNAPSHOT=0: not)");
+    }
+}
+
 /// Leonida: whether upscales and the G-buffer pass hand their depth, motion vectors and numbers over: Streamline
 /// presents ([`active`]), or FidelityFX's frame interpolation swap chain does (`crate::fsr`).
 pub(crate) fn collecting() -> bool {
@@ -1745,6 +1849,22 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
     let fresh = TAGGED.swap(false, Ordering::Relaxed);
     let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     let l = latest.as_ref()?;
+    // BTA: our own copy from the upscale itself, if one was taken since the last present: the title's textures may
+    // hold the next frame's passes by now.
+    let own = if fresh { lock(&SNAPSHOTS).ready.take() } else { None };
+    if let Some((depth, motion)) = own {
+        return Some(Inputs {
+            render: l.render,
+            jitter: l.jitter,
+            mv_pixels: l.mv_pixels,
+            near: l.near,
+            far: l.far,
+            reset: l.reset,
+            depth: (depth, SNAPSHOT_READ),
+            motion: (motion, SNAPSHOT_READ),
+            fresh,
+        });
+    }
     // As in `present_start`: only a title resource that is still one, and its host copy as it is.
     let look = |title: usize| {
         let this = title as crate::object::This;
