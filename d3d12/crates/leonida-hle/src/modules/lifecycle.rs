@@ -259,7 +259,9 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // BTA: a WM_CLOSE sent straight to the window (Task Manager's "End task", a script) is one too: left to the
+    // title it destroyed the window and the process ran on with no window until it was killed (5 Dec 2026).
+    if message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
