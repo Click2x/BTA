@@ -5174,6 +5174,20 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if !heap_share_on() {
+            return self.update_inner(address, len);
+        }
+        let began = std::time::Instant::now();
+        let copied = self.update_inner(address, len);
+        let ns = began.elapsed().as_nanos() as u64;
+        let at = if self.len == 0xae0_0000 { 0 } else { 1 };
+        UPDATE_SHARE[at * 3].fetch_add(ns, Ordering::Relaxed);
+        UPDATE_SHARE[at * 3 + 1].fetch_add(copied as u64, Ordering::Relaxed);
+        UPDATE_SHARE[at * 3 + 2].fetch_add(1, Ordering::Relaxed);
+        copied
+    }
+
+    fn update_inner(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -7927,8 +7941,7 @@ static HEAP_SHARE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static HEAP_SHARE_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 pub(crate) fn heap_share(dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("LEONIDA_HEAP_SHARE").is_ok_and(|v| v.trim() == "1")) {
+    if !heap_share_on() {
         return;
     }
     let (lo, hi) = GRAPHICS_HEAP;
@@ -7966,6 +7979,12 @@ pub(crate) fn heap_share(dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
         let highest = all_spans.iter().map(|s| s.0 + s.1).max().unwrap_or(0);
         tracing::info!("heap share: copies span {lowest:#x}..{highest:#x}; largest: {}", top.join(", "));
     }
+    let u = UPDATE_SHARE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "heap share, title bytes taken into copies (update): the heap {:.2} ms/s, {:.1} MB/s, {:.0} calls/s; the rest {:.2} ms/s, {:.1} MB/s, {:.0} calls/s (ms summed over threads)",
+        u[0] as f64 / 1e6 / secs, u[1] as f64 / 1e6 / secs, u[2] as f64 / secs,
+        u[3] as f64 / 1e6 / secs, u[4] as f64 / 1e6 / secs, u[5] as f64 / secs
+    );
     tracing::info!(
         "heap share (LEONIDA_HEAP_SHARE): sent to the card's copies {:.1} MB/s, of it in the graphics heap {:.1} MB/s ({:.0}%), {:.0} sends/s; copies {} of {:.0} MB, in the heap {} of {:.0} MB",
         all as f64 / secs / 1e6,
@@ -7996,4 +8015,12 @@ fn heap_no_back() -> bool {
         }
         on
     })
+}
+
+/// Time, bytes and calls of `Shadow::update` for the graphics heap's copy and for the rest (`LEONIDA_HEAP_SHARE`).
+static UPDATE_SHARE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn heap_share_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_SHARE").is_ok_and(|v| v.trim() == "1"))
 }
