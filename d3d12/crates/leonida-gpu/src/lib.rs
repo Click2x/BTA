@@ -156,6 +156,7 @@ pub use shadow::{title_memory_gpu_read_only, title_memory_write_combined};
 // LOCAL (6 Dec 2026): heap feed stage C, the title's heap statements in (`LEONIDA_HEAP_FEED=on`).
 pub use shadow::fed_written as heap_fed_written;
 pub use shadow::set_layer_wrote as set_heap_layer_wrote;
+pub use shadow::heap_feed_hooked;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

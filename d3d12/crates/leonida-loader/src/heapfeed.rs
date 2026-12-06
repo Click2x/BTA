@@ -32,14 +32,32 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 pub(crate) const ENV: &str = "LEONIDA_HEAP_FEED";
 
 /// 1 `tell`, 2 `check`, 3 `on` (fed: each range goes to the sink, `leonida_gpu::heap_fed_written`), 0 off.
+/// On by default since 6 Dec 2026 (dev); `off` or `0`: off.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var(ENV).as_deref().map(str::trim) {
         Ok("tell") => 1,
         Ok("check") => 2,
-        Ok("on") => 3,
-        _ => 0,
+        Ok("off" | "0") => 0,
+        _ => 3,
     })
+}
+
+/// Told once every detour of the feed is placed (`on`): the card's copy may then be fed.
+static HOOKED: AtomicUsize = AtomicUsize::new(0);
+
+/// What to tell when the feed's detours are all placed (the app's main: `leonida_gpu::heap_feed_hooked`).
+pub fn set_hooked(f: fn()) {
+    HOOKED.store(f as usize, Ordering::Release);
+}
+
+/// The detours are placed: `placed` of `all`.
+pub(crate) fn placed(placed: usize, all: usize) {
+    let f = HOOKED.load(Ordering::Acquire);
+    if mode() == 3 && placed == all && f != 0 {
+        // SAFETY: set once by `set_hooked`, a `fn()`.
+        unsafe { std::mem::transmute::<usize, fn()>(f)() };
+    }
 }
 
 /// Whether the feed's hooks were asked for.
