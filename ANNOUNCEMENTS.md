@@ -7,6 +7,23 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 6 Dec 2026: In-between update: a faster graphics heap
+
+- ✅ **The game's graphics heap now reaches the card the moment the game writes it**, from the game's own write notices
+  instead of us searching for changes (the method is larp's and CNF's; credit to them). On by default
+- ✅ Measured: **+4.6% rendered fps** with frame generation off (paired runs), and about **31 to 33 fps shown** at 720p
+  upscaled with 2x frame generation, against 27 to 29 without it
+- ✅ Shaders are prepared ahead of play, so fewer first-time hitches
+- ✅ About **4.6 GB less RAM** used
+- ✅ A steadier hand-off of work to the card (more threads, sent in order)
+- ✅ The default frame cap is now 20 rendered (it was 15)
+- ✅ Launcher: closing the game ends it cleanly, and a failed save copy no longer blocks play
+- ℹ️ This is an in-between update: more to come
+- 🔧 Updating: **U**, then **Y**, then **Play**: see [UPDATING.md](UPDATING.md)
+- 🔧 Working on now: the rest of the game's buffers the same way, the bigger part of the remaining gap
+
+---
+
 ## 1 Dec 2026: A steady 30, and a smoother menu
 
 - ✅ **A steady 30 fps on screen:** the game renders 15 and FSR 3 frame generation shows 30, evenly paced (measured from
