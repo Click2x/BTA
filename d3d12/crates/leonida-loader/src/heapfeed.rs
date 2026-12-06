@@ -31,12 +31,13 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 pub(crate) const ENV: &str = "LEONIDA_HEAP_FEED";
 
-/// 1 `tell`, 2 `check`, 0 off.
+/// 1 `tell`, 2 `check`, 3 `on` (fed: each range goes to the sink, `leonida_gpu::heap_fed_written`), 0 off.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var(ENV).as_deref().map(str::trim) {
         Ok("tell") => 1,
         Ok("check") => 2,
+        Ok("on") => 3,
         _ => 0,
     })
 }
@@ -309,6 +310,27 @@ fn written(address: usize, len: usize, event: Event) {
     }
     COUNTS[2 * event as usize].fetch_add(1, Ordering::Relaxed);
     COUNTS[2 * event as usize + 1].fetch_add(len as u64, Ordering::Relaxed);
+    if mode() == 3 {
+        let sink = SINK.load(Ordering::Acquire);
+        if sink == 0 {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // SAFETY: set once by `set_sink`, a `fn(usize, usize)`.
+        let sink: fn(usize, usize) = unsafe { std::mem::transmute::<usize, fn(usize, usize)>(sink) };
+        let held = std::time::Instant::now();
+        let own = CARDS_OWN.read().unwrap_or_else(PoisonError::into_inner);
+        let end = address.saturating_add(len);
+        let mut kept = 0;
+        for (a, b) in outside(address, end, &own) {
+            sink(a, b - a);
+            kept += b - a;
+        }
+        drop(own);
+        REFUSED.fetch_add((len - kept) as u64, Ordering::Relaxed);
+        HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return;
+    }
     if mode() != 2 {
         return;
     }
@@ -343,6 +365,17 @@ fn written(address: usize, len: usize, event: Event) {
     HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// Where fed ranges go (`on`): a `fn(usize, usize)`, 0 until set.
+static SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// The card's own ranges as the last flip read them (`on`).
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Where the fed ranges go (`LEONIDA_HEAP_FEED=on`): set before the title runs.
+pub fn set_sink(sink: fn(usize, usize)) {
+    SINK.store(sink as usize, Ordering::Release);
+}
+
 /// The flips since the start.
 static FLIPS: AtomicU64 = AtomicU64::new(0);
 
@@ -365,6 +398,10 @@ fn every() -> u64 {
 /// (first flip with the pool known) or compared.
 fn flipped(transient: (usize, usize), cards_own: Vec<(usize, usize)>, regions: Vec<(String, usize, usize)>) {
     let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if mode() == 3 {
+        *CARDS_OWN.write().unwrap_or_else(PoisonError::into_inner) = cards_own;
+        return;
+    }
     if mode() != 2 || transient.0 == 0 || transient.0 >= transient.1 {
         return;
     }
@@ -441,7 +478,13 @@ fn check(m: &mut Model) {
                         .map_or("elsewhere in the heap", |(name, _, _)| name.as_str());
                     *by_part.entry(part.to_string()).or_default() += 1;
                     if first.len() < 16 {
-                        first.push(format!("{address:#x} {went:02x}>{is:02x}"));
+                        let (r, st) = (RECORDS.load(Ordering::Relaxed), RECORD_STRIDE.load(Ordering::Relaxed));
+                        let place = if r != 0 && st != 0 && address >= r {
+                            format!(" (record {} +{})", (address - r) / st, (address - r) % st)
+                        } else {
+                            String::new()
+                        };
+                        first.push(format!("{address:#x} {went:02x}>{is:02x}{place}"));
                     }
                     *went = *is;
                 }
@@ -464,6 +507,10 @@ fn check(m: &mut Model) {
         }
     }
 }
+
+/// The record pool's records and stride, as the last flip read them.
+static RECORDS: AtomicUsize = AtomicUsize::new(0);
+static RECORD_STRIDE: AtomicUsize = AtomicUsize::new(0);
 
 /// The layout as the last flip read it, for `tell`'s line.
 static LAYOUT: Mutex<String> = Mutex::new(String::new());
@@ -671,6 +718,18 @@ unsafe fn flip_ranges(image: usize) {
         let end = pool + HEAP_LEN;
         let inside = regions.iter().all(|(_, a, b)| *a >= pool && *b <= end);
         layout.push_str(&format!("; all parts inside {pool:#x}+{HEAP_LEN:#x}: {inside}"));
+    }
+    // The record pool's records (to place differences the check finds).
+    // SAFETY: by the contract, the pool's descriptor read only when not 0.
+    unsafe {
+        let q: usize = global(image + record_pool::POOL);
+        if q != 0 {
+            let records: usize = load(q + record_pool::RECORDS_AT);
+            let stride = load::<u32>(q + record_pool::STRIDE_AT) as usize;
+            RECORDS.store(records, Ordering::Relaxed);
+            RECORD_STRIDE.store(stride, Ordering::Relaxed);
+            layout.push_str(&format!("; record pool records {records:#x} stride {stride}"));
+        }
     }
     *LAYOUT.lock().unwrap_or_else(PoisonError::into_inner) = layout;
     flipped((pool, pool + pool_len), cards, regions);
@@ -1100,7 +1159,7 @@ fn setters_done(material: usize) {
         return;
     }
     seen(BIND_WAITED, 1);
-    if mode() != 2 {
+    if mode() < 2 {
         return;
     }
     while materials.contains(&material) {
