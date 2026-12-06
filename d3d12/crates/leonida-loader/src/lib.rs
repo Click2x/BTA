@@ -31,6 +31,7 @@ mod detour;
 mod heapcount;
 mod heapcatch;
 mod heapfeed;
+mod bufobj;
 /// LOCAL (6 Dec 2026): where the title's heap statements go under `LEONIDA_HEAP_FEED=on`.
 pub use heapfeed::set_sink as set_heap_feed_sink;
 pub use heapfeed::layer_wrote as heap_layer_wrote;
