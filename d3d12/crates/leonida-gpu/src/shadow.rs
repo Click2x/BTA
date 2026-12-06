@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -5192,6 +5192,9 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        if fed_this(self) {
+            return fed_update(self);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5233,6 +5236,9 @@ impl Shadow {
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
+        }
+        if fed_this(self) {
+            return FED_FILLED.load(Ordering::Acquire);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -5664,6 +5670,35 @@ impl Shadow {
         self.card_changed(from, to);
     }
 
+    /// The fed copy ([`fed_written`]): title memory `[from, to)` into the CPU side, and its 4 KiB pages
+    /// marked in `pages`, with no lock of the copy's; the copy is queued for the next submission.
+    fn fed_copy(&self, pages: &[AtomicU64], from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if from >= to {
+            return 0;
+        }
+        // SAFETY: inside the mapping of the CPU side.
+        crate::host::copy_mapped(unsafe { self.data.add(from - start) }, from as *const u8, to - from, false);
+        self.changed(from - start, to - start);
+        let (first, last) = ((from - start) / FED_PAGE, (to - start - 1) / FED_PAGE);
+        for page in first..=last {
+            let bit = 1u64 << (page % 64);
+            let word = &pages[page / 64];
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Release);
+            }
+        }
+        card.has_dirty.store(true, Ordering::Release);
+        if !card.touched.swap(true, Ordering::AcqRel) {
+            CARD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(std::ptr::from_ref(self) as usize);
+        }
+        to - from
+    }
+
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
@@ -5709,6 +5744,23 @@ impl Shadow {
         let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
         if queued {
             c.touched.store(false, Ordering::Release);
+        }
+        if let Some(pages) = FED_PAGES.get()
+            && FED_COPY.load(Ordering::Acquire) == std::ptr::from_ref(self) as usize
+        {
+            let len = self.len as usize;
+            for (w, word) in pages.iter().enumerate() {
+                let mut bits = word.swap(0, Ordering::AcqRel);
+                while bits != 0 {
+                    let page = w * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let (a, b) = (page * FED_PAGE, ((page + 1) * FED_PAGE).min(len));
+                    match dirty.last_mut() {
+                        Some(last) if last.1 == a => last.1 = b,
+                        _ => dirty.push((a, b)),
+                    }
+                }
+            }
         }
         let ranges = joined(std::mem::take(&mut *dirty));
         if relay() {
@@ -8004,6 +8056,9 @@ pub(crate) static HEAP_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Whether the graphics heap's shader writes stay on the card (`LEONIDA_HEAP_NO_BACK=1`; in-run with
 /// `LEONIDA_AB=<s>,LEONIDA_HEAP_NO_BACK`).
 fn heap_no_back() -> bool {
+    if fed_on() {
+        return true;
+    }
     if let Some(on) = crate::ab::pick("LEONIDA_HEAP_NO_BACK") {
         return on;
     }
@@ -8015,6 +8070,110 @@ fn heap_no_back() -> bool {
         }
         on
     })
+}
+
+/// Heap feed stage C, first cut (`LEONIDA_HEAP_FEED=on`, with the loader's hooks): the graphics heap's copy
+/// (the one title buffer of [`FED_LEN`] bytes, in the card's memory) is brought up to date only from the title's
+/// statements that it wrote a range ([`fed_written`]): no write watch, no compare, no copy-back for it. The
+/// bytes go into its CPU side (the staging buffer) at once, on the title's thread, and are marked to go to the
+/// card before the next submission, as a refresh would have. Its whole range goes up once, at the first refresh
+/// asked after it is made.
+///
+/// LOCAL (6 Dec 2026), after gamingwithhomie/larp `heapfeed.rs` (GPL-3.0-or-later), rewritten against our
+/// `Shadow`: larp's own transport (upload pieces on a copy queue) is not taken; this one reuses `card_before`.
+/// Known hazard of this cut: a later announcement can overwrite staging before an earlier submission's copy of
+/// the same bytes has run on the card.
+pub(crate) const FED_LEN: u64 = 0xae0_0000;
+
+/// The fed copy (a `Shadow` kept alive by its registry for the run), once a refresh asked for it.
+static FED_COPY: AtomicUsize = AtomicUsize::new(0);
+/// Whether its whole range has gone up once.
+static FED_FILLED: AtomicBool = AtomicBool::new(false);
+/// The fed copy's page for marking, 4 KiB.
+const FED_PAGE: usize = 4096;
+
+/// The fed copy's 4 KiB pages changed since they were last taken (a bit each), so that the title's threads
+/// mark them without the copy's lock (`Shadow::card_take` drains them).
+static FED_PAGES: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
+
+/// Announced bytes taken, and calls, since the start.
+static FED_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn fed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LEONIDA_HEAP_FEED").is_ok_and(|v| v.trim() == "on");
+        if on {
+            tracing::info!("LEONIDA_HEAP_FEED=on: the graphics heap's copy is fed from the title's statements");
+        }
+        on
+    })
+}
+
+/// Whether `shadow` is the copy to feed.
+fn fed_this(shadow: &Shadow) -> bool {
+    fed_on() && shadow.len == FED_LEN && shadow.card.is_some() && shadow.place.is_none()
+}
+
+/// The title stated `[address, address + len)` written (the loader's hooks, on the title's thread).
+pub fn fed_written(address: usize, len: usize) {
+    let p = FED_COPY.load(Ordering::Acquire);
+    if p == 0 || len == 0 {
+        return;
+    }
+    // SAFETY: the fed copy lives for the run (its registry holds it).
+    let shadow = unsafe { &*(p as *const Shadow) };
+    let copied = match FED_PAGES.get() {
+        Some(pages) => shadow.fed_copy(pages, address, address.saturating_add(len)),
+        None => shadow.copy(address, address.saturating_add(len)),
+    };
+    if copied > 0 {
+        FED_TAKEN[0].fetch_add(copied as u64, Ordering::Relaxed);
+        FED_TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// For `Shadow::update` of the fed copy: the first time, it becomes the fed copy and goes up whole (the bytes
+/// copied); then nothing (0).
+fn fed_update(shadow: &Shadow) -> usize {
+    if FED_FILLED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let me = std::ptr::from_ref(shadow) as usize;
+    match FED_COPY.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(other) if other == me => return 0,
+        Err(_) => return 0,
+    }
+    // Announcements from here on go into it too; the fill takes what came before.
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    if !std::env::var("LEONIDA_HEAP_FEED_LOCKED").is_ok_and(|v| v.trim() == "1") {
+        let words = (shadow.len as usize).div_ceil(FED_PAGE).div_ceil(64);
+        let _ = FED_PAGES.set((0..words).map(|_| AtomicU64::new(0)).collect());
+    }
+    let copied = shadow.copy(start, end);
+    FED_FILLED.store(true, Ordering::Release);
+    tracing::info!(
+        "LEONIDA_HEAP_FEED=on: the graphics heap {start:#x}+{:#x} goes up whole once; from now on only what the title          states written",
+        shadow.len
+    );
+    std::thread::Builder::new()
+        .name("heap fed".into())
+        .spawn(|| {
+            let mut last = [0u64; 2];
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let now = [FED_TAKEN[0].load(Ordering::Relaxed), FED_TAKEN[1].load(Ordering::Relaxed)];
+                tracing::info!(
+                    "LEONIDA_HEAP_FEED=on: taken into the heap's copy {:.1} MB/s in {:.0} statements/s",
+                    (now[0] - last[0]) as f64 / 10e6,
+                    (now[1] - last[1]) as f64 / 10.0
+                );
+                last = now;
+            }
+        })
+        .ok();
+    copied
 }
 
 /// Time, bytes and calls of `Shadow::update` for the graphics heap's copy and for the rest (`LEONIDA_HEAP_SHARE`).
