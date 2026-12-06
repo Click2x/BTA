@@ -151,20 +151,31 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// The key a pipeline of these shaders (stage, hash and sample-mask form) with the graphics state
+/// described by `state` goes by in the pipeline lists.
+pub(super) fn key_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str, Option<leonida_shader::emit::PixelMask>)>,
+    state: &str,
+) -> String {
+    let mut key = blake3::Hasher::new();
+    for (stage, hash, mask) in shaders {
+        key.update(stage.as_bytes());
+        key.update(hash.as_bytes());
+        // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+        // apart (the plain key stays as it was).
+        if let Some(mask) = mask {
+            key.update(b"masked");
+            key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+        }
+    }
+    key.update(state.as_bytes());
+    key.finalize().to_hex()[..32].to_owned()
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let mut key = blake3::Hasher::new();
-        for s in &shaders {
-            key.update(s.stage.as_bytes());
-            key.update(s.hash.as_bytes());
-            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
-            // apart (the plain key stays as it was).
-            if let Some(mask) = s.mask {
-                key.update(b"masked");
-                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
-            }
-        }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let state = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.mask)), &state);
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -181,7 +192,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
         }
