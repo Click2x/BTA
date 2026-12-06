@@ -87,8 +87,9 @@ static SPARE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static SPARE_CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 
 /// Since the start: pieces, bytes put, bytes sent after cutting, copies recorded, extra chunks made, takes,
-/// microseconds of taking, pieces put on the staging path (no segment yet).
-pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// microseconds of taking, pieces put on the staging path (no segment yet); of the taking, microseconds getting a
+/// segment, waiting for title threads, cutting the pieces, recording and sending; segments made.
+pub(crate) static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 fn chunk(size: usize) -> Option<Chunk> {
     {
@@ -112,6 +113,7 @@ fn segment() -> Option<*mut Segment> {
         return Some(p as *mut Segment);
     }
     let main = chunk(MAIN)?;
+    STATS[12].fetch_add(1, Ordering::Relaxed);
     Some(Box::into_raw(Box::new(Segment {
         main,
         used: AtomicUsize::new(0),
@@ -277,12 +279,59 @@ fn runs(seg: &Segment) -> Vec<(usize, usize, usize, usize)> {
         extra.pieces.sort_unstable_by_key(|p| p.0);
         pieces.extend(extra.pieces.drain(..).map(|p| (p.1, p.2)));
     }
-    // Newest first; what a newer piece covers is left out of an older one.
-    let mut covered: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    // As (heap offset, length, chunk, offset in it), in the order they were put.
+    let pieces: Vec<(usize, usize, usize, usize)> = pieces
+        .iter()
+        .map(|&(first, place)| {
+            ((first >> 32) as usize, (first & 0xffff_ffff) as usize, (place >> 40) as usize, (place & ((1 << 40) - 1)) as usize)
+        })
+        .collect();
+    // In heap order (put order among equals); a piece that meets no other goes as it is, and only the clusters
+    // of pieces that meet are cut, newest first (most takes have none: review 07's newest-wins on all of a
+    // take's pieces cost 0.36 ms).
+    let mut order: Vec<u32> = (0..pieces.len() as u32).collect();
+    order.sort_by_key(|&i| pieces[i as usize].0);
     let mut out: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(pieces.len());
-    for &(first, place) in pieces.iter().rev() {
-        let (at, len) = ((first >> 32) as usize, (first & 0xffff_ffff) as usize);
-        let (chunk, from) = ((place >> 40) as usize, (place & ((1 << 40) - 1)) as usize);
+    let mut i = 0;
+    while i < order.len() {
+        let (at, len, ..) = pieces[order[i] as usize];
+        let mut end = at + len;
+        let mut k = i + 1;
+        while k < order.len() && pieces[order[k] as usize].0 < end {
+            end = end.max(pieces[order[k] as usize].0 + pieces[order[k] as usize].1);
+            k += 1;
+        }
+        if k == i + 1 {
+            let (at, len, chunk, from) = pieces[order[i] as usize];
+            out.push((chunk, from, at, len));
+        } else {
+            let mut cluster: Vec<u32> = order[i..k].to_vec();
+            cluster.sort_unstable();
+            newest_wins(cluster.iter().map(|&j| pieces[j as usize]), &mut out);
+            CLUSTERS.fetch_add(1, Ordering::Relaxed);
+        }
+        i = k;
+    }
+    // In heap order, and runs that follow on in both places as one.
+    out.sort_unstable_by_key(|r| r.2);
+    let mut joined: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(out.len());
+    for r in out {
+        match joined.last_mut() {
+            Some(l) if l.0 == r.0 && l.1 + l.3 == r.1 && l.2 + l.3 == r.2 => l.3 += r.3,
+            _ => joined.push(r),
+        }
+    }
+    joined
+}
+
+/// Clusters of pieces that met, since the start.
+static CLUSTERS: AtomicU64 = AtomicU64::new(0);
+
+/// Of `pieces` (heap offset, length, chunk, offset in it; oldest first), the newest bytes of each heap byte, into
+/// `out` as (chunk, offset in it, heap offset, length).
+fn newest_wins(pieces: impl DoubleEndedIterator<Item = (usize, usize, usize, usize)>, out: &mut Vec<(usize, usize, usize, usize)>) {
+    let mut covered: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (at, len, chunk, from) in pieces.rev() {
         let end = at + len;
         // The covered ranges that meet [at, end), in order.
         let mut meets: Vec<(usize, usize)> = Vec::new();
@@ -306,31 +355,8 @@ fn runs(seg: &Segment) -> Vec<(usize, usize, usize, usize)> {
         for (a, _) in &meets {
             covered.remove(a);
         }
-        // (Touching ranges join too.)
-        let mut lo = lo;
-        let mut hi = hi;
-        if let Some((&a, &b)) = covered.range(..lo).next_back()
-            && b == lo
-        {
-            covered.remove(&a);
-            lo = a;
-        }
-        if let Some(&b) = covered.get(&hi) {
-            covered.remove(&hi);
-            hi = b;
-        }
         covered.insert(lo, hi);
     }
-    // In heap order, and runs that follow on in both places as one.
-    out.sort_unstable_by_key(|r| r.2);
-    let mut joined: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(out.len());
-    for r in out {
-        match joined.last_mut() {
-            Some(l) if l.0 == r.0 && l.1 + l.3 == r.1 && l.2 + l.3 == r.2 => l.3 += r.3,
-            _ => joined.push(r),
-        }
-    }
-    joined
 }
 
 impl Segment {
@@ -373,13 +399,39 @@ pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOn
     }
     let began = std::time::Instant::now();
     let fresh = segment()?;
+    let t1 = began.elapsed();
     let old = CURRENT.swap(fresh, Ordering::SeqCst);
+    // With the sender: the drawing queue waits for a fence value of the copy queue, and the rest is the sender's.
+    if let Some((q, sender)) = sender(host) {
+        let v = q.value.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: live objects; the sender signals `v` (in order: values are taken under the queue's order).
+        if let Err(e) = unsafe { host.queue.Wait(&q.fence, v) } {
+            fail(format_args!("the drawing queue could not wait for the fed heap's copies ({e})"));
+        }
+        if sender.lock().unwrap_or_else(|e| e.into_inner()).send((old as usize, v, Heap(heap.clone()))).is_err() {
+            fail(format_args!("the fed heap's sender is gone"));
+        }
+        STATS[5].fetch_add(1, Ordering::Relaxed);
+        STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Some((
+            Taken {
+                segment: old as usize,
+                list: None,
+            },
+            false,
+        ));
+    }
     // SAFETY: as above.
     let seg = unsafe { &*old };
     while seg.writers.load(Ordering::SeqCst) != 0 {
         std::hint::spin_loop();
     }
+    let t2 = began.elapsed();
     let runs = runs(seg);
+    let t3 = began.elapsed();
+    STATS[8].fetch_add(t1.as_micros() as u64, Ordering::Relaxed);
+    STATS[9].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
+    STATS[10].fetch_add((t3 - t2).as_micros() as u64, Ordering::Relaxed);
     let extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
     let bytes: usize = runs.iter().map(|r| r.3).sum();
     STATS[2].fetch_add(bytes as u64, Ordering::Relaxed);
@@ -429,8 +481,97 @@ pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOn
         }
     }
     drop(extra);
-    STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let total = began.elapsed();
+    STATS[11].fetch_add((total - t3).as_micros() as u64, Ordering::Relaxed);
+    STATS[6].fetch_add(total.as_micros() as u64, Ordering::Relaxed);
     Some((taken, on_draw))
+}
+
+/// The heap's card buffer, handed to the sender.
+struct Heap(ID3D12Resource);
+// SAFETY: a D3D12 object, free-threaded.
+unsafe impl Send for Heap {}
+
+/// Whether a thread of ours closes and sends the fed copies (`LEONIDA_HEAP_FEED_SENDER=0`: the submitting thread
+/// does), with the copy queue only.
+fn sender_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_FEED_SENDER").is_none_or(|v| v != "0"))
+}
+
+type Job = (usize, u64, Heap);
+
+/// The copy queue and the sender thread's inbox (`LEONIDA_HEAP_FEED_QUEUE=copy`, [`sender_on`]).
+fn sender(host: &Host) -> Option<(&'static CopyQueue, &'static Mutex<std::sync::mpsc::Sender<Job>>)> {
+    if !on_copy_queue() || !sender_on() {
+        return None;
+    }
+    let q = copy_queue(host)?;
+    static INBOX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
+    let inbox = INBOX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new().name("fed heap sender".into()).spawn(move || send_all(q, &rx)).ok()?;
+            tracing::info!("LEONIDA_HEAP_FEED_QUEUE=copy: the fed heap's copies are closed and sent by a thread of their own");
+            Some(Mutex::new(tx))
+        })
+        .as_ref()?;
+    Some((q, inbox))
+}
+
+/// The sender: each take in turn, its title threads waited for, its pieces cut, recorded, sent, and its fence
+/// value signalled (always: the drawing queue waits for it).
+fn send_all(q: &'static CopyQueue, rx: &std::sync::mpsc::Receiver<Job>) {
+    let Some(host) = host() else { return };
+    // Lists with the fence value after which they are free.
+    let mut lists: std::collections::VecDeque<(CopyList, u64)> = std::collections::VecDeque::new();
+    while let Ok((segment, v, heap)) = rx.recv() {
+        let began = std::time::Instant::now();
+        // SAFETY: segments are never freed; this one is the sender's until its submission ran.
+        let seg = unsafe { &*(segment as *const Segment) };
+        while seg.writers.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        let t2 = began.elapsed();
+        let runs = runs(seg);
+        let t3 = began.elapsed();
+        STATS[9].fetch_add(t2.as_micros() as u64, Ordering::Relaxed);
+        STATS[10].fetch_add((t3 - t2).as_micros() as u64, Ordering::Relaxed);
+        STATS[2].fetch_add(runs.iter().map(|r| r.3 as u64).sum(), Ordering::Relaxed);
+        STATS[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        // SAFETY: live objects.
+        let done_at = unsafe { q.fence.GetCompletedValue() };
+        let l = match lists.front() {
+            Some((_, free)) if *free <= done_at => lists.pop_front().map(|(l, _)| l),
+            _ => copy_list(host),
+        };
+        let Some(l) = l else {
+            fail(format_args!("no copy list for the fed heap"));
+        };
+        let extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list's last run is over (its fence value is done); live buffers, ranges inside them.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<()> {
+                l.allocator.Reset()?;
+                l.list.Reset(&l.allocator, None)?;
+                for &(k, from, at, n) in &runs {
+                    l.list.CopyBufferRegion(&heap.0, at as u64, seg.chunk_buffer(&extra, k), from as u64, n as u64);
+                }
+                l.list.Close()
+            })()
+        };
+        drop(extra);
+        // SAFETY: live objects.
+        let sent = recorded.and_then(|()| unsafe {
+            q.queue.ExecuteCommandLists(&[Some(l.list.cast()?)]);
+            q.queue.Signal(&q.fence, v)
+        });
+        if let Err(e) = sent {
+            fail(format_args!("the fed heap's copies could not be sent ({e})"));
+        }
+        lists.push_back((l, v));
+        STATS[11].fetch_add((began.elapsed() - t3).as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// The submission has run: its segment (and list) back.
@@ -446,7 +587,7 @@ pub(crate) fn give_back(taken: Taken) {
 
 /// For the "heap fed" line: since the last call.
 pub(crate) fn line() -> String {
-    static LAST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static LAST: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
     let d: Vec<u64> = STATS
         .iter()
         .zip(&LAST)
@@ -456,13 +597,18 @@ pub(crate) fn line() -> String {
         })
         .collect();
     format!(
-        "direct: {} pieces, {:.1} MB put, {:.1} MB sent in {} copies over {} takes ({:.2} ms a take), {} more memory made, {} pieces before it was there",
+        "direct: {} pieces, {:.1} MB put, {:.1} MB sent in {} copies over {} takes ({:.2} ms a take: {:.2} a segment, {:.2} waiting for title threads, {:.2} cutting, {:.2} recording and sending; {} segments made), {} more memory made, {} pieces before it was there",
         d[0],
         d[1] as f64 / 1e6,
         d[2] as f64 / 1e6,
         d[3],
         d[5],
         if d[5] > 0 { d[6] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        if d[5] > 0 { d[8] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        if d[5] > 0 { d[9] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        if d[5] > 0 { d[10] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        if d[5] > 0 { d[11] as f64 / 1e3 / d[5] as f64 } else { 0.0 },
+        d[12],
         d[4],
         d[7]
     )
