@@ -108,6 +108,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         tracing::info!(placed, "heap feed detours ({})", crate::heapfeed::ENV);
         crate::heapfeed::placed(placed, 17);
     }
+    // BTA (6 Dec 2026): a census of the title's buffer objects and their write locks (LEONIDA_BUFOBJ_CENSUS).
+    if loaded.build_1_0_2_1 && crate::bufobj::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let placed = unsafe { crate::bufobj::place(loaded.base()) };
+        tracing::info!(placed, "buffer census detours ({}), of 3", crate::bufobj::ENV);
+    }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {

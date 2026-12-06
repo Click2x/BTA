@@ -1514,6 +1514,15 @@ pub(crate) fn log(frames: f64) {
             })
             .collect();
         tracing::info!("  refreshes per frame by range size: {}", text.join("; "));
+        // With LEONIDA_REFRESH_DUMP=<file>: every range of this line's period (start, length, refreshes, bytes,
+        // microseconds), for joining against the buffer census (LEONIDA_BUFOBJ_CENSUS).
+        if let Some(file) = std::env::var_os("LEONIDA_REFRESH_DUMP").filter(|f| !f.is_empty()) {
+            let mut dump = format!("start,len,refreshes,bytes,us,frames\n");
+            for &((src, len), (n, bytes, us, _)) in &ranges {
+                dump.push_str(&format!("{src:#x},{len:#x},{n},{bytes},{us},{frames}\n"));
+            }
+            let _ = std::fs::write(file, dump);
+        }
         ranges.sort_by_key(|&(_, (_, _, us, _))| std::cmp::Reverse(us));
         let slow: Vec<String> = ranges
             .iter()
