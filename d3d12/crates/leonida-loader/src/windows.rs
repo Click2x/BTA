@@ -94,6 +94,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
     }
+    // LOCAL (6 Dec 2026): the title's heap statements, only counted (LEONIDA_HEAP_EVENTS=count), on 1.0.2.1.
+    if loaded.build_1_0_2_1 && crate::heapcount::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let placed = unsafe { crate::heapcount::place(loaded.base()) };
+        tracing::info!(placed, "heap event detours ({})", crate::heapcount::ENV);
+    }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {
