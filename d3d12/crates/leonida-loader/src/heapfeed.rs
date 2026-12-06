@@ -214,9 +214,12 @@ enum Event {
     Material,
     RecordPool,
     InstanceLists,
+    /// Our own layer wrote it (gamingwithhomie/larp `layer_wrote`): bottom-of-pipe values, the title's buffer copies
+    /// done at submission, and the like.
+    Layer,
 }
 
-const EVENT_NAMES: [&str; 8] = [
+const EVENT_NAMES: [&str; 9] = [
     "write-back",
     "flip",
     "transient release",
@@ -225,10 +228,11 @@ const EVENT_NAMES: [&str; 8] = [
     "material",
     "record pool",
     "instance lists",
+    "our layer",
 ];
 
 /// Per event: calls and bytes (all of each call, before cutting).
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 /// Bytes refused (the card's own ranges), bytes outside the heap, calls
 /// dropped (before the model), ns the model's lock was held by announcements.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -318,17 +322,28 @@ fn written(address: usize, len: usize, event: Event) {
         }
         // SAFETY: set once by `set_sink`, a `fn(usize, usize)`.
         let sink: fn(usize, usize) = unsafe { std::mem::transmute::<usize, fn(usize, usize)>(sink) };
-        let held = std::time::Instant::now();
-        let own = CARDS_OWN.read().unwrap_or_else(PoisonError::into_inner);
+        // (Timed one call in 64: two clock reads a call were a cost of their own at 119,000 calls a second.)
+        let timed = COUNTS[2 * event as usize].load(Ordering::Relaxed) % 64 == 0;
+        let held = timed.then(std::time::Instant::now);
         let end = address.saturating_add(len);
+        let (own, n) = cards_own();
         let mut kept = 0;
-        for (a, b) in outside(address, end, &own) {
-            sink(a, b - a);
-            kept += b - a;
+        let mut at = address;
+        for &(a, b) in own[..n].iter().filter(|&&(a, b)| a < end && b > address) {
+            if a > at {
+                sink(at, a - at);
+                kept += a - at;
+            }
+            at = at.max(b);
         }
-        drop(own);
+        if at < end {
+            sink(at, end - at);
+            kept += end - at;
+        }
         REFUSED.fetch_add((len - kept) as u64, Ordering::Relaxed);
-        HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(held) = held {
+            HELD_NS.fetch_add(held.elapsed().as_nanos() as u64 * 64, Ordering::Relaxed);
+        }
         return;
     }
     if mode() != 2 {
@@ -365,11 +380,69 @@ fn written(address: usize, len: usize, event: Event) {
     HELD_NS.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// The heap's start as the last flip read it (0 before the first).
+static HEAP_START: AtomicUsize = AtomicUsize::new(0);
+
+/// Our own layer wrote title memory `[address, address + len)` (`check` and `on`; after gamingwithhomie/larp
+/// `heapfeed.rs` `layer_wrote`, GPL-3.0-or-later): what of it lies in the heap is announced as any statement, so
+/// the card's copy (and the check's model) has it too. Cheap when outside the heap.
+pub fn layer_wrote(address: usize, len: usize) {
+    let start = HEAP_START.load(Ordering::Acquire);
+    if start == 0 || mode() < 2 {
+        return;
+    }
+    let (from, to) = (address.max(start), address.saturating_add(len).min(start + HEAP_LEN));
+    if from < to {
+        written(from, to - from, Event::Layer);
+    }
+}
+
 /// Where fed ranges go (`on`): a `fn(usize, usize)`, 0 until set.
 static SINK: AtomicUsize = AtomicUsize::new(0);
 
-/// The card's own ranges as the last flip read them (`on`).
-static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+/// The card's own ranges as the last flip read them (`on`): sorted, apart, at most [`OWN_MOST`], read with no
+/// lock (a sequence lock: odd while a flip writes them).
+const OWN_MOST: usize = 8;
+static OWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static OWN_N: AtomicUsize = AtomicUsize::new(0);
+static OWN: [[AtomicUsize; 2]; OWN_MOST] = [const { [const { AtomicUsize::new(0) }; 2] }; OWN_MOST];
+
+fn cards_own() -> ([(usize, usize); OWN_MOST], usize) {
+    loop {
+        let seq = OWN_SEQ.load(Ordering::Acquire);
+        if seq & 1 == 1 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let n = OWN_N.load(Ordering::Acquire).min(OWN_MOST);
+        let mut out = [(0, 0); OWN_MOST];
+        for (o, r) in out.iter_mut().zip(&OWN).take(n) {
+            *o = (r[0].load(Ordering::Acquire), r[1].load(Ordering::Acquire));
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        if OWN_SEQ.load(Ordering::Relaxed) == seq {
+            return (out, n);
+        }
+    }
+}
+
+/// Only the flip's thread writes them.
+fn set_cards_own(mut ranges: Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    if ranges.len() > OWN_MOST {
+        // (Never seen: the card's own heap is one range. Joined into the last so none is overwritten.)
+        let last = ranges[OWN_MOST - 1..].iter().fold((usize::MAX, 0), |m, r| (m.0.min(r.0), m.1.max(r.1)));
+        ranges.truncate(OWN_MOST - 1);
+        ranges.push(last);
+    }
+    OWN_SEQ.fetch_add(1, Ordering::AcqRel);
+    for (r, &(a, b)) in OWN.iter().zip(&ranges) {
+        r[0].store(a, Ordering::Release);
+        r[1].store(b, Ordering::Release);
+    }
+    OWN_N.store(ranges.len(), Ordering::Release);
+    OWN_SEQ.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Where the fed ranges go (`LEONIDA_HEAP_FEED=on`): set before the title runs.
 pub fn set_sink(sink: fn(usize, usize)) {
@@ -398,8 +471,11 @@ fn every() -> u64 {
 /// (first flip with the pool known) or compared.
 fn flipped(transient: (usize, usize), cards_own: Vec<(usize, usize)>, regions: Vec<(String, usize, usize)>) {
     let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if transient.0 != 0 {
+        HEAP_START.store(transient.0, Ordering::Release);
+    }
     if mode() == 3 {
-        *CARDS_OWN.write().unwrap_or_else(PoisonError::into_inner) = cards_own;
+        set_cards_own(cards_own);
         return;
     }
     if mode() != 2 || transient.0 == 0 || transient.0 >= transient.1 {
@@ -444,6 +520,8 @@ fn check(m: &mut Model) {
     let mut last_page = usize::MAX;
     let mut by_part: BTreeMap<String, u64> = BTreeMap::new();
     let mut first: Vec<String> = Vec::new();
+    // For the catcher: differing addresses in the record pool's records.
+    let mut caught: Vec<usize> = Vec::new();
     let own = |cards: &[(usize, usize)], at: usize| {
         let i = cards.partition_point(|&(_, b)| b <= at);
         cards.get(i).is_some_and(|&(a, _)| a <= at)
@@ -477,6 +555,10 @@ fn check(m: &mut Model) {
                         .find(|(_, f, t)| (*f..*t).contains(&address))
                         .map_or("elsewhere in the heap", |(name, _, _)| name.as_str());
                     *by_part.entry(part.to_string()).or_default() += 1;
+                    let records = RECORDS.load(Ordering::Relaxed);
+                    if records != 0 && address >= records && caught.len() < 16 {
+                        caught.push(address);
+                    }
                     if first.len() < 16 {
                         let (r, st) = (RECORDS.load(Ordering::Relaxed), RECORD_STRIDE.load(Ordering::Relaxed));
                         let place = if r != 0 && st != 0 && address >= r {
@@ -491,6 +573,9 @@ fn check(m: &mut Model) {
             }
             at += n;
         }
+    }
+    if crate::heapcatch::asked() && !caught.is_empty() && !crate::heapcatch::hit() {
+        crate::heapcatch::pick(&caught);
     }
     let ms = began.elapsed().as_millis() as u64;
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own, unread, ms]) {
@@ -1454,6 +1539,9 @@ pub(crate) unsafe fn place(base: usize) -> usize {
         }
     }
     IMAGE.store(base, Ordering::Release);
+    if mode() == 2 && crate::heapcatch::asked() {
+        crate::heapcatch::start(base);
+    }
     std::thread::Builder::new().name("heap feed".into()).spawn(report).ok();
     placed
 }

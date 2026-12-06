@@ -1184,6 +1184,8 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        // LOCAL (6 Dec 2026), heap feed: a value the console's GPU writes; ours is written here, on the CPU.
+        crate::shadow::layer_wrote(at as usize, bytes);
     }
 }
 

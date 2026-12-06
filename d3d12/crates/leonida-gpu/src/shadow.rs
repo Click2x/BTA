@@ -5763,6 +5763,9 @@ impl Shadow {
             }
         }
         let ranges = joined(std::mem::take(&mut *dirty));
+        if FED_FILLED.load(Ordering::Relaxed) && is_fed(self) && crate::host::fed::direct() && crate::host::fed::started() {
+            FED_STAGED.fetch_add(ranges.iter().map(|&(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
+        }
         if relay() {
             let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
             sent.forget(fetched);
@@ -5849,6 +5852,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
+        // The fed heap: nothing compared, so no hashes (review 07, cause 5).
+        if is_fed(self) {
+            return false;
+        }
         let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
         if before.is_some() {
             return false;
@@ -8096,6 +8103,29 @@ const FED_PAGE: usize = 4096;
 /// mark them without the copy's lock (`Shadow::card_take` drains them).
 static FED_PAGES: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 
+/// Direct: bytes of the fed copy sent from its CPU side after the fill (stale there: must stay near 0).
+static FED_STAGED: AtomicU64 = AtomicU64::new(0);
+
+/// The fed copy, once made.
+pub(crate) fn fed_heap() -> Option<&'static Shadow> {
+    let p = FED_COPY.load(Ordering::Acquire);
+    // SAFETY: the fed copy lives for the run (its registry holds it).
+    (p != 0).then(|| unsafe { &*(p as *const Shadow) })
+}
+
+/// The fed copy's title range, once its whole range went up (from then on the title's statements keep it).
+pub(crate) fn fed_span() -> Option<(usize, usize)> {
+    if !FED_FILLED.load(Ordering::Acquire) {
+        return None;
+    }
+    fed_heap().map(|s| (s.start as usize, (s.start + s.len) as usize))
+}
+
+/// Whether `shadow` is the fed copy (its writes stay on the card: nothing compared, hashed or fetched).
+pub(crate) fn is_fed(shadow: &Shadow) -> bool {
+    FED_COPY.load(Ordering::Relaxed) == std::ptr::from_ref(shadow) as usize
+}
+
 /// Announced bytes taken, and calls, since the start.
 static FED_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -8123,6 +8153,17 @@ pub fn fed_written(address: usize, len: usize) {
     }
     // SAFETY: the fed copy lives for the run (its registry holds it).
     let shadow = unsafe { &*(p as *const Shadow) };
+    if crate::host::fed::direct() {
+        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return;
+        }
+        if crate::host::fed::put(from - start, from, to - from) {
+            return;
+        }
+        crate::host::fed::STATS[7].fetch_add(1, Ordering::Relaxed);
+    }
     let copied = match FED_PAGES.get() {
         Some(pages) => shadow.fed_copy(pages, address, address.saturating_add(len)),
         None => shadow.copy(address, address.saturating_add(len)),
@@ -8130,6 +8171,25 @@ pub fn fed_written(address: usize, len: usize) {
     if copied > 0 {
         FED_TAKEN[0].fetch_add(copied as u64, Ordering::Relaxed);
         FED_TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Where our own layer's writes into title memory are told (the loader's heap feed, which cuts them to the heap
+/// and the card's own ranges and feeds them back to [`fed_written`]): a `fn(usize, usize)`, 0 until set.
+static LAYER_WROTE: AtomicUsize = AtomicUsize::new(0);
+
+/// Set before the title runs (the app's main).
+pub fn set_layer_wrote(f: fn(usize, usize)) {
+    LAYER_WROTE.store(f as usize, Ordering::Release);
+}
+
+/// Our layer wrote title memory `[at, at + len)`.
+#[inline]
+pub(crate) fn layer_wrote(at: usize, len: usize) {
+    let f = LAYER_WROTE.load(Ordering::Relaxed);
+    if f != 0 && len != 0 {
+        // SAFETY: set once by `set_layer_wrote`, a `fn(usize, usize)`.
+        unsafe { std::mem::transmute::<usize, fn(usize, usize)>(f)(at, len) };
     }
 }
 
@@ -8147,7 +8207,10 @@ fn fed_update(shadow: &Shadow) -> usize {
     }
     // Announcements from here on go into it too; the fill takes what came before.
     let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-    if !std::env::var("LEONIDA_HEAP_FEED_LOCKED").is_ok_and(|v| v.trim() == "1") {
+    // (Direct: pieces are gathered before the fill reads title memory, and go to the card after it.)
+    if crate::host::fed::direct() {
+        crate::host::fed::start();
+    } else if !std::env::var("LEONIDA_HEAP_FEED_LOCKED").is_ok_and(|v| v.trim() == "1") {
         let words = (shadow.len as usize).div_ceil(FED_PAGE).div_ceil(64);
         let _ = FED_PAGES.set((0..words).map(|_| AtomicU64::new(0)).collect());
     }
@@ -8165,9 +8228,12 @@ fn fed_update(shadow: &Shadow) -> usize {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let now = [FED_TAKEN[0].load(Ordering::Relaxed), FED_TAKEN[1].load(Ordering::Relaxed)];
                 tracing::info!(
-                    "LEONIDA_HEAP_FEED=on: taken into the heap's copy {:.1} MB/s in {:.0} statements/s",
+                    "LEONIDA_HEAP_FEED=on: taken into the heap's copy {:.1} MB/s in {:.0} statements/s; {}; sent from its CPU side since the fill {:.1} MB; askings without it {}",
                     (now[0] - last[0]) as f64 / 10e6,
-                    (now[1] - last[1]) as f64 / 10.0
+                    (now[1] - last[1]) as f64 / 10.0,
+                    crate::host::fed::line(),
+                    FED_STAGED.load(Ordering::Relaxed) as f64 / 1e6,
+                    crate::watch::FED_LEFT_OUT.load(Ordering::Relaxed)
                 );
                 last = now;
             }

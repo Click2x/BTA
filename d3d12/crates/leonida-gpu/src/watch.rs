@@ -853,7 +853,32 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
+/// `ranges` without the fed graphics heap (`LEONIDA_HEAP_FEED=on`), which the title's statements bring up to date:
+/// the kernel is not asked about it (review 07, cause 6). `None`: none of them meets it.
+fn without_fed(ranges: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
+    let (a, b) = crate::shadow::fed_span()?;
+    if !ranges.iter().any(|r| r.0 < b && r.1 > a) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    for &(from, to) in ranges {
+        if from < a {
+            out.push((from, to.min(a)));
+        }
+        if to > b {
+            out.push((from.max(b), to));
+        }
+    }
+    FED_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(out)
+}
+
+/// Askings that left the fed heap out, since the start.
+pub(crate) static FED_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let fed = without_fed(ranges);
+    let ranges: &[(usize, usize)] = fed.as_deref().unwrap_or(ranges);
     let own = ask_ranges();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`. (Looked at before the ranges are put in
@@ -1137,6 +1162,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    let fed = without_fed(ranges);
+    let ranges: &[(usize, usize)] = fed.as_deref().unwrap_or(ranges);
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
@@ -1220,6 +1247,8 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // LOCAL (6 Dec 2026), heap feed: our own writes into the graphics heap are announced too.
+    crate::shadow::layer_wrote(at, len);
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {

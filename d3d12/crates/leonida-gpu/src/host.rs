@@ -3253,6 +3253,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// The fed heap's bytes it sent ([`fed`]).
+    fed: Option<fed::Taken>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5480,6 +5482,7 @@ mod menu;
 mod trainer;
 mod place;
 mod send;
+pub(crate) mod fed;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
 #[cfg(feature = "diagnostics")]
@@ -6112,9 +6115,14 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        // The fed heap's shader writes stay on the card: never compared or fetched (review 07, cause 5).
+        let declared: Vec<Declared> = declared.into_iter().filter(|(s, _)| !crate::shadow::is_fed(s)).collect();
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        let looked: Vec<&crate::picked::Range> = picked
+            .looked
+            .iter()
+            .filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0)) && !crate::shadow::is_fed(&l.0))
+            .collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -6129,7 +6137,8 @@ impl Host {
         let mut dirty = crate::shadow::card_dirty(sent_as);
         crate::shadow::heap_share(&dirty);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        let fed_waiting = fed::started() && crate::shadow::fed_heap().is_some();
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && !fed_waiting {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6272,6 +6281,38 @@ impl Host {
             }
             used.push((false, sync));
         }
+        // The fed heap's pieces since the last submission, after what went up above (its fill among it): newest last.
+        let mut fed_taken = None;
+        if let Some(heap) = crate::shadow::fed_heap().filter(|_| fed_waiting) {
+            let _fed = crate::timeline::span("copies in the card's memory: the fed heap");
+            let mut drawn: Option<Prelude> = None;
+            // SAFETY: the queue's order is ours (the relay's lock or the one submitting thread); a list of ours whose
+            // last run is over.
+            let taken = unsafe {
+                fed::take(self, &heap.buffer, || {
+                    let p = work.sync.pop().or_else(|| self.make_prelude())?;
+                    let ok = p.0.Reset().is_ok() && p.1.Reset(&p.0, None).is_ok();
+                    let list = p.1.clone();
+                    drawn = Some(p);
+                    ok.then_some(list)
+                })
+            };
+            if let Some((taken, on_draw)) = taken {
+                if on_draw && let Some(p) = &drawn {
+                    // SAFETY: recorded above; live objects.
+                    let run = unsafe {
+                        p.1.Close().and_then(|()| p.1.cast::<ID3D12CommandList>()).map(|l| self.queue.ExecuteCommandLists(&[Some(l)]))
+                    };
+                    if let Err(e) = run {
+                        fail(format_args!("the fed heap's copies could not be sent ({e})"));
+                    }
+                }
+                fed_taken = Some(taken);
+            }
+            if let Some(p) = drawn {
+                used.push((false, p));
+            }
+        }
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
@@ -6281,6 +6322,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            fed: fed_taken,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6413,6 +6455,9 @@ impl Host {
         }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
+        }
+        if let Some(fed) = plan.fed {
+            fed::give_back(fed);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
