@@ -374,58 +374,76 @@ pub fn save_library() {
 
 /// Leonida: as [`make`], with the pipeline library in use ([`use_library`]), as the game makes
 /// pipelines: each is loaded from the library by the name the game looks it up by, or made (from
-/// the driver's cache, which [`make`]'s processes filled) and stored there. `each` is told the number
-/// before, and after it the milliseconds and whether the pipeline is in the library now.
+/// the driver's cache, which [`make`]'s processes filled where it still has them) and stored there.
+/// `jobs` threads make them, as the game's workers do: one at a time, 4,000 that the driver's cache
+/// did not have took over 20 minutes. `each` is told, after each, its number, the milliseconds and
+/// whether the pipeline is in the library now.
 ///
 /// The precompile's pipelines were left to the driver's own cache on disk, which the game's runs
 /// did not take them from (no file of it written in the four minutes a run compiled 1,700
 /// pipelines, run d287, 2026-12-01); the game loads from the library, saved at the end of a run.
-pub fn store(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut before = (0, 0);
-    make(dir, which, |n, came| match came {
-        None => {
-            before = super::library::in_library_counts();
-            each(n, None);
+pub fn store(dir: &Path, which: &[usize], jobs: usize, mut each: impl FnMut(usize, f64, bool)) {
+    let source = Source::new(dir, which);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (told, hear) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.clamp(1, which.len().max(1)) {
+            let told = told.clone();
+            let (source, next) = (&source, &next);
+            s.spawn(move || {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    super::library::take_in_library();
+                    let Some((ms, made)) = source.make(n, &mut file, || ()) else { continue };
+                    if told.send((n, ms, made && super::library::take_in_library())).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-        Some((ms, made)) => {
-            let after = super::library::in_library_counts();
-            each(n, Some((ms, made && (after.0 > before.0 || after.1 > before.1))));
+        drop(told);
+        for (n, ms, there) in hear {
+            each(n, ms, there);
         }
     });
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let twins = twins(dir);
-    // The book entry a number is made from, and for a twin the position row of its mask.
-    let from = |n: usize| match n.checked_sub(TWINS) {
-        Some(t) => twins.get(t).map(|t| (t.1, Some(t.2))),
-        None => Some((n, None)),
-    };
-    let wanted: HashSet<usize> = which.iter().filter_map(|&n| Some(from(n)?.0)).collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
-    for n in which {
-        let Some((at, mask)) = from(*n) else { continue };
-        let Some(entry) = entries.get(&at) else { continue };
-        each(*n, None);
+/// What the pipelines of some numbers are made from.
+struct Source {
+    places: HashMap<[u8; 32], (u8, u64, u32)>,
+    twins: Vec<(String, usize, Option<u32>)>,
+    entries: HashMap<usize, Vec<u8>>,
+}
+
+impl Source {
+    fn new(dir: &Path, which: &[usize]) -> Source {
+        let mut places = HashMap::new();
+        walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+        let twins = twins(dir);
+        let wanted: HashSet<usize> = which.iter().filter_map(|&n| Some(from(&twins, n)?.0)).collect();
+        let mut entries = HashMap::new();
+        walk_pipelines(dir, |n, bytes| {
+            if wanted.contains(&n) {
+                entries.insert(n, bytes.to_vec());
+            }
+        });
+        Source { places, twins, entries }
+    }
+
+    /// Makes the host pipeline of number `n`, reading its shaders from `file`, and lets it go again;
+    /// `before` runs once it is known that there is such a pipeline. The milliseconds, and whether
+    /// there is one.
+    fn make(&self, n: usize, file: &mut std::fs::File, before: impl FnOnce()) -> Option<(f64, bool)> {
+        let (at, mask) = from(&self.twins, n)?;
+        let entry = self.entries.get(&at)?;
+        before();
+        let mut read = |hash: &[u8; 32]| {
+            let &(_, at, len) = self.places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            file.seek(SeekFrom::Start(at)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
             .and_then(|(mut shaders, g)| {
@@ -436,7 +454,29 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
                 HostPipeline::new(&shaders, g.as_deref())
             })
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        Some((began.elapsed().as_secs_f64() * 1e3, made))
+    }
+}
+
+/// The book entry the number `n` is made from, and for a twin the position row of its mask.
+fn from(twins: &[(String, usize, Option<u32>)], n: usize) -> Option<(usize, Option<Option<u32>>)> {
+    match n.checked_sub(TWINS) {
+        Some(t) => twins.get(t).map(|t| (t.1, Some(t.2))),
+        None => Some((n, None)),
+    }
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file) and
+/// lets each go again: the driver's cache on disk keeps them. `each` is told
+/// the number before, and what came of it after: milliseconds and whether
+/// there is one.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    let source = Source::new(dir, which);
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    for &n in which {
+        if let Some(came) = source.make(n, &mut file, || each(n, None)) {
+            each(n, Some(came));
+        }
     }
 }
 

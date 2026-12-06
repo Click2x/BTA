@@ -74,10 +74,15 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
-/// Leonida: pipelines loaded from the library and stored in it since the start (or the last save), for
-/// `leonida warm`'s store ([`super::known::store`]): whether a pipeline just made is in the library now.
-pub(crate) fn in_library_counts() -> (u64, u64) {
-    (LOADED.load(Ordering::Relaxed), library().map_or(0, |l| l.added.load(Ordering::Relaxed)))
+thread_local! {
+    /// Whether this thread loaded a pipeline from the library or stored one in it since last asked.
+    static IN_LIBRARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: whether this thread loaded or stored a pipeline since the last call, for `leonida warm`'s
+/// store ([`super::known::store`]): whether the pipeline it just made is in the library now.
+pub(crate) fn take_in_library() -> bool {
+    IN_LIBRARY.with(|k| k.replace(false))
 }
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
@@ -483,6 +488,9 @@ impl Library {
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         TRIMMED.store(false, Ordering::Relaxed);
+        if loaded.is_some() {
+            IN_LIBRARY.with(|k| k.set(true));
+        }
         loaded
     }
 
@@ -497,6 +505,7 @@ impl Library {
         // leaves the library as it was.
         let stored = unsafe { self.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
         if stored {
+            IN_LIBRARY.with(|k| k.set(true));
             self.added.fetch_add(1, Ordering::Relaxed);
         }
         stored
@@ -622,6 +631,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            IN_LIBRARY.with(|k| k.set(true));
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -650,6 +660,7 @@ pub(crate) fn pipeline(
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        IN_LIBRARY.with(|k| k.set(true));
     }
     Ok(pso)
 }
