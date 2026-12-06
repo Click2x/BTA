@@ -786,8 +786,13 @@ if (-not $NoPrecompile -and $WarmFirst -gt 0 -and -not $DryRun) {
     $warmLog = Join-Path $env:LOCALAPPDATA "BananaTheftAuto\logs\warm-$(Get-Date -Format 'MMdd-HHmmss').log"
     New-Item -ItemType Directory -Force (Split-Path $warmLog) | Out-Null
     New-Item -ItemType Directory -Force (Split-Path $warmLog) | Out-Null
+    # BTA: beside the game the precompile leaves the pipeline library alone: the game has it open and writes
+    # it, and two writers would each lose what the other added. The next start's precompile puts them in.
+    $libraryWas = $env:LEONIDA_WARM_LIBRARY
+    $env:LEONIDA_WARM_LIBRARY = '0'
     $bg = Start-Process -FilePath $leonida -ArgumentList @('warm', '--used', '--jobs', "$WarmJobs") -WorkingDirectory $root `
         -WindowStyle Hidden -PassThru -RedirectStandardOutput $warmLog
+    if ($null -eq $libraryWas) { Remove-Item Env:LEONIDA_WARM_LIBRARY -ErrorAction SilentlyContinue } else { $env:LEONIDA_WARM_LIBRARY = $libraryWas }
     try { $bg.PriorityClass = 'BelowNormal' } catch {}
     Write-Host "Making the rest of the known pipelines beside the game ($WarmJobs processes, log: $warmLog)"
     Write-Host '@@stage starting Starting the game'
