@@ -1483,6 +1483,52 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
+    // BTA (2026-12-06): where the refreshes' time goes, before tuning it: all ranges by the size of the range
+    // (under 64 KiB, to 1 MiB, to 16 MiB, larger), then the ten that took longest.
+    {
+        let mut class = [(0u64, 0u64, 0u64, 0u64); 4];
+        for &((_, len), (n, bytes, us, _)) in &ranges {
+            let i = match len {
+                0..0x10000 => 0,
+                0x10000..0x100000 => 1,
+                0x100000..0x1000000 => 2,
+                _ => 3,
+            };
+            class[i].0 += 1;
+            class[i].1 += n;
+            class[i].2 += bytes;
+            class[i].3 += us;
+        }
+        let names = ["<64K", "64K-1M", "1M-16M", ">16M"];
+        let text: Vec<String> = class
+            .iter()
+            .zip(names)
+            .map(|(c, name)| {
+                format!(
+                    "{name}: {} ranges, {:.0} refreshes {:.1} MB {:.2} ms",
+                    c.0,
+                    c.1 as f64 / frames,
+                    c.2 as f64 / 1e6 / frames,
+                    c.3 as f64 / 1e3 / frames
+                )
+            })
+            .collect();
+        tracing::info!("  refreshes per frame by range size: {}", text.join("; "));
+        ranges.sort_by_key(|&(_, (_, _, us, _))| std::cmp::Reverse(us));
+        let slow: Vec<String> = ranges
+            .iter()
+            .take(10)
+            .map(|&((src, len), (n, bytes, us, _))| {
+                format!(
+                    "{src:#x}+{len:#x} {:.1}x {:.2} MB {:.2} ms",
+                    n as f64 / frames,
+                    bytes as f64 / 1e6 / frames,
+                    us as f64 / 1e3 / frames
+                )
+            })
+            .collect();
+        tracing::info!("  refreshes per frame, the slowest ranges: {}", slow.join("; "));
+    }
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
