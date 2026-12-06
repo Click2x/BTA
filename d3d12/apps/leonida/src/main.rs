@@ -197,6 +197,10 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    // LOCAL (6 Dec 2026): heap feed stage C: the loader's hooks on the title's heap statements feed the
+    // graphics heap's copy (`LEONIDA_HEAP_FEED=on`; nothing happens otherwise).
+    #[cfg(windows)]
+    leonida_loader::set_heap_feed_sink(leonida_gpu::heap_fed_written);
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {
