@@ -71,6 +71,27 @@ pub(crate) fn wanted(resource: This) -> bool {
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
 }
 
+/// BTA (diagnostics): `LEONIDA_TEXTURE_BACK_NOCOPY=<hex from>-<hex to>,..`: textures whose title
+/// memory starts there get no read-back at all (no copy on the card), unlike
+/// `LEONIDA_TEXTURE_BACK_SKIP`, which leaves out only the write into title memory.
+fn card_skipped(at: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static NOCOPY: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+        let ranges = NOCOPY.get_or_init(|| {
+            let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+            std::env::var("LEONIDA_TEXTURE_BACK_NOCOPY")
+                .map(|v| v.split(',').filter_map(|r| r.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?)))).collect())
+                .unwrap_or_default()
+        });
+        if !ranges.is_empty() {
+            return ranges.iter().any(|&(a, b)| at >= a && at < b);
+        }
+    }
+    let _ = at;
+    false
+}
+
 /// Whether copies and resolves into textures the title fills go back into
 /// title memory (`LEONIDA_COPY_BACK=0`: not, as before; `LEONIDA_AB` can name
 /// it).
@@ -175,6 +196,9 @@ impl Target {
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        if !copy && card_skipped(at) {
+            return None;
+        }
         let ticket = track(resource as usize, at, end, copy);
         Some(Self { copy: host, layout, ticket, subs })
     }
@@ -475,6 +499,26 @@ fn write(landing: &Landing) {
         });
         if skip.iter().any(|&(a, b)| at >= a && at < b) {
             return;
+        }
+        // `LEONIDA_TEXTURE_BACK_THIN=<n>,<from>-<to>[,..]`: landings into those allocations are
+        // written one time in n (each allocation counted apart), the others left out.
+        static THIN: OnceLock<(u64, Vec<(usize, usize)>)> = OnceLock::new();
+        let (every, ranges) = THIN.get_or_init(|| {
+            let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+            let v = std::env::var("LEONIDA_TEXTURE_BACK_THIN").unwrap_or_default();
+            let mut parts = v.split(',');
+            let every = parts.next().and_then(|n| n.trim().parse().ok()).unwrap_or(1u64).max(1);
+            let ranges = parts.filter_map(|r| r.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?)))).collect();
+            (every, ranges)
+        });
+        if *every > 1 && ranges.iter().any(|&(a, b)| at >= a && at < b) {
+            static SEEN: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let n = seen.get_or_insert_with(Default::default).entry(at).or_default();
+            *n += 1;
+            if *n % every != 0 {
+                return;
+            }
         }
     }
     let copy = landing.ticket.copy;
