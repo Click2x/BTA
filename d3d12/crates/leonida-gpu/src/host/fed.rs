@@ -632,11 +632,115 @@ pub(crate) fn line() -> String {
 fn fed_move(dst: *mut u8, src: *const u8, len: usize) {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    copy_mapped(dst, src, len, false);
+    // BTA (2026-12-06): `LEONIDA_FED_SPLIT=<KiB>`: a range this big or bigger is copied in 64 KiB pieces on the
+    // kept threads and this one (`shadow::wide_run`), this thread waiting for all of them. The 93 copies a frame
+    // past 64 KiB (~280 KB each, 26 MB) took 10.2 ms on title threads at 2.6 GB/s; the same again at once 5.3.
+    static SPLIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let split = *SPLIT.get_or_init(|| {
+        std::env::var("LEONIDA_FED_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 10
+    });
+    if split != 0 && len >= split {
+        const PIECE: usize = 64 << 10;
+        let (d, s) = (dst as usize, src as usize);
+        let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..len.div_ceil(PIECE))
+            .map(|k| {
+                let n = PIECE.min(len - k * PIECE);
+                Box::new(move || copy_mapped((d + k * PIECE) as *mut u8, (s + k * PIECE) as *const u8, n, false))
+                    as Box<dyn FnOnce() + Send>
+            })
+            .collect();
+        crate::shadow::wide_run(jobs);
+    } else {
+        copy_mapped(dst, src, len, false);
+    }
     #[cfg(feature = "diagnostics")]
     {
+        let ns = started.elapsed().as_nanos() as u64;
         use crate::copystat::{C, add};
         add(C::FedMoves, 1);
-        add(C::FedMoveUs, started.elapsed().as_micros() as u64);
+        add(C::FedMoveUs, ns / 1000);
+        timing::note(src, len, ns);
+    }
+}
+
+/// Diagnostics (BTA, 2026-12-06): the feed's copies by size, in ns, and a sample of them copied a second time
+/// at once (from the same source, into this thread's scratch): if the second is much quicker, the first read
+/// the source from memory, not from the caches.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, usize::MAX];
+    const NAMES: [&str; 5] = ["<=1K", "<=4K", "<=16K", "<=64K", ">64K"];
+    /// Per size: copies, bytes, ns.
+    static BY_SIZE: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+    /// Sampled: copies, bytes, ns of the first copy, ns of the second.
+    static SAMPLED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(src: *const u8, len: usize, ns: u64) {
+        let i = SIZES.iter().position(|&s| len <= s).unwrap_or(4);
+        BY_SIZE[i][0].fetch_add(1, Relaxed);
+        BY_SIZE[i][1].fetch_add(len as u64, Relaxed);
+        BY_SIZE[i][2].fetch_add(ns, Relaxed);
+        // (Big ones, past 64 KiB, are each sampled: some hundred a frame.)
+        if CALLS.fetch_add(1, Relaxed) % 32 == 0 && len <= 16 << 20 {
+            SCRATCH.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.len() < len {
+                    s.resize(len.max(64 << 10), 0);
+                }
+                let began = std::time::Instant::now();
+                // SAFETY: the scratch holds `len` bytes; a failed read leaves it as it was.
+                unsafe { crate::safecopy::copy(s.as_mut_ptr(), src, len) };
+                let again = began.elapsed().as_nanos() as u64;
+                let k = if len > 64 << 10 { 4 } else { 0 };
+                SAMPLED[k].fetch_add(1, Relaxed);
+                SAMPLED[k + 1].fetch_add(len as u64, Relaxed);
+                SAMPLED[k + 2].fetch_add(ns, Relaxed);
+                SAMPLED[k + 3].fetch_add(again, Relaxed);
+            });
+        }
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let take = |a: &AtomicU64| a.swap(0, Relaxed) as f64;
+        let sizes: Vec<String> = (0..5)
+            .map(|i| {
+                let (n, b, ns) = (take(&BY_SIZE[i][0]), take(&BY_SIZE[i][1]), take(&BY_SIZE[i][2]));
+                format!(
+                    "{}: {:.0} copies {:.1} MB {:.2} ms ({:.2} us each, {:.1} GB/s)",
+                    NAMES[i],
+                    n / frames,
+                    b / 1e6 / frames,
+                    ns / 1e6 / frames,
+                    ns / 1e3 / n.max(1.0),
+                    b / ns.max(1.0)
+                )
+            })
+            .collect();
+        let (bn, bb, bfirst, bagain) = (take(&SAMPLED[4]), take(&SAMPLED[5]), take(&SAMPLED[6]), take(&SAMPLED[7]));
+        tracing::info!(
+            "  the heap feed's big copies sampled (BTA): {:.0}, first {:.1} us each ({:.1} GB/s), the same again at              once {:.1} us ({:.1} GB/s)",
+            bn,
+            bfirst / 1e3 / bn.max(1.0),
+            bb / bfirst.max(1.0),
+            bagain / 1e3 / bn.max(1.0),
+            bb / bagain.max(1.0)
+        );
+        let (n, b, first, again) = (take(&SAMPLED[0]), take(&SAMPLED[1]), take(&SAMPLED[2]), take(&SAMPLED[3]));
+        tracing::info!(
+            "  the heap feed's copies per frame (BTA): {}; sampled {:.0}: first {:.2} us each ({:.1} GB/s), the same              again at once {:.2} us ({:.1} GB/s)",
+            sizes.join("; "),
+            n,
+            first / 1e3 / n.max(1.0),
+            b / first.max(1.0),
+            again / 1e3 / n.max(1.0),
+            b / again.max(1.0)
+        );
     }
 }
