@@ -546,6 +546,20 @@ fn write(landing: &Landing) {
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+    // BTA (diagnostics): landings by title allocation, the busiest named every 8,192, for
+    // telling the textures the title reads (the boat's) from others of the same kind.
+    #[cfg(feature = "diagnostics")]
+    {
+        static BY: Mutex<Option<std::collections::HashMap<(usize, usize), u64>>> = Mutex::new(None);
+        let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+        *by.get_or_insert_with(Default::default).entry((at, size)).or_default() += 1;
+        if copied.is_multiple_of(8192) {
+            let mut all: Vec<_> = by.as_ref().map(|m| m.iter().map(|(k, n)| (*n, *k)).collect()).unwrap_or_default();
+            all.sort_unstable_by(|a, b| b.cmp(a));
+            let top: Vec<String> = all.iter().take(24).map(|(n, (a, s))| format!("{a:#x}+{s}:{n}")).collect();
+            tracing::info!(copied, places = all.len(), top = %top.join(" "), "texture readback landings by title allocation");
+        }
+    }
 }
 
 /// Since the start: copies and resolves put into title memory
