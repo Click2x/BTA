@@ -8199,7 +8199,7 @@ pub fn fed_written(address: usize, len: usize) {
         if from >= to {
             return;
         }
-        if crate::host::fed::put(from - start, from, to - from) {
+        if crate::host::fed::put_maybe_diffed(from - start, from, to - from) {
             return;
         }
         crate::host::fed::STATS[7].fetch_add(1, Ordering::Relaxed);
