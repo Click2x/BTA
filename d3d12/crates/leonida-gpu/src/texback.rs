@@ -267,9 +267,50 @@ impl Back {
     }
 }
 
+/// BTA: whether a read-back belongs to the third of the title's three alike groups of small
+/// water textures, which get no read-back (no copy on the card).
+///
+/// The small kinds come in three groups, each one 128x128 4-byte texture (64 KiB) and three
+/// 64x64 8-byte ones (32 KiB) in the 0x140000 bytes after it, the groups 0x180000 apart. The
+/// boat needs the first and one of the other two; the card's copies of them, not the bytes
+/// the title gets, cause about half the foliage pops (pop watch 7 Dec: 0.076 blip blocks a
+/// frame without the third group's copies, 0.130-0.140 with; boat drive 730 m against 769 m).
+/// A group is known as the third once 128x128 textures 0x180000 and 0x300000 below it have
+/// been seen. `LEONIDA_TEXTURE_BACK_ALL_RINGS=1` copies all three, as before.
+fn third_ring(desc: &leonida_formats::texture::Desc, at: usize) -> bool {
+    const APART: usize = 0x18_0000;
+    const SPAN: usize = 0x14_0000;
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LEONIDA_TEXTURE_BACK_ALL_RINGS").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    let (w, h, bytes) = (desc.width, desc.height, desc.element_bytes);
+    let head = (w, h, bytes) == (128, 128, 4) && desc.mips == 1;
+    let member = (w, h, bytes) == (64, 64, 8) && desc.mips == 1;
+    if !head && !member {
+        return false;
+    }
+    static HEADS: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut heads = HEADS.lock().unwrap_or_else(|e| e.into_inner());
+    if head && heads.len() < 64 {
+        heads.insert(at);
+    }
+    let third = |x: usize| x >= 2 * APART && heads.contains(&(x - APART)) && heads.contains(&(x - 2 * APART));
+    // The group's head: this texture's, or the nearest at or below it within the span.
+    let skipped = heads.range(at.saturating_sub(SPAN - 1)..=at).next_back().is_some_and(|&x| third(x));
+    if skipped {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(at = format_args!("{at:#x}"), "texture read-backs of the third water group left out (LEONIDA_TEXTURE_BACK_ALL_RINGS=1 keeps them)"));
+    }
+    skipped
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
+        return None;
+    }
+    if !target.ticket.copy && third_ring(&target.layout.desc, target.ticket.at) {
         return None;
     }
     let host = crate::host::host()?;
@@ -738,6 +779,38 @@ fn writer() -> Option<&'static Writer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The third of three alike water groups is left out, the first two and other textures not.
+    #[test]
+    fn the_third_water_group_is_not_read_back() {
+        use leonida_formats::texture::{Desc, Dimension, Swizzle};
+        let kind = |w: u32, bytes: u32| Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: w,
+            depth: 1,
+            mips: 1,
+            element_bytes: bytes,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let (head, member, other) = (kind(128, 4), kind(64, 8), kind(256, 4));
+        // As seen in the title (7 Dec), shifted to addresses no other test uses.
+        let base = 0x7_0000_0000usize;
+        let groups = [base, base + 0x18_0000, base + 0x30_0000];
+        // A member before its head is known keeps its copy.
+        assert!(!third_ring(&member, groups[2] + 0x5_0000));
+        for (i, &g) in groups.iter().enumerate() {
+            let third = i == 2;
+            assert_eq!(third_ring(&head, g), third, "head of group {}", i + 1);
+            for m in [0x5_0000, 0xa_0000, 0xf_0000] {
+                assert_eq!(third_ring(&member, g + m), third, "member {m:#x} of group {}", i + 1);
+            }
+        }
+        assert!(!third_ring(&other, groups[2]), "another kind at the third group's address");
+        assert!(!third_ring(&member, groups[2] + 0x14_0000), "past the third group's span");
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
