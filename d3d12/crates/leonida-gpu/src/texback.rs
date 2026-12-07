@@ -424,6 +424,17 @@ fn stale() {
     }
 }
 
+/// Whether a read-back whose texels cover its whole allocation still reads the title's bytes
+/// first (`LEONIDA_TEXBACK_READ_ALL=1`, or its A/B phase).
+fn read_all() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_TEXBACK_READ_ALL") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_TEXBACK_READ_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Tiles a read-back's texels into its title allocation.
 fn write(landing: &Landing) {
     use crate::land::{count, spent, stat};
@@ -471,7 +482,24 @@ fn write(landing: &Landing) {
     let tile = |tiled: &mut [u8], before: &mut Vec<u8>| {
         // Keep title bytes the subresources do not cover.
         let reading = std::time::Instant::now();
-        if !crate::host::read_into(at as *const u8, tiled) {
+        // BTA: a one-level 2D texture whose texels are every byte of the allocation needs
+        // none of the title's bytes kept: the read is skipped (`LEONIDA_TEXBACK_READ_ALL=1`
+        // reads anyway; in-run with `LEONIDA_AB=<s>,LEONIDA_TEXBACK_READ_ALL`).
+        let d = &landing.layout.desc;
+        let covered = !copy
+            && d.dimension == leonida_formats::texture::Dimension::Tex2d
+            && d.mips == 1
+            && d.depth == 1
+            && d.samples == 1
+            && landing.layout.slices == 1
+            && landing.footprints.len() == 1
+            && has(landing.subs, 0)
+            && landing.layout.size == size as u64
+            && u64::from(d.width.div_ceil(d.block)) * u64::from(d.height.div_ceil(d.block)) * u64::from(d.element_bytes)
+                == size as u64;
+        if covered && !read_all() {
+            count(stat::TB_UNREAD, 1);
+        } else if !crate::host::read_into(at as *const u8, tiled) {
             return false;
         }
         if copy {

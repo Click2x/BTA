@@ -140,7 +140,9 @@ pub(crate) mod stat {
     pub(crate) const TB_TILE: usize = 37;
     pub(crate) const TB_PUT: usize = 38;
     pub(crate) const TB_BYTES: usize = 39;
-    pub(crate) const COUNT: usize = 40;
+    /// Read-backs written with no read of the title's bytes first (they cover it all).
+    pub(crate) const TB_UNREAD: usize = 40;
+    pub(crate) const COUNT: usize = 41;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -210,7 +212,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "texture read-backs written per frame (LEONIDA_TEXBACK_ASYNC={}): {:.1}, {:.1} replaced by a newer one first; \
          waiting for the mapping locks {:.2} ms, tiling and writing {:.2} ms (reading the title's bytes {:.2}, tiling {:.2}, \
-         putting {:.2} ms, {:.2} MB)",
+         putting {:.2} ms, {:.2} MB; {:.1} not read first)",
         u8::from(std::env::var_os("LEONIDA_TEXBACK_ASYNC").is_none_or(|v| v != "0")),
         s[stat::TB_WRITTEN],
         s[stat::TB_REPLACED],
@@ -220,6 +222,7 @@ pub(crate) fn log(frames: f64) {
         ms(stat::TB_TILE),
         ms(stat::TB_PUT),
         mb(s[stat::TB_BYTES]),
+        s[stat::TB_UNREAD],
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
