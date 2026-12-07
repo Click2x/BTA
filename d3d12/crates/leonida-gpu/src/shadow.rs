@@ -1945,6 +1945,19 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// BTA (2026-12-06): ns this thread spent asking the write watch in refreshes, taken by
+    /// [`take_ask_ns`] after each one (`crate::copystat::range`).
+    static ASK_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The ns this thread spent asking the write watch since the last take.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_ask_ns() -> u64 {
+    ASK_NS.with(|c| c.replace(0))
+}
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
@@ -3911,6 +3924,15 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     if parts.iter().all(|&p| p == u16::MAX) {
         return runs;
     }
+    // BTA (2026-12-06): parts this close (a gap of at most `bridge` 4 KiB parts) are taken as one copy, the
+    // parts between with them: a refresh's copies were 12,000 a frame of ~5 KB, 1.6 us each, the time a copy's
+    // and not its bytes'. The bytes between are the title's as they are now, inside the range being refreshed.
+    // `LEONIDA_PART_BRIDGE=<parts>`; 0 (the default for now) as before.
+    static BRIDGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let bridge = PART
+        * *BRIDGE.get_or_init(|| {
+            std::env::var("LEONIDA_PART_BRIDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
     let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
     let mut pages = pages.iter().zip(parts).peekable();
     for (from, to, known) in runs {
@@ -3925,7 +3947,10 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
                     continue;
                 }
                 match out.last_mut() {
-                    Some((_, end, true)) if *end == a => *end = b,
+                    // (`last` began in this same run: `a` lies in `[from, to)`, and so does the gap.)
+                    Some((start, end, true)) if *end == a || *end < a && a - *end <= bridge && *start >= from => {
+                        *end = b
+                    }
                     _ => out.push((a, b, true)),
                 }
             }
@@ -5272,7 +5297,12 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            #[cfg(feature = "diagnostics")]
+            ASK_NS.with(|c| c.set(c.get() + asking.elapsed().as_nanos() as u64));
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);

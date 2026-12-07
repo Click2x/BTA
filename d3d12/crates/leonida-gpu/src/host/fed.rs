@@ -99,7 +99,13 @@ fn chunk(size: usize) -> Option<Chunk> {
         }
     }
     let size = size.max(MAIN).next_power_of_two();
-    let (buffer, data) = host()?.upload_buffer(size as u64)?;
+    // BTA (2026-12-06): `LEONIDA_FED_WB=1` takes the bytes into write-back (cached) memory the card reads over
+    // the bus, not write-combined upload memory: the title threads' 6,900 copies a frame into it took 10.7 ms,
+    // 1.56 us each (~2.3 GB/s for pieces of ~3.6 KB).
+    static WB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wb = *WB.get_or_init(|| std::env::var_os("LEONIDA_FED_WB").is_some_and(|v| v == "1"));
+    let (buffer, data) =
+        if wb { host()?.shared_buffer(size as u64)? } else { host()?.upload_buffer(size as u64)? };
     name(&buffer, || "leonida: the fed heap's bytes".into());
     Some(Chunk {
         buffer,
@@ -159,17 +165,24 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
         seg.writers.fetch_sub(1, Ordering::SeqCst);
     };
     let i = seg.count.fetch_add(1, Ordering::Relaxed);
-    let from = seg.used.fetch_add(len, Ordering::Relaxed);
-    let place = if from + len <= seg.main.size {
-        copy_mapped((seg.main.data + from) as *mut u8, src as *const u8, len, false);
-        from as u64
+    // BTA (2026-12-06): `LEONIDA_FED_ALIGN=1` places each piece at the source's offset within 64 bytes, so that
+    // `rep movsb` copies between equally aligned addresses (pieces were packed one after another: 6,700 copies a
+    // frame took 10.5 ms, the same into cached memory).
+    static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pad = if *ALIGN.get_or_init(|| std::env::var_os("LEONIDA_FED_ALIGN").is_some_and(|v| v == "1")) { 63 } else { 0 };
+    let room = len + pad;
+    let from = seg.used.fetch_add(room, Ordering::Relaxed);
+    let place = if from + room <= seg.main.size {
+        let at = from + (src.wrapping_sub(seg.main.data + from) & pad);
+        fed_move((seg.main.data + at) as *mut u8, src as *const u8, len);
+        at as u64
     } else {
         // The first memory is full: more, under the lock.
         let mut extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
-        let k = match extra.chunks.iter().rposition(|(c, used)| used + len <= c.size) {
+        let k = match extra.chunks.iter().rposition(|(c, used)| used + room <= c.size) {
             Some(k) => k,
             None => {
-                let Some(c) = chunk(len) else {
+                let Some(c) = chunk(room) else {
                     fail(format_args!("no upload memory for the fed heap ({len} bytes)"));
                 };
                 STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -178,9 +191,10 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
             }
         };
         let (c, used) = &mut extra.chunks[k];
-        copy_mapped((c.data + *used) as *mut u8, src as *const u8, len, false);
-        let place = ((k as u64 + 1) << 40) | *used as u64;
-        *used += len;
+        let at = *used + (src.wrapping_sub(c.data + *used) & pad);
+        fed_move((c.data + at) as *mut u8, src as *const u8, len);
+        let place = ((k as u64 + 1) << 40) | at as u64;
+        *used = at + len;
         place
     };
     let first = ((at as u64) << 32) | len as u64;
@@ -612,4 +626,17 @@ pub(crate) fn line() -> String {
         d[4],
         d[7]
     )
+}
+
+/// The feed's copy of an announced range into its segment, counted apart from the other moves (BTA, 2026-12-06).
+fn fed_move(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::FedMoves, 1);
+        add(C::FedMoveUs, started.elapsed().as_micros() as u64);
+    }
 }
