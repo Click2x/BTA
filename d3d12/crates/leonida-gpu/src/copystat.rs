@@ -129,6 +129,13 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// BTA (2026-12-06): the moves' calls and bytes, and of them those of 64 KiB or less.
+    Moves,
+    MoveBytes,
+    SmallMoves,
+    /// Of them the heap feed's (`host::fed`), and their time.
+    FedMoves,
+    FedMoveUs,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -184,7 +191,7 @@ pub(crate) fn mode() -> u8 {
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+type Ranges = HashMap<(usize, usize), (u64, u64, u64, u64, u64)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
 /// Per range copied whole because its memory is not watched (start,
@@ -299,16 +306,19 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
     e.1 += written as u64;
 }
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+/// A refresh of `len` bytes from `src` took `us` (`ask_us` of it asking the write watch) and copied `copied`
+/// bytes.
+pub(crate) fn range(src: usize, len: usize, us: u64, copied: u64, ask_us: u64) {
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
-        .or_insert((0, 0, 0, kind));
+        .or_insert((0, 0, 0, 0, 0));
     e.0 += 1;
     e.1 += len as u64;
     e.2 += us;
+    e.3 += copied;
+    e.4 += ask_us;
 }
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
@@ -1238,6 +1248,16 @@ pub(crate) fn log(frames: f64) {
         c[C::TexHot as usize],
     );
     tracing::info!(
+        "  moves per frame (BTA): {:.0} calls, {:.1} MB, {:.0} of 64 KiB or less; {:.2} us a call, {:.2} GB/s; the heap          feed's {:.0} calls {:.2} ms",
+        c[C::Moves as usize],
+        c[C::MoveBytes as usize] / 1e6,
+        c[C::SmallMoves as usize],
+        c[C::MoveUs as usize] / c[C::Moves as usize].max(1.0),
+        c[C::MoveBytes as usize] / 1e3 / c[C::MoveUs as usize].max(1.0),
+        c[C::FedMoves as usize],
+        c[C::FedMoveUs as usize] / 1e3,
+    );
+    tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
@@ -1487,7 +1507,7 @@ pub(crate) fn log(frames: f64) {
     // (under 64 KiB, to 1 MiB, to 16 MiB, larger), then the ten that took longest.
     {
         let mut class = [(0u64, 0u64, 0u64, 0u64); 4];
-        for &((_, len), (n, bytes, us, _)) in &ranges {
+        for &((_, len), (n, bytes, us, _, _)) in &ranges {
             let i = match len {
                 0..0x10000 => 0,
                 0x10000..0x100000 => 1,
@@ -1517,17 +1537,17 @@ pub(crate) fn log(frames: f64) {
         // With LEONIDA_REFRESH_DUMP=<file>: every range of this line's period (start, length, refreshes, bytes,
         // microseconds), for joining against the buffer census (LEONIDA_BUFOBJ_CENSUS).
         if let Some(file) = std::env::var_os("LEONIDA_REFRESH_DUMP").filter(|f| !f.is_empty()) {
-            let mut dump = format!("start,len,refreshes,bytes,us,frames\n");
-            for &((src, len), (n, bytes, us, _)) in &ranges {
-                dump.push_str(&format!("{src:#x},{len:#x},{n},{bytes},{us},{frames}\n"));
+            let mut dump = String::from("start,len,refreshes,bytes,us,copied,ask_us,frames\n");
+            for &((src, len), (n, bytes, us, copied, ask)) in &ranges {
+                dump.push_str(&format!("{src:#x},{len:#x},{n},{bytes},{us},{copied},{ask},{frames}\n"));
             }
             let _ = std::fs::write(file, dump);
         }
-        ranges.sort_by_key(|&(_, (_, _, us, _))| std::cmp::Reverse(us));
+        ranges.sort_by_key(|&(_, (_, _, us, _, _))| std::cmp::Reverse(us));
         let slow: Vec<String> = ranges
             .iter()
             .take(10)
-            .map(|&((src, len), (n, bytes, us, _))| {
+            .map(|&((src, len), (n, bytes, us, _, _))| {
                 format!(
                     "{src:#x}+{len:#x} {:.1}x {:.2} MB {:.2} ms",
                     n as f64 / frames,
@@ -1538,8 +1558,8 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  refreshes per frame, the slowest ranges: {}", slow.join("; "));
     }
-    ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
-    for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
+    ranges.sort_by_key(|&(_, (_, bytes, _, _, _))| std::cmp::Reverse(bytes));
+    for ((src, len), (n, bytes, us, _, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };

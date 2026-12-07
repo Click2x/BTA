@@ -11642,7 +11642,7 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        crate::copystat::range(from, to - from, us, copied as u64, crate::shadow::take_ask_ns() / 1000);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
@@ -12159,7 +12159,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // mapping beside it is written when that is done.)
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    {
+        use crate::copystat::{C, add};
+        add(C::MoveUs, moved.elapsed().as_micros() as u64);
+        add(C::Moves, 1);
+        add(C::MoveBytes, len as u64);
+        add(C::SmallMoves, u64::from(len <= 64 << 10));
+    }
     if whole {
         return;
     }
