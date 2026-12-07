@@ -44,6 +44,64 @@ fn on_copy_queue() -> bool {
 const MAIN: usize = 16 << 20;
 /// Pieces a segment notes without a lock.
 const PIECES: usize = 1 << 16;
+/// A piece's place: its bytes are still in title memory, to be copied at the take (`LEONIDA_FED_DEFER`).
+const DEFERRED: u64 = 1 << 63;
+/// The heap's title address (title memory of heap offset 0), for deferred pieces.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Pieces deferred since the start.
+static DEFERS: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_FED_DEFER=<KiB>` in bytes; 0 (the default) defers none.
+fn defer_from() -> usize {
+    static FROM: OnceLock<usize> = OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("LEONIDA_FED_DEFER").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 10
+    })
+}
+
+/// Diagnostics: one deferred piece in 8 is also read at its announcement, and what the take copied is compared
+/// with it: a difference is title memory changed between the two (the deferral sent newer bytes than the
+/// statement's). Counted: checked, differing, bytes differing.
+mod check {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static SEEN: Mutex<Vec<(usize, u64, Vec<u8>)>> = Mutex::new(Vec::new());
+    static N: AtomicU64 = AtomicU64::new(0);
+    pub(super) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(super) fn announced(seg: usize, key: u64, src: usize, len: usize) {
+        if !cfg!(feature = "diagnostics") || N.fetch_add(1, Relaxed) % 8 != 0 {
+            return;
+        }
+        let mut bytes = vec![0u8; len];
+        crate::host::copy_mapped(bytes.as_mut_ptr(), src as *const u8, len, false);
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((seg, key, bytes));
+    }
+
+    /// `key`: the piece's heap offset and length as `put` stored them.
+    pub(super) fn taken(seg: usize, key: u64, copied: *const u8, len: usize) {
+        if !cfg!(feature = "diagnostics") {
+            return;
+        }
+        let found = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            seen.iter().position(|e| e.0 == seg && e.1 == key).map(|k| seen.swap_remove(k))
+        };
+        let Some((_, _, bytes)) = found else { return };
+        if bytes.len() != len {
+            return;
+        }
+        // SAFETY: the piece's bytes in its chunk, just copied.
+        let now = unsafe { std::slice::from_raw_parts(copied, len) };
+        let differ = bytes.iter().zip(now).filter(|(a, b)| a != b).count();
+        COUNTS[0].fetch_add(1, Relaxed);
+        if differ > 0 {
+            COUNTS[1].fetch_add(1, Relaxed);
+            COUNTS[2].fetch_add(differ as u64, Relaxed);
+        }
+    }
+}
 
 /// Upload memory, mapped.
 struct Chunk {
@@ -171,11 +229,24 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
     static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let pad = if *ALIGN.get_or_init(|| std::env::var_os("LEONIDA_FED_ALIGN").is_some_and(|v| v == "1")) { 63 } else { 0 };
     let room = len + pad;
+    // BTA (2026-12-06): `LEONIDA_FED_DEFER=<KiB>`: a piece this big or bigger is not copied here, on the title's
+    // thread, but by whoever takes the segment (the sender), from title memory as it is then; its place is marked
+    // [`DEFERRED`]. The ~93 pieces a frame past 64 KiB were 26 MB, 10 ms of title threads, read cold.
+    let defer = defer_from() != 0 && len >= defer_from();
+    let key = ((at as u64) << 32) | len as u64;
+    if defer {
+        BASE.store(src - at, Ordering::Relaxed);
+        DEFERS.fetch_add(1, Ordering::Relaxed);
+    }
     let from = seg.used.fetch_add(room, Ordering::Relaxed);
     let place = if from + room <= seg.main.size {
         let at = from + (src.wrapping_sub(seg.main.data + from) & pad);
-        fed_move((seg.main.data + at) as *mut u8, src as *const u8, len);
-        at as u64
+        if defer {
+            check::announced(seg as *const Segment as usize, key, src, len);
+        } else {
+            fed_move((seg.main.data + at) as *mut u8, src as *const u8, len);
+        }
+        at as u64 | if defer { DEFERRED } else { 0 }
     } else {
         // The first memory is full: more, under the lock.
         let mut extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,8 +263,12 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
         };
         let (c, used) = &mut extra.chunks[k];
         let at = *used + (src.wrapping_sub(c.data + *used) & pad);
-        fed_move((c.data + at) as *mut u8, src as *const u8, len);
-        let place = ((k as u64 + 1) << 40) | at as u64;
+        if defer {
+            check::announced(seg as *const Segment as usize, key, src, len);
+        } else {
+            fed_move((c.data + at) as *mut u8, src as *const u8, len);
+        }
+        let place = ((k as u64 + 1) << 40) | at as u64 | if defer { DEFERRED } else { 0 };
         *used = at + len;
         place
     };
@@ -292,6 +367,19 @@ fn runs(seg: &Segment) -> Vec<(usize, usize, usize, usize)> {
         let mut extra = seg.extra.lock().unwrap_or_else(|e| e.into_inner());
         extra.pieces.sort_unstable_by_key(|p| p.0);
         pieces.extend(extra.pieces.drain(..).map(|p| (p.1, p.2)));
+        // The deferred pieces, copied now from title memory (`LEONIDA_FED_DEFER`); the mark taken off.
+        let base = BASE.load(Ordering::Relaxed);
+        for p in pieces.iter_mut() {
+            if p.1 & DEFERRED == 0 {
+                continue;
+            }
+            p.1 &= !DEFERRED;
+            let (at, len) = ((p.0 >> 32) as usize, (p.0 & 0xffff_ffff) as usize);
+            let (k, from) = ((p.1 >> 40) as usize, (p.1 & ((1 << 40) - 1)) as usize);
+            let data = if k == 0 { seg.main.data } else { extra.chunks[k - 1].0.data };
+            fed_move((data + from) as *mut u8, (base + at) as *const u8, len);
+            check::taken(seg as *const Segment as usize, p.0, (data + from) as *const u8, len);
+        }
     }
     // As (heap offset, length, chunk, offset in it), in the order they were put.
     let pieces: Vec<(usize, usize, usize, usize)> = pieces
@@ -625,6 +713,12 @@ pub(crate) fn line() -> String {
         d[12],
         d[4],
         d[7]
+    ) + &format!(
+        "; deferred so far {} (LEONIDA_FED_DEFER), checked {}, differing {} ({} bytes)",
+        DEFERS.load(Ordering::Relaxed),
+        check::COUNTS[0].load(Ordering::Relaxed),
+        check::COUNTS[1].load(Ordering::Relaxed),
+        check::COUNTS[2].load(Ordering::Relaxed)
     )
 }
 
