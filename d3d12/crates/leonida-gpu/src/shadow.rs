@@ -8096,6 +8096,7 @@ fn heap_no_back() -> bool {
     if fed_on() {
         return true;
     }
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("LEONIDA_HEAP_NO_BACK") {
         return on;
     }
