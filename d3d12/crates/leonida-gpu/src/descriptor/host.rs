@@ -5907,14 +5907,15 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`LEONIDA_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension.
+/// same dimension (the default: BTA 6 Dec, pop watch with frame gen off at the def spot,
+/// blinking 16x16 blocks about half of mode 1's and a third of mode 0's, frame time the same).
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("LEONIDA_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("LEONIDA_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    *KEEP.get_or_init(|| std::env::var("LEONIDA_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// Slots that showed a texture and were written with a view of another,
