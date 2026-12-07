@@ -719,7 +719,7 @@ pub(crate) fn line() -> String {
         check::COUNTS[0].load(Ordering::Relaxed),
         check::COUNTS[1].load(Ordering::Relaxed),
         check::COUNTS[2].load(Ordering::Relaxed)
-    )
+    ) + &diff::line()
 }
 
 /// The feed's copy of an announced range into its segment, counted apart from the other moves (BTA, 2026-12-06).
@@ -836,5 +836,155 @@ pub(crate) mod timing {
             again / 1e3 / n.max(1.0),
             b / again.max(1.0)
         );
+    }
+}
+
+/// BTA (2026-12-06): `LEONIDA_FED_DIFF=<KiB>`: a statement this big or bigger is compared, 4 KiB at a time, with
+/// what was sent of those bytes before (a mirror of the heap as sent, kept on the CPU), and only the blocks that
+/// differ are put; every put writes the mirror. A block is compared only once the mirror holds it whole (put
+/// whole before); until then it is put. 0 (the default): every statement put whole, no mirror.
+pub(crate) fn put_maybe_diffed(at: usize, src: usize, len: usize) -> bool {
+    let from = diff::from();
+    if from == 0 {
+        return put(at, src, len);
+    }
+    if !started() {
+        return false;
+    }
+    if len < from {
+        diff::wrote(at, src, len);
+        return put(at, src, len);
+    }
+    diff::put_changed(at, src, len)
+}
+
+mod diff {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const BLOCK: usize = 4 << 10;
+    const HEAP: usize = 0xae0_0000;
+
+    pub(super) fn from() -> usize {
+        static FROM: OnceLock<usize> = OnceLock::new();
+        *FROM.get_or_init(|| {
+            std::env::var("LEONIDA_FED_DIFF").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 10
+        })
+    }
+
+    struct Mirror {
+        bytes: *mut u8,
+        /// A bit per block: the mirror holds what was last put there, whole.
+        whole: Vec<AtomicU64>,
+    }
+    // SAFETY: plain memory, written by title threads as they put (a race leaves a block's bytes mixed: the
+    // check in `report` would show it).
+    unsafe impl Send for Mirror {}
+    unsafe impl Sync for Mirror {}
+
+    fn mirror() -> &'static Mirror {
+        static M: OnceLock<Mirror> = OnceLock::new();
+        M.get_or_init(|| {
+            let mut v = vec![0u8; HEAP].into_boxed_slice();
+            let bytes = v.as_mut_ptr();
+            std::mem::forget(v);
+            Mirror { bytes, whole: (0..HEAP / BLOCK / 64 + 1).map(|_| AtomicU64::new(0)).collect() }
+        })
+    }
+
+    /// Counted since the line before: statements diffed, their bytes, blocks compared, blocks unchanged, bytes
+    /// put of them, ns diffing.
+    pub(super) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    fn is_whole(m: &Mirror, b: usize) -> bool {
+        m.whole[b / 64].load(Relaxed) >> (b % 64) & 1 != 0
+    }
+    fn set_whole(m: &Mirror, b: usize) {
+        m.whole[b / 64].fetch_or(1 << (b % 64), Relaxed);
+    }
+
+    /// `[at, at + len)` of the heap is being put from `src`: into the mirror (blocks it covers whole are whole).
+    pub(super) fn wrote(at: usize, src: usize, len: usize) {
+        if at + len > HEAP {
+            return;
+        }
+        let m = mirror();
+        // SAFETY: inside the mirror; the source is the title's statement, read as `put` reads it.
+        unsafe { crate::host::copy_mapped(m.bytes.add(at), src as *const u8, len, false) };
+        let (first, end) = (at.div_ceil(BLOCK), (at + len) / BLOCK);
+        for b in first..end {
+            set_whole(m, b);
+        }
+    }
+
+    /// A big statement: its blocks that differ from the mirror (or that the mirror does not hold whole) are
+    /// put, runs of them as one piece, and written into the mirror.
+    pub(super) fn put_changed(at: usize, src: usize, len: usize) -> bool {
+        if at + len > HEAP {
+            return super::put(at, src, len);
+        }
+        let began = std::time::Instant::now();
+        let m = mirror();
+        let end = at + len;
+        let (mut compared, mut same, mut put_bytes) = (0u64, 0u64, 0u64);
+        let mut run: Option<usize> = None;
+        let mut ok = true;
+        let mut flush = |a: usize, b: usize, put_bytes: &mut u64| {
+            *put_bytes += (b - a) as u64;
+            ok &= super::put(a, src + (a - at), b - a);
+            wrote(a, src + (a - at), b - a);
+        };
+        let mut x = at;
+        while x < end {
+            let next = ((x / BLOCK) + 1) * BLOCK;
+            let y = next.min(end);
+            let b = x / BLOCK;
+            let changed = if x % BLOCK == 0 && y - x == BLOCK && is_whole(m, b) {
+                compared += 1;
+                // SAFETY: inside the mirror; the title's statement, readable (a failed read counts as changed).
+                let mirror = unsafe { std::slice::from_raw_parts(m.bytes.add(x), BLOCK) };
+                let mut now = [0u8; BLOCK];
+                let read = crate::host::read_into((src + (x - at)) as *const u8, &mut now);
+                let differ = !read || now[..] != mirror[..];
+                if !differ {
+                    same += 1;
+                }
+                differ
+            } else {
+                true
+            };
+            match (changed, run) {
+                (true, None) => run = Some(x),
+                (false, Some(a)) => {
+                    flush(a, x, &mut put_bytes);
+                    run = None;
+                }
+                _ => {}
+            }
+            x = y;
+        }
+        if let Some(a) = run {
+            flush(a, end, &mut put_bytes);
+        }
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(len as u64, Relaxed);
+        COUNTS[2].fetch_add(compared, Relaxed);
+        COUNTS[3].fetch_add(same, Relaxed);
+        COUNTS[4].fetch_add(put_bytes, Relaxed);
+        COUNTS[5].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        ok
+    }
+
+    pub(super) fn line() -> String {
+        let c: Vec<u64> = COUNTS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        format!(
+            "; diffed (LEONIDA_FED_DIFF): {} statements {:.1} MB, {} blocks compared, {} unchanged, {:.1} MB put,              {:.1} ms",
+            c[0],
+            c[1] as f64 / 1e6,
+            c[2],
+            c[3],
+            c[4] as f64 / 1e6,
+            c[5] as f64 / 1e6
+        )
     }
 }
