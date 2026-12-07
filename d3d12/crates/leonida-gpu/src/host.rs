@@ -13451,8 +13451,17 @@ impl Host {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
+            // BTA: with the overlay plane composed (all of play) the scene plane under it is
+            // watched, brought to a copy source and back; before, nothing was watched then.
             let watched = if composed {
-                None
+                if crate::popwatch::on() && state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    list.ResourceBarrier(&[transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let taken = crate::popwatch::take(&self.device, list, texture);
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+                    taken
+                } else {
+                    crate::popwatch::take(&self.device, list, texture)
+                }
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
