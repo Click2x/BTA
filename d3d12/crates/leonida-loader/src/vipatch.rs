@@ -211,8 +211,61 @@ pub(crate) const NO_VIGNETTE: GamePatch = GamePatch {
     ],
 };
 
+/// The store of the sun's shadow cascades at +0x5705b63: `mov dword [rip+disp32], 4`. The places of the cascade
+/// count and of the shadow map's size below were found by ReTerryDavis/ReVictory (`victory-loader` `detail.rs`,
+/// `VICTORY_SHADOW_CASCADES`, `VICTORY_LOW_SHADOWS`, GPL-3.0-or-later); checked here against the 1.0.2.1
+/// executable, the bytes written are this file's own.
+/// (Its displacement and the next store's opcode are in the pattern: the store alone is far from unique.)
+const CASCADES_PATTERN: &str = "C7 05 CB 72 DD 02 04 00 00 00 C7 05 ?? ?? ?? ?? 33 33 B3 3F";
+
+/// Quality knob, off by default: the sun's shadow drawn in 3 cascades, not the title's 4 (the farthest is left
+/// out). 7 Dec: the cascade shadow draws were the heaviest group of card time at 1440p to 4K (about 3.8 ms a frame
+/// of 52).
+pub(crate) const SHADOW_CASCADES_3: GamePatch = GamePatch {
+    name: "shadow cascades 3",
+    env: Some("LEONIDA_VIPATCH_SHADOW_CASCADES_3"),
+    sites: &[Site {
+        what: "shadow cascades 3: the count of the sun's shadow cascades",
+        pattern: CASCADES_PATTERN,
+        at: 6,
+        new: &[3],
+        rva: 0x5705b63,
+    }],
+};
+
+/// As [`SHADOW_CASCADES_3`] with 2 cascades. With both switches on, this one is applied last and wins.
+pub(crate) const SHADOW_CASCADES_2: GamePatch = GamePatch {
+    name: "shadow cascades 2",
+    env: Some("LEONIDA_VIPATCH_SHADOW_CASCADES_2"),
+    sites: &[Site {
+        what: "shadow cascades 2: the count of the sun's shadow cascades",
+        pattern: CASCADES_PATTERN,
+        at: 6,
+        new: &[2],
+        rva: 0x5705b63,
+    }],
+};
+
+/// Quality knob, off by default: each cascade of the sun's shadow map 1024 pixels square. The function at
+/// +0x1ce8bb0 starts with `mov esi, 400h` (1024, its answer for a quality its table lacks), then `cmp edx, 3 ;
+/// ja` over `mov eax, edx ; lea r10, [table] ; mov esi, [r10+rax*4]` (the table by quality: 1536, 1280, 2048,
+/// 4096). Here the `cmp` becomes `jmp` over the lookup (`EB 10`, then the rest of the `cmp` as a `nop`), so 1024
+/// stays.
+pub(crate) const SHADOW_MAP_1024: GamePatch = GamePatch {
+    name: "shadow map 1024",
+    env: Some("LEONIDA_VIPATCH_SHADOW_MAP_1024"),
+    sites: &[Site {
+        what: "shadow map 1024: the size of a cascade of the sun's shadow map",
+        pattern: "56 57 53 48 83 EC 20 BE 00 04 00 00 83 FA 03 77 0D 89 D0 4C 8D 15 ?? ?? ?? ?? 41 8B 34 82",
+        at: 12,
+        new: &[0xEB, 0x10, 0x90],
+        rva: 0x1ce8bb0,
+    }],
+};
+
 /// Every patch, in the order they are applied.
-pub(crate) const PATCHES: &[&GamePatch] = &[&FPS_60, &SCRIPTS_59, &NO_VIGNETTE];
+pub(crate) const PATCHES: &[&GamePatch] =
+    &[&FPS_60, &SCRIPTS_59, &NO_VIGNETTE, &SHADOW_CASCADES_3, &SHADOW_CASCADES_2, &SHADOW_MAP_1024];
 
 /// One change to make: `new` over `expect` at `rva` of the image.
 #[derive(Debug, PartialEq, Eq)]
