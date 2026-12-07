@@ -134,7 +134,13 @@ pub(crate) mod stat {
     pub(crate) const TB_WORK: usize = 33;
     pub(crate) const TB_WRITTEN: usize = 34;
     pub(crate) const TB_REPLACED: usize = 35;
-    pub(crate) const COUNT: usize = 36;
+    /// BTA: the work split: reading the title's bytes, tiling, putting
+    /// (copy_mapped, guards opened inside), and the bytes put.
+    pub(crate) const TB_READ: usize = 36;
+    pub(crate) const TB_TILE: usize = 37;
+    pub(crate) const TB_PUT: usize = 38;
+    pub(crate) const TB_BYTES: usize = 39;
+    pub(crate) const COUNT: usize = 40;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -203,12 +209,17 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "texture read-backs written per frame (LEONIDA_TEXBACK_ASYNC={}): {:.1}, {:.1} replaced by a newer one first; \
-         waiting for the mapping locks {:.2} ms, tiling and writing {:.2} ms",
+         waiting for the mapping locks {:.2} ms, tiling and writing {:.2} ms (reading the title's bytes {:.2}, tiling {:.2}, \
+         putting {:.2} ms, {:.2} MB)",
         u8::from(std::env::var_os("LEONIDA_TEXBACK_ASYNC").is_none_or(|v| v != "0")),
         s[stat::TB_WRITTEN],
         s[stat::TB_REPLACED],
         ms(stat::TB_WAIT),
         ms(stat::TB_WORK),
+        ms(stat::TB_READ),
+        ms(stat::TB_TILE),
+        ms(stat::TB_PUT),
+        mb(s[stat::TB_BYTES]),
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
