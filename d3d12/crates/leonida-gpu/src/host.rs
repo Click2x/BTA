@@ -15254,3 +15254,36 @@ mod gate_tests {
     }
 }
 
+
+/// BTA: the cost of one committed card buffer as `card_before` makes them
+/// (`uav_buffer`, 64 KiB), against larp #1717's 1-3 ms. Run:
+/// cargo test --release -p leonida-gpu --lib uav_buffer_cost -- --ignored --nocapture
+#[cfg(test)]
+mod bta_cost {
+    #[test]
+    #[ignore]
+    fn uav_buffer_cost() {
+        let Some(h) = super::host() else { return eprintln!("no host device") };
+        for size in [64u64 << 10, 256 << 10, 1 << 20] {
+            let mut t: Vec<f64> = Vec::new();
+            let mut kept = Vec::new();
+            for _ in 0..300 {
+                let s = std::time::Instant::now();
+                let b = h.uav_buffer(size);
+                t.push(s.elapsed().as_secs_f64() * 1e3);
+                kept.push(b);
+            }
+            let mut sorted = t[20..].to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = sorted.len();
+            println!(
+                "uav_buffer {} KiB: median {:.3} ms, p90 {:.3} ms, max {:.3} ms, first {:.3} ms",
+                size >> 10,
+                sorted[n / 2],
+                sorted[n * 9 / 10],
+                sorted[n - 1],
+                t[0]
+            );
+        }
+    }
+}

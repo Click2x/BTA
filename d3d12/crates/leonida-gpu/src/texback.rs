@@ -447,10 +447,30 @@ fn write(landing: &Landing) {
     }
     let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
+    // BTA (diagnostics): `LEONIDA_TEXTURE_BACK_SKIP=<from>-<to>[,..]` (hex addresses): landings
+    // into those title allocations are left out, for finding which ones the title reads.
+    #[cfg(feature = "diagnostics")]
+    {
+        static SKIP: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+        let skip = SKIP.get_or_init(|| {
+            let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+            std::env::var("LEONIDA_TEXTURE_BACK_SKIP")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|r| r.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if skip.iter().any(|&(a, b)| at >= a && at < b) {
+            return;
+        }
+    }
     let copy = landing.ticket.copy;
     // The texture as it will be, in `tiled` (`size` bytes); whether it is.
     let tile = |tiled: &mut [u8], before: &mut Vec<u8>| {
         // Keep title bytes the subresources do not cover.
+        let reading = std::time::Instant::now();
         if !crate::host::read_into(at as *const u8, tiled) {
             return false;
         }
@@ -458,6 +478,7 @@ fn write(landing: &Landing) {
             before.clear();
             before.extend_from_slice(tiled);
         }
+        let tiling = spent(stat::TB_READ, reading);
         for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
             if !has(landing.subs, i) {
                 continue;
@@ -473,20 +494,26 @@ fn write(landing: &Landing) {
                 return false;
             }
         }
+        spent(stat::TB_TILE, tiling);
         true
     };
     // Into title memory: all of it, or of a copy's the pages that change;
     // the bytes written.
     let put = |tiled: &[u8], before: &[u8]| -> usize {
-        if !copy {
+        let putting = std::time::Instant::now();
+        let put = if !copy {
             crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-            return size;
-        }
-        let mut put = 0;
-        for (start, end) in changed_pages(before, tiled) {
-            crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
-            put += end - start;
-        }
+            size
+        } else {
+            let mut put = 0;
+            for (start, end) in changed_pages(before, tiled) {
+                crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
+                put += end - start;
+            }
+            put
+        };
+        spent(stat::TB_PUT, putting);
+        count(stat::TB_BYTES, put as u64);
         put
     };
     let bytes = if light {
