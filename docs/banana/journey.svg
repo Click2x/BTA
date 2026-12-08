@@ -6,7 +6,7 @@
   </defs>
   <rect width="600" height="300" rx="18" fill="url(#j-bg)"/>
   <text x="300" y="40" text-anchor="middle" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="22" letter-spacing="3" fill="#ffe14d">WHERE WE ARE</text>
-  <text x="300" y="62" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#d9c6f0">updated 2026-11-29</text>
+  <text x="300" y="62" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#d9c6f0">updated 2026-12-07</text>
   <!-- road -->
   <path d="M40,170 H570" stroke="#5a2a86" stroke-width="14" stroke-linecap="round"/>
   <path d="M40,170 H516" stroke="#ffd600" stroke-width="14" stroke-linecap="round"/>
