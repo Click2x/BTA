@@ -479,7 +479,7 @@ pub(super) fn record(
 }
 
 /// The list as one that takes enhanced barriers, if the device has them.
-fn enhanced_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
+pub(crate) fn enhanced_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     use windows::core::Interface;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -502,7 +502,7 @@ fn enhanced_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandL
 ///
 /// # Safety
 /// An open list; a live buffer.
-unsafe fn buffer_barrier(
+pub(crate) unsafe fn buffer_barrier(
     l: &ID3D12GraphicsCommandList7,
     b: &ID3D12Resource,
     sync_before: D3D12_BARRIER_SYNC,

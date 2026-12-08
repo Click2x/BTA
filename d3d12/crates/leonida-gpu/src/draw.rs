@@ -949,7 +949,14 @@ static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `LEONIDA_EXP_TRUST_ARGS` ([`State::execute_indirect`]): executions that read the title's record unclamped;
 /// of them, those after a write of the list's shaders (a wait and a transition); a host list's first (a wait).
 #[cfg(feature = "diagnostics")]
-static TRUSTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static TRUSTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `LEONIDA_EXP_TRUST_LEGAL=1` (read once): [`TRUSTED`] reads wait with an enhanced buffer barrier, not a transition.
+#[cfg(feature = "diagnostics")]
+fn trust_legal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_LEGAL").is_some_and(|v| v == "1"))
+}
 
 /// Where `arguments` is in the host copy `args`.
 #[cfg(feature = "diagnostics")]
@@ -987,10 +994,10 @@ fn gpu_ever(address: u64, len: u64) -> bool {
 /// programs behind the records declared written ([`BATCH_PAIRS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_why_line(frames: f64) {
-    let [trusted, transitioned, firsts] = [0, 1, 2].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [trusted, transitioned, firsts, enhanced] = [0, 1, 2, 3].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if trusted > 0.0 {
         tracing::info!(
-            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0};              after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}"
+            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0}; after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}; as enhanced barriers {enhanced:.1}"
         );
     }
     if !batch_why() {
@@ -6580,16 +6587,35 @@ impl State {
             TRUSTED[0].fetch_add(1, Ordering::Relaxed);
             if written {
                 TRUSTED[1].fetch_add(1, Ordering::Relaxed);
-                let barriers = [
-                    crate::indirect::uav_barrier(),
-                    crate::host::transition(
-                        &args.buffer,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    ),
-                ];
-                // SAFETY: an open list; a live buffer the list keeps.
-                unsafe { list.list.ResourceBarrier(&barriers) };
+                // `LEONIDA_EXP_TRUST_LEGAL=1`: an enhanced buffer barrier (shader writes made visible to the
+                // indirect-argument read), which names no state: legal whatever state promotion left the copy in.
+                let enhanced = trust_legal().then(|| crate::indirect::batch::enhanced_list(&list.list)).flatten();
+                if let Some(l7) = enhanced {
+                    TRUSTED[3].fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: an open list; a live buffer the list keeps.
+                    unsafe {
+                        list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                        crate::indirect::batch::buffer_barrier(
+                            &l7,
+                            &args.buffer,
+                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                        );
+                    }
+                } else {
+                    let barriers = [
+                        crate::indirect::uav_barrier(),
+                        crate::host::transition(
+                            &args.buffer,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        ),
+                    ];
+                    // SAFETY: an open list; a live buffer the list keeps.
+                    unsafe { list.list.ResourceBarrier(&barriers) };
+                }
                 list.batch_opened();
             } else if first {
                 TRUSTED[2].fetch_add(1, Ordering::Relaxed);
