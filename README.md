@@ -36,7 +36,7 @@ How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Community updat
 
 <p align="center">
 <img src="docs/banana/journey.svg" width="49%" alt="Where we are: boots, first picture, menus, loading screens, the world picture, a clean picture and the playable prologue done; further and faster now; 30 fps ahead">
-<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: a steady 30 on screen with frame generation; the game renders 15">
+<img src="docs/banana/fps_goal.svg" width="49%" alt="Road to 30 fps: about 30 on screen with frame generation; the game renders 17.5 on the Series X profile">
 </p>
 
 <p align="center">

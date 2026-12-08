@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300" viewBox="0 0 600 300" role="img" aria-label="Road to 30 fps: a steady 30 on screen with frame generation; the game renders 15">
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300" viewBox="0 0 600 300" role="img" aria-label="Road to 30 fps: about 30 on screen with frame generation; the game renders 17.5 on the Series X profile">
   <defs>
     <linearGradient id="f-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#1b0638"/><stop offset="1" stop-color="#3a0f5e"/>
@@ -12,9 +12,9 @@
   </defs>
   <rect width="600" height="300" rx="18" fill="url(#f-bg)"/>
   <text x="300" y="40" text-anchor="middle" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="22" letter-spacing="3" fill="#ffe14d">ROAD TO 30 FPS</text>
-  <text x="300" y="62" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#d9c6f0">measured on the boat ride (RTX 3090, Series S profile, DLSS)</text>
+  <text x="300" y="62" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#d9c6f0">RTX 3090, updated 2026-12-07</text>
   <!-- shown -->
-  <text x="50" y="96" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="#fff6d6">On screen, with FSR 3 frame generation (steady)</text>
+  <text x="50" y="96" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="#fff6d6">On screen, with frame generation (Series S)</text>
   <text x="550" y="96" text-anchor="end" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="16" fill="#ffe14d">~30</text>
   <rect x="50" y="104" width="500" height="34" rx="17" fill="#2a0a47" stroke="#8d6bb8" stroke-width="3"/>
   <rect x="53" y="107" width="494" height="28" rx="14" fill="url(#f-fill)"/>
@@ -23,13 +23,13 @@
     <path d="M58,10 L62,7" stroke="#6b4a00" stroke-width="5" stroke-linecap="round"/>
   </g>
   <!-- rendered -->
-  <text x="50" y="170" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="#fff6d6">Rendered by the game (next goal)</text>
-  <text x="550" y="170" text-anchor="end" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="16" fill="#c58cff">15</text>
+  <text x="50" y="170" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700" fill="#fff6d6">Rendered by the game (Series X, 720p up)</text>
+  <text x="550" y="170" text-anchor="end" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="16" fill="#c58cff">17.5</text>
   <rect x="50" y="178" width="500" height="34" rx="17" fill="#2a0a47" stroke="#8d6bb8" stroke-width="3"/>
-  <rect x="53" y="181" width="247" height="28" rx="14" fill="url(#f-fill2)"/>
+  <rect x="53" y="181" width="288" height="28" rx="14" fill="url(#f-fill2)"/>
   <g font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#bba6d9" text-anchor="middle">
     <text x="50" y="230">0</text><text x="175" y="230">7.5</text><text x="300" y="230">15</text><text x="425" y="230">22.5</text><text x="550" y="230">30</text>
   </g>
-  <text x="300" y="258" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#fff6d6">the game renders 15, frame generation shows 30, evenly paced (PresentMon)</text>
+  <text x="300" y="258" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#fff6d6">next goal: 30 rendered by the game itself, before frame generation</text>
   <text x="300" y="280" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#d9c6f0">on Leonida&#x27;s Direct3D 12 runtime; shaders are prepared before the game starts</text>
 </svg>
