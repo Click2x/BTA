@@ -5312,6 +5312,8 @@ fn constants_line(frames: f64) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    stalls::report(frames);
     if !late() {
         return;
     }
@@ -5483,6 +5485,8 @@ mod trainer;
 mod place;
 mod send;
 pub(crate) mod fed;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod stalls;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
 #[cfg(feature = "diagnostics")]
@@ -7329,6 +7333,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         GATE_FOUND[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        stalls::before_wait(&self.queue, &gate.fence, value, stalls::Kind::Gate);
         // SAFETY: our queue and the gate's fence.
         if let Err(e) = unsafe { self.queue.Wait(&gate.fence, value) } {
             tracing::warn!(error = %e, "the card's queue could not wait at the gate: waited for it here instead");

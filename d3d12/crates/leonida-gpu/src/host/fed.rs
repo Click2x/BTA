@@ -497,22 +497,43 @@ pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOn
     }
     // SAFETY: segments are never freed.
     if unsafe { &*p }.count.load(Ordering::Acquire) == 0 {
+        // (Sent early: the drawing queue still waits for those copies.)
+        if early_from() != 0
+            && let Some((q, _)) = sender(host)
+        {
+            let v = q.value.load(Ordering::Acquire);
+            if WAITED.fetch_max(v, Ordering::AcqRel) < v {
+                #[cfg(feature = "diagnostics")]
+                crate::host::stalls::before_wait(&host.queue, &q.fence, v, crate::host::stalls::Kind::Fed);
+                // SAFETY: live objects.
+                if let Err(e) = unsafe { host.queue.Wait(&q.fence, v) } {
+                    fail(format_args!("the drawing queue could not wait for the fed heap's copies ({e})"));
+                }
+            }
+        }
         return None;
     }
     let began = std::time::Instant::now();
     let fresh = segment()?;
     let t1 = began.elapsed();
-    let old = CURRENT.swap(fresh, Ordering::SeqCst);
     // With the sender: the drawing queue waits for a fence value of the copy queue, and the rest is the sender's.
     if let Some((q, sender)) = sender(host) {
+        // (The swap, the value and the job under the inbox's lock: early sends take the same lock, so segments,
+        // values and jobs keep one order.)
+        let inbox = sender.lock().unwrap_or_else(|e| e.into_inner());
+        let old = CURRENT.swap(fresh, Ordering::SeqCst);
         let v = q.value.fetch_add(1, Ordering::AcqRel) + 1;
+        WAITED.fetch_max(v, Ordering::AcqRel);
         // SAFETY: live objects; the sender signals `v` (in order: values are taken under the queue's order).
+        #[cfg(feature = "diagnostics")]
+        crate::host::stalls::before_wait(&host.queue, &q.fence, v, crate::host::stalls::Kind::Fed);
         if let Err(e) = unsafe { host.queue.Wait(&q.fence, v) } {
             fail(format_args!("the drawing queue could not wait for the fed heap's copies ({e})"));
         }
-        if sender.lock().unwrap_or_else(|e| e.into_inner()).send((old as usize, v, Heap(heap.clone()))).is_err() {
+        if inbox.send((old as usize, v, Heap(heap.clone()), false)).is_err() {
             fail(format_args!("the fed heap's sender is gone"));
         }
+        drop(inbox);
         STATS[5].fetch_add(1, Ordering::Relaxed);
         STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         return Some((
@@ -523,6 +544,7 @@ pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOn
             false,
         ));
     }
+    let old = CURRENT.swap(fresh, Ordering::SeqCst);
     // SAFETY: as above.
     let seg = unsafe { &*old };
     while seg.writers.load(Ordering::SeqCst) != 0 {
@@ -566,6 +588,8 @@ pub(crate) unsafe fn take(host: &Host, heap: &ID3D12Resource, prelude: impl FnOn
                     q.queue.ExecuteCommandLists(&[Some(l.list.cast()?)]);
                     let v = q.value.fetch_add(1, Ordering::AcqRel) + 1;
                     q.queue.Signal(&q.fence, v)?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::stalls::before_wait(&host.queue, &q.fence, v, crate::host::stalls::Kind::Fed);
                     host.queue.Wait(&q.fence, v)?;
                     Ok(())
                 })()
@@ -601,7 +625,38 @@ fn sender_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_FEED_SENDER").is_none_or(|v| v != "0"))
 }
 
-type Job = (usize, u64, Heap);
+/// A job: the segment, its fence value, the heap, and whether it was sent early (the sender gives it back itself
+/// once its copies ran; a take's goes back with its submission).
+type Job = (usize, u64, Heap, bool);
+
+/// BTA (2026-12-07): `LEONIDA_FED_EARLY=<KiB>` in bytes; 0 (the default) sends nothing early. With it, the sender
+/// closes the gathering segment whenever it holds this much (looking every `LEONIDA_FED_EARLY_US`, default 500)
+/// and sends its copies at once, between submissions, so that the drawing queue's wait at the next submission
+/// finds most of them run. The drawing queue stood 2.5-4.7 ms a frame at the fed copies (`LEONIDA_QUEUE_STALLS`).
+fn early_from() -> usize {
+    static FROM: OnceLock<usize> = OnceLock::new();
+    *FROM.get_or_init(|| {
+        let from = std::env::var("LEONIDA_FED_EARLY").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 10;
+        if from != 0 {
+            tracing::info!("LEONIDA_FED_EARLY={}: the fed heap's copies go early, every {} KiB", from >> 10, from >> 10);
+        }
+        from
+    })
+}
+
+fn early_tick() -> std::time::Duration {
+    static US: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_micros(
+        *US.get_or_init(|| std::env::var("LEONIDA_FED_EARLY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(500)),
+    )
+}
+
+/// The copy queue's last value the drawing queue was told to wait for.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+/// Since the start: segments sent early, their bytes put.
+static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+static INBOX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
 
 /// The copy queue and the sender thread's inbox (`LEONIDA_HEAP_FEED_QUEUE=copy`, [`sender_on`]).
 fn sender(host: &Host) -> Option<(&'static CopyQueue, &'static Mutex<std::sync::mpsc::Sender<Job>>)> {
@@ -609,7 +664,6 @@ fn sender(host: &Host) -> Option<(&'static CopyQueue, &'static Mutex<std::sync::
         return None;
     }
     let q = copy_queue(host)?;
-    static INBOX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
     let inbox = INBOX
         .get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<Job>();
@@ -627,7 +681,58 @@ fn send_all(q: &'static CopyQueue, rx: &std::sync::mpsc::Receiver<Job>) {
     let Some(host) = host() else { return };
     // Lists with the fence value after which they are free.
     let mut lists: std::collections::VecDeque<(CopyList, u64)> = std::collections::VecDeque::new();
-    while let Ok((segment, v, heap)) = rx.recv() {
+    // Segments sent early, with the fence value after which they are free.
+    let mut early: std::collections::VecDeque<(usize, u64)> = std::collections::VecDeque::new();
+    // The heap, from the first take (early sends wait for one: the fill comes first).
+    let mut last_heap: Option<ID3D12Resource> = None;
+    loop {
+        let job = if early_from() == 0 {
+            match rx.recv() {
+                Ok(j) => j,
+                Err(_) => return,
+            }
+        } else {
+            // SAFETY: live objects.
+            let done_at = unsafe { q.fence.GetCompletedValue() };
+            while let Some(&(s, free)) = early.front()
+                && free <= done_at
+            {
+                early.pop_front();
+                // SAFETY: segments are never freed; this one's copies ran.
+                unsafe { &*(s as *const Segment) }.reset();
+                SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+            }
+            match rx.recv_timeout(early_tick()) {
+                Ok(j) => j,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let p = CURRENT.load(Ordering::Acquire);
+                    // (`LEONIDA_AB=<s>,LEONIDA_FED_EARLY_ON`: on and off in one run.)
+                    if let Some(heap) = &last_heap
+                        && crate::toggled!("LEONIDA_FED_EARLY_ON")
+                        && !p.is_null()
+                        // SAFETY: segments are never freed.
+                        && unsafe { &*p }.used.load(Ordering::Relaxed) >= early_from()
+                        && let Some(Some(inbox)) = INBOX.get()
+                        && let Some(fresh) = segment()
+                    {
+                        // Into the inbox like a take's, under its lock: one order of segments, values and jobs.
+                        let inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                        let old = CURRENT.swap(fresh, Ordering::SeqCst);
+                        let v = q.value.fetch_add(1, Ordering::AcqRel) + 1;
+                        // SAFETY: as above.
+                        EARLY[1].fetch_add(unsafe { &*old }.used.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
+                        EARLY[0].fetch_add(1, Ordering::Relaxed);
+                        let _ = inbox.send((old as usize, v, Heap(heap.clone()), true));
+                    }
+                    continue;
+                }
+            }
+        };
+        let (segment, v, heap, sent_early) = job;
+        if !sent_early {
+            last_heap = Some(heap.0.clone());
+        }
         let began = std::time::Instant::now();
         // SAFETY: segments are never freed; this one is the sender's until its submission ran.
         let seg = unsafe { &*(segment as *const Segment) };
@@ -672,6 +777,9 @@ fn send_all(q: &'static CopyQueue, rx: &std::sync::mpsc::Receiver<Job>) {
             fail(format_args!("the fed heap's copies could not be sent ({e})"));
         }
         lists.push_back((l, v));
+        if sent_early {
+            early.push_back((segment, v));
+        }
         STATS[11].fetch_add((began.elapsed() - t3).as_micros() as u64, Ordering::Relaxed);
     }
 }
@@ -719,6 +827,10 @@ pub(crate) fn line() -> String {
         check::COUNTS[0].load(Ordering::Relaxed),
         check::COUNTS[1].load(Ordering::Relaxed),
         check::COUNTS[2].load(Ordering::Relaxed)
+    ) + &format!(
+        "; sent early so far {} segments, {:.1} MB (LEONIDA_FED_EARLY)",
+        EARLY[0].load(Ordering::Relaxed),
+        EARLY[1].load(Ordering::Relaxed) as f64 / 1e6
     ) + &diff::line()
 }
 
