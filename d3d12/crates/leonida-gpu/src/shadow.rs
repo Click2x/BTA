@@ -4443,6 +4443,11 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        if crate::memlabel::alias_owned(self.span().0 as usize, self.span().1 as usize) {
+            crate::memlabel::ALIAS_SKIPPED[1].fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`LEONIDA_WC_NO_BACK`, trustno1-coder/VIctory-NVIDIA 50c15a1, GPL-3.0):
         // what shaders write in a big copy with a card side stays on the card.
@@ -5201,6 +5206,11 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        if crate::memlabel::alias_owned(self.span().0 as usize, self.span().1 as usize) {
+            crate::memlabel::ALIAS_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
         if !heap_share_on() {
             return self.update_inner(address, len);
         }

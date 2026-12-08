@@ -6641,6 +6641,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         for (shadow, lo, hi, _) in &pieces {
             traffic::moved(traffic::FETCHED, shadow.span(), std::iter::once((*lo, *hi)));
+            crate::memlabel::fetched(shadow.span().0 as usize + *lo, (*hi - *lo) as u64);
         }
         // Shaders wrote these: the copies that only shaders write are found by it.
         crate::shadow::elide::fetched(pieces.iter().map(|(shadow, lo, hi, _)| (shadow, *lo, *hi)));
@@ -13079,6 +13080,7 @@ impl Meter {
                     );
                     crate::shadow::elide::log(frames);
                     traffic::line(self.copy_stats_frames as f64);
+                    crate::memlabel::line(self.copy_stats_frames as f64);
                     crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                     for (why, n) in drops.iter().take(40) {
                         tracing::info!(

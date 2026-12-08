@@ -309,6 +309,7 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 /// A refresh of `len` bytes from `src` took `us` (`ask_us` of it asking the write watch) and copied `copied`
 /// bytes.
 pub(crate) fn range(src: usize, len: usize, us: u64, copied: u64, ask_us: u64) {
+    crate::memlabel::refreshed(src, copied, us);
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)

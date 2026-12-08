@@ -502,6 +502,24 @@ pub(crate) fn enhanced_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12Graph
 ///
 /// # Safety
 /// An open list; a live buffer.
+/// An execution-only barrier: work of `before` finishes before work of `after` starts; no memory is flushed.
+pub(crate) fn global_sync(l: &ID3D12GraphicsCommandList7, before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC) {
+    let barrier = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
+    }];
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe {
+        l.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier.as_ptr() },
+        }]);
+    }
+}
+
 pub(crate) unsafe fn buffer_barrier(
     l: &ID3D12GraphicsCommandList7,
     b: &ID3D12Resource,

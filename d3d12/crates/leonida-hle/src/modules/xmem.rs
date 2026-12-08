@@ -128,6 +128,7 @@ pub extern "system" fn XMemVirtualAlloc(
             // the part is said all the same: the five parts of its 32-bit graphics heap,
             // which carry most of the bytes sent up and fetched a frame, come this way.)
             note_protection(asked, kind, flags, base as usize, size);
+            leonida_gpu::title_memory_labelled(base as usize, size, asked, flags);
             if gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
             }
@@ -214,6 +215,7 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    leonida_gpu::title_memory_labelled(at as usize, size, asked, flags);
     at
 }
 

@@ -946,36 +946,27 @@ static GPU_RANGES: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>
 #[cfg(feature = "diagnostics")]
 static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// `LEONIDA_EXP_TRUST_ARGS` ([`State::execute_indirect`]): executions that read the title's record unclamped;
-/// of them, those after a write of the list's shaders (a wait and a transition); a host list's first (a wait).
+/// Unclamped indirect reads ([`State::execute_indirect`]), diagnostics: executions; of them, those after a write of
+/// the list's shaders; a host list's first; waits as enhanced barriers; executions with a count or several records.
 #[cfg(feature = "diagnostics")]
 static TRUSTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// `LEONIDA_EXP_TRUST_ARGS=1` (read once), when the switch is not one of the A/B's: on for the whole run.
-#[cfg(feature = "diagnostics")]
-fn trust_fixed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_ARGS").is_some_and(|v| v == "1"))
-}
-
-/// `LEONIDA_EXP_TRUST_ALL=1` (read once): [`TRUSTED`] reads take executions with a count or several records too.
+/// `LEONIDA_EXP_TRUST_ALL=1` (diagnostics, read once): executions with a count or several records read unclamped too.
 #[cfg(feature = "diagnostics")]
 fn trust_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_ALL").is_some_and(|v| v == "1"))
 }
-
-/// `LEONIDA_EXP_TRUST_LEGAL=1` (read once): [`TRUSTED`] reads wait with an enhanced buffer barrier, not a transition.
-#[cfg(feature = "diagnostics")]
-fn trust_legal() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_LEGAL").is_some_and(|v| v == "1"))
+#[cfg(not(feature = "diagnostics"))]
+fn trust_all() -> bool {
+    false
 }
 
-/// Where `arguments` is in the host copy `args`.
-#[cfg(feature = "diagnostics")]
-fn offset_of_trusted(args: &crate::shadow::Shadow, arguments: u64) -> u64 {
-    args.offset(arguments)
+/// Counts an unclamped read ([`TRUSTED`]); nothing outside diagnostics builds.
+#[inline]
+fn trusted_note(_i: usize) {
+    #[cfg(feature = "diagnostics")]
+    TRUSTED[_i].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Diagnostics: the key a host list made at a cut (`crate::list::cut`) is marked with
@@ -1011,7 +1002,7 @@ pub(crate) fn batch_why_line(frames: f64) {
     let [trusted, transitioned, firsts, enhanced, multi] = [0, 1, 2, 3, 4].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if trusted > 0.0 {
         tracing::info!(
-            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0}; after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}; as enhanced barriers {enhanced:.1}; with a count or several records {multi:.1}"
+            "unclamped indirect records per frame (LEONIDA_TRUST_ARGS): {trusted:.0}; after a write of the list's shaders (wait) {transitioned:.1}; a host list's first (wait) {firsts:.1}; as enhanced barriers {enhanced:.1}; with a count or several records {multi:.1}"
         );
     }
     if !batch_why() {
@@ -1226,6 +1217,9 @@ pub(crate) struct State {
     /// recorded since can write through unordered access
     /// ([`State::wait_for_writes`]).
     waited: bool,
+    /// An execution read its record unclamped ([`State::execute_indirect`]) since the last wait for writes: the
+    /// next wait also waits for those reads, so a later write cannot overtake them ([`State::wait_for_writes`]).
+    trusted_read: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -6259,6 +6253,14 @@ impl State {
         // reset): what ran before it is not known here.
         if list.first_use(WAIT_USE) {
             self.waited = false;
+            self.trusted_read = false;
+        }
+        // Argument reads of unclamped executions finish before what follows the title's wait (an execution-only
+        // barrier: no cache is flushed). The title's next culling pass may write those records.
+        if std::mem::take(&mut self.trusted_read)
+            && let Some(l7) = crate::indirect::batch::enhanced_list(&list.list)
+        {
+            crate::indirect::batch::global_sync(&l7, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_ALL_SHADING);
         }
         // BTA (2026-12-07), timing experiment: `LEONIDA_AB=<s>,LEONIDA_EXP_NO_TITLE_WAITS` leaves out every one
         // of the title's waits for all shader writes while on (an upper bound of what they cost; the picture may
@@ -6578,68 +6580,45 @@ impl State {
             self.batch = None;
             self.window = None;
         }
-        // BTA (2026-12-08) experiment `LEONIDA_EXP_TRUST_ARGS` (in-run switch, the owner's go of 8 Dec): single records
-        // without a count are not clamped; the execution reads the title's own record from its host copy. Shaders of
-        // this list that wrote the record since the last such read are waited for, and the copy moved to
-        // INDIRECT_ARGUMENT (the title's own transition, once per culling pass); a host list's first such read waits
-        // for every earlier write alone (cheap). shortcut: the copy is never moved back for the next writer (legal
-        // states are not kept; NVIDIA flushes at the next transition), and garbage records are not bounded: a hang risk.
-        #[cfg(feature = "diagnostics")]
+        // Single records without a count are read as the title wrote them (`LEONIDA_TRUST_ARGS`, on; `=0` clamps
+        // them as before). Shaders of this list that wrote the record since the last such read are waited for first.
         let trusted = if !alone
             && batches() == 4
             && (max == 1 && count.is_none() || trust_all())
             && pack_k == 0
-            && crate::ab::pick("LEONIDA_EXP_TRUST_ARGS").unwrap_or_else(trust_fixed)
+            && crate::toggled!("LEONIDA_TRUST_ARGS")
         {
             const TRUST_USE: usize = usize::MAX - 0x5c2;
             args.refresh(list, arguments, len);
             self.batch = None;
             self.window = None;
+            self.trusted_read = true;
             let first = list.first_use(TRUST_USE);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
-                TRUSTED[4].fetch_add(1, Ordering::Relaxed);
+                trusted_note(4);
             } else if max > 1 {
-                TRUSTED[4].fetch_add(1, Ordering::Relaxed);
+                trusted_note(4);
             }
-            let counter_written = counter.as_ref().is_some_and(|(s, at)| {
-                list.shaders_wrote_since(*at, 4).then(|| s.buffer.clone()).is_some()
-            });
+            let counter_written = counter.as_ref().is_some_and(|(_, at)| list.shaders_wrote_since(*at, 4));
             let written = list.shaders_wrote_since(arguments, len) || counter_written;
-            TRUSTED[0].fetch_add(1, Ordering::Relaxed);
+            trusted_note(0);
             if written {
-                TRUSTED[1].fetch_add(1, Ordering::Relaxed);
-                // `LEONIDA_EXP_TRUST_LEGAL=1`: an enhanced buffer barrier (shader writes made visible to the
-                // indirect-argument read), which names no state: legal whatever state promotion left the copy in.
-                let enhanced = trust_legal().then(|| crate::indirect::batch::enhanced_list(&list.list)).flatten();
+                trusted_note(1);
+                let enhanced = crate::toggled!("LEONIDA_TRUST_LEGAL")
+                    .then(|| crate::indirect::batch::enhanced_list(&list.list))
+                    .flatten();
                 if let Some(l7) = enhanced {
-                    TRUSTED[3].fetch_add(1, Ordering::Relaxed);
-                    // In-run switch `LEONIDA_EXP_TRUST_NARROW`: wait for compute shading only (every argument writer
-                    // seen on the balcony is a compute program; draws in flight are not drained), and no wait for
-                    // every write. shortcut: a graphics writer of arguments would be missed.
-                    let narrow = crate::ab::pick("LEONIDA_EXP_TRUST_NARROW") == Some(true);
-                    let sync = if narrow { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
-                    // SAFETY: an open list; a live buffer the list keeps.
+                    trusted_note(3);
+                    let others = counter.as_ref().filter(|(s, _)| s.id() != args.id()).map(|(s, _)| &s.buffer);
+                    // SAFETY: an open list; live buffers the list keeps.
                     unsafe {
-                        if !narrow {
-                            list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
-                        }
-                        crate::indirect::batch::buffer_barrier(
-                            &l7,
-                            &args.buffer,
-                            sync,
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                        );
-                        // (The count's copy too, if it is another buffer.)
-                        if let Some((s, _)) = &counter
-                            && s.id() != args.id()
-                        {
+                        list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                        for buffer in std::iter::once(&args.buffer).chain(others) {
                             crate::indirect::batch::buffer_barrier(
                                 &l7,
-                                &s.buffer,
-                                sync,
+                                buffer,
+                                D3D12_BARRIER_SYNC_ALL_SHADING,
                                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
@@ -6669,17 +6648,15 @@ impl State {
                 }
                 list.batch_opened();
             } else if first {
-                TRUSTED[2].fetch_add(1, Ordering::Relaxed);
+                trusted_note(2);
                 // SAFETY: an open list.
                 unsafe { list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
                 list.batch_opened();
             }
-            Some((args.buffer.clone(), offset_of_trusted(&args, arguments)))
+            Some((args.buffer.clone(), args.offset(arguments)))
         } else {
             None
         };
-        #[cfg(not(feature = "diagnostics"))]
-        let trusted: Option<(ID3D12Resource, u64)> = None;
         // One record without a count: clamped in a batch (`batches`).
         let batch = if trusted.is_none() && !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
