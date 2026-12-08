@@ -6582,11 +6582,15 @@ impl State {
         }
         // Single records without a count are read as the title wrote them (`LEONIDA_TRUST_ARGS`, on; `=0` clamps
         // them as before). Shaders of this list that wrote the record since the last such read are waited for first.
+        // Draw records stay clamped (`LEONIDA_CLAMP_DRAWS`, on): 8 Dec a single draw record read as written hung
+        // the card mid-load (6 of 6 loads with the buffer census; DRED: list 35, a run of kind-0 max-1 draws), most
+        // likely read before the title had finished it; dispatch and mesh records are trusted alone.
         let trusted = if !alone
             && batches() == 4
             && (max == 1 && count.is_none() || trust_all())
             && pack_k == 0
             && crate::toggled!("LEONIDA_TRUST_ARGS")
+            && !((kind == DRAW || kind == INDEXED) && crate::toggled!("LEONIDA_CLAMP_DRAWS"))
         {
             const TRUST_USE: usize = usize::MAX - 0x5c2;
             args.refresh(list, arguments, len);
