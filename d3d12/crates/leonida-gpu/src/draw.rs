@@ -934,6 +934,39 @@ static BATCH_PAIRS: std::sync::Mutex<Option<BatchPairs>> = std::sync::Mutex::new
 #[cfg(feature = "diagnostics")]
 static BATCH_UNDECLARED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
 
+/// LOCAL (8 Dec 2026), sizing a CPU clamp ([`batch_why`]): every title range any shader was
+/// declared to write since the run began (`Shadow::gpu_writes`), deduplicated. A record outside
+/// all of them has had no GPU writer this run that we were told of (copies are not in it).
+#[cfg(feature = "diagnostics")]
+static GPU_RANGES: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = std::sync::Mutex::new(None);
+
+/// Records asked of batches ([`batch_why`]): all; written by this list's shaders so far; in a
+/// range some shader was ever declared to write ([`GPU_RANGES`]); neither (a CPU clamp could take
+/// them); batches opened by such a record; batches holding only such records when they ended.
+#[cfg(feature = "diagnostics")]
+static CPU_SIDE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Diagnostics: shaders may write `[address, address + len)` of title memory ([`GPU_RANGES`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_gpu_range(address: u64, len: u64) {
+    if !batch_why() || len == 0 {
+        return;
+    }
+    let mut set = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() < 65536 {
+        set.insert((address, address.saturating_add(len)));
+    }
+}
+
+/// Diagnostics: whether any of `[address, address + len)` lies in a range of [`GPU_RANGES`].
+#[cfg(feature = "diagnostics")]
+fn gpu_ever(address: u64, len: u64) -> bool {
+    let end = address.saturating_add(len);
+    let set = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    set.as_ref().is_some_and(|s| s.iter().any(|&(a, e)| a < end && address < e))
+}
+
 /// For the frame-rate line: what ended indirect batches ([`BATCH_WHY`]) and the pairs of
 /// programs behind the records declared written ([`BATCH_PAIRS`]).
 #[cfg(feature = "diagnostics")]
@@ -941,6 +974,14 @@ pub(crate) fn batch_why_line(frames: f64) {
     if !batch_why() {
         return;
     }
+    let [all, list, ever, neither, opened_cpu, batches_cpu] =
+        [0, 1, 2, 3, 4, 5].map(|i: usize| CPU_SIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len());
+    tracing::info!(
+        "clamp records per frame: {all:.0}; written by the list's shaders so far {list:.0}, in a range ever declared GPU-written \
+         {ever:.0}, neither {neither:.0} ({ranges} ranges known); batches opened by a neither record {opened_cpu:.0}, batches of \
+         neither records only {batches_cpu:.0}"
+    );
     let [opened, stored, undeclared, copied, written, full, read, unread] =
         [0, 1, 2, 3, 4, 5, 6, 7].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
@@ -977,6 +1018,17 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`LEONIDA_INDIRECT_BATCH=2` and `3`).
     wrote: bool,
+    /// Diagnostics ([`CPU_SIDE`]): every record so far had no GPU writer we know of.
+    cpu_only: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if self.cpu_only && batch_why() {
+            CPU_SIDE[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -6221,8 +6273,27 @@ impl State {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        // (`len` bytes at `arguments`: the record, for `LEONIDA_INDIRECT_BATCH=3` and `4`.)
+        // Diagnostics: whether this record had a GPU writer we know of ([`CPU_SIDE`]).
+        #[cfg(feature = "diagnostics")]
+        let cpu_record = batch_why() && {
+            let in_list = list.shaders_wrote(arguments, len);
+            let ever = gpu_ever(arguments, len);
+            CPU_SIDE[0].fetch_add(1, Ordering::Relaxed);
+            if in_list {
+                CPU_SIDE[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if ever {
+                CPU_SIDE[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if !in_list && !ever {
+                CPU_SIDE[3].fetch_add(1, Ordering::Relaxed);
+            }
+            !in_list && !ever
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let cpu_record = false;
         if let Some(b) = &mut self.batch {
+            b.cpu_only &= cpu_record;
             let mode = batches();
             let stale =
                 batch_stale(mode, b.wrote, || list.shaders_wrote(arguments, len), || list.shaders_wrote_since(arguments, len));
@@ -6273,8 +6344,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if batch_why() {
             BATCH_WHY[0].fetch_add(1, Ordering::Relaxed);
+            if cpu_record {
+                CPU_SIDE[4].fetch_add(1, Ordering::Relaxed);
+            }
         }
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, cpu_only: cpu_record });
         Some((scratch, at))
     }
 
