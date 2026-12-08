@@ -164,6 +164,14 @@ fn bank() -> usize {
     .unwrap_or(0)
 }
 
+/// Whether the per-range and per-work tables are kept: only when the log is at info, the one place
+/// ([`log`], called under the same check in host.rs) that reads and empties them. Without it (the launcher's
+/// default without `-Log`) they were filled every submission and never emptied: names built and two mutexes taken
+/// some forty times a frame for nothing (Fable audit, 8 Dec).
+pub(crate) fn kept() -> bool {
+    tracing::enabled!(tracing::Level::INFO)
+}
+
 pub(crate) fn add(c: C, n: u64) {
     COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
 }
@@ -202,6 +210,9 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
+    if !kept() {
+        return;
+    }
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -224,6 +235,9 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
+    if !kept() {
+        return;
+    }
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
@@ -255,6 +269,9 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     };
     add(n, 1);
     add(t, us);
+    if !kept() {
+        return;
+    }
     // Every submission is named (some forty a frame): the same lists run
     // every frame, and the eight longest waits of a line were one list
     // eight times.
@@ -300,6 +317,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if !kept() {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -310,6 +330,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 /// bytes.
 pub(crate) fn range(src: usize, len: usize, us: u64, copied: u64, ask_us: u64) {
     crate::memlabel::refreshed(src, copied, us);
+    if !kept() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)

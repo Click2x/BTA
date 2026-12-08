@@ -87,8 +87,21 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
 
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
-    BITS.load(Relaxed) >> bit & 1 != 0
+    let mask = 1 << bit;
+    if SEEN.load(Relaxed) & mask == 0 {
+        SEEN.fetch_or(mask, Relaxed);
+    }
+    BITS.load(Relaxed) & mask != 0
 }
+
+/// The switches of the set whose state the run asked for ([`on`]) since the set began, a bit each.
+/// A switch never asked does not follow the set (read once before it began, or asked by nobody, a
+/// misspelt name): its phases then differ in nothing, and an A/B of it measures noise. BTA 8 Dec:
+/// `LEONIDA_TRUST_ARGS`, read once during the load, never followed a file written after it, and two
+/// A/Bs compared on with on before anyone saw.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+/// The set the "not followed" warning was given for (once a set).
+static WARNED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// What the run has seen of the phase under way.
 struct Phase {
@@ -169,6 +182,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
                 }
             }
             BITS.store(0, Relaxed);
+            SEEN.store(0, Relaxed);
             *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
@@ -228,6 +242,21 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         (mean - idle).max(0.0),
         SET.load(Relaxed)
     );
+    // After a whole round of phases (each switch on and off once), a switch nobody asked about does
+    // not follow: said once a set, and `abpairs.py` gives the set no verdict.
+    let set = SET.load(Relaxed);
+    if p.number + 1 >= 1 << asked.switches.len() && WARNED.load(Relaxed) != set {
+        let seen = SEEN.load(Relaxed);
+        let unseen: Vec<&str> =
+            asked.switches.iter().enumerate().filter(|(n, _)| seen >> n & 1 == 0).map(|(_, s)| s.as_str()).collect();
+        if !unseen.is_empty() {
+            WARNED.store(set, Relaxed);
+            tracing::warn!(
+                "A/B set {set}: switch not followed [{}]: nothing asked its state through a whole round of phases (read once before the set began, or not asked at all); its pairs measure nothing",
+                unseen.join(" ")
+            );
+        }
+    }
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
@@ -255,5 +284,12 @@ mod tests {
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
         assert_eq!(jitter(&[60.0, 80.0, 60.0, 80.0]), (20.0, 10.0));
         assert_eq!(pick("LEONIDA_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn asking_a_state_marks_the_switch_followed() {
+        assert_eq!(SEEN.load(Relaxed) >> 7 & 1, 0);
+        on(7);
+        assert_eq!(SEEN.load(Relaxed) >> 7 & 1, 1);
     }
 }
