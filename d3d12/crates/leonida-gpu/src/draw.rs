@@ -6165,6 +6165,14 @@ impl State {
         if list.first_use(WAIT_USE) {
             self.waited = false;
         }
+        // BTA (2026-12-07), timing experiment: `LEONIDA_AB=<s>,LEONIDA_EXP_NO_TITLE_WAITS` leaves out every one
+        // of the title's waits for all shader writes while on (an upper bound of what they cost; the picture may
+        // be wrong meanwhile). ~870 a frame, each a barrier on every resource.
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::pick("LEONIDA_EXP_NO_TITLE_WAITS") == Some(true) {
+            WAITS[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let needed = wait_needed(self.waited, barrier_merge());
         if !needed {
             WAITS[1].fetch_add(1, Ordering::Relaxed);

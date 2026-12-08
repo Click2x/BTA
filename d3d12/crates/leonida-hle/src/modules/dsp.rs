@@ -20,12 +20,14 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 mod convolve;
+pub(crate) use convolve::Flush;
 
 /// Whether mono convolutions are computed (`LEONIDA_DSP_CONVOLVE=0`: not).
 fn convolve_on() -> bool {
@@ -73,10 +75,11 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
+    // atomics (the layout of u32s): written here and by the DSP's thread, read by title code
+    submitted: AtomicU32,
+    completed: AtomicU32,
     reserved: u32,
-    result: HRESULT,
+    result: std::sync::atomic::AtomicI32,
 }
 
 pub struct Stream {
@@ -84,8 +87,100 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    /// Set for a stream whose convolution is computed.
-    convolver: Option<convolve::Convolver>,
+    /// Set for a stream whose convolution is computed. Behind a lock: with [`asynchronous`] the DSP's
+    /// own thread computes it.
+    convolver: Mutex<Option<convolve::Convolver>>,
+    /// Commands handed to the DSP's thread and not completed yet.
+    pending: AtomicU32,
+}
+
+/// Whether commands are computed on a thread of their own, as the console's DSP is a coprocessor
+/// (`LEONIDA_DSP_ASYNC=1`; in diagnostics also an in-run A/B switch of that name). The title checks
+/// a command's completion one block (~21 ms) later; the sums take ~0.3 ms a block. Why (BTA 7 Dec):
+/// on the title's thread they cost the frame 0.7 ms (A/B, LEONIDA_EXP_DSP_OFF).
+fn asynchronous() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = leonida_gpu::switched("LEONIDA_DSP_ASYNC") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_ASYNC").is_some_and(|v| v == "1"))
+}
+
+/// One command for the DSP's thread: the input copied, the title's output buffer, and the
+/// ticket to complete.
+struct Job {
+    stream: usize,
+    input: Box<[f32]>,
+    output: usize,
+    gain: f32,
+    ticket: u32,
+}
+
+fn worker() -> &'static std::sync::mpsc::Sender<Job> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("leonida-dsp".into())
+            .spawn(move || {
+                let mut placed = false;
+                for job in rx {
+                    place("leonida-dsp", &mut placed);
+                    // SAFETY: the stream lives until its pending commands are done (`XDspDeactivate`
+                    // waits for them); the output buffer is the title's, one block, as submitted.
+                    let stream = unsafe { &*(job.stream as *const Stream) };
+                    let output = unsafe { std::slice::from_raw_parts_mut(job.output as *mut f32, job.input.len()) };
+                    if let Some(c) = stream.convolver.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        c.process(&job.input, output, job.gain);
+                    }
+                    complete(&stream.status, job.ticket);
+                    stream.pending.fetch_sub(1, Ordering::Release);
+                }
+            })
+            .expect("the audio DSP thread starts");
+        tx
+    })
+}
+
+/// Whether the audio coprocessors' threads run on the slow cores (`LEONIDA_AUDIO_SLOW_CORES=1`; in
+/// diagnostics also an in-run A/B switch of that name). Why (BTA 8 Dec): moved off the title's thread
+/// alone, the sums and decoding cost the frame as much as before (A/B: +0.2 ms each), so their cost
+/// is the load on the fast cores the title's threads share.
+fn slow_cores() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = leonida_gpu::switched("LEONIDA_AUDIO_SLOW_CORES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_AUDIO_SLOW_CORES").is_some_and(|v| v == "1"))
+}
+
+/// On an audio coprocessor's thread before each command: where it runs follows [`slow_cores`].
+pub(crate) fn place(what: &str, placed: &mut bool) {
+    let want = slow_cores();
+    if want != *placed {
+        #[cfg(windows)]
+        if want {
+            leonida_gpu::keep_on_slow_cores(what);
+        } else {
+            leonida_gpu::any_cores();
+        }
+        *placed = want;
+    }
+}
+
+/// The status block says the command of `ticket` is done.
+fn complete(status: &Status, ticket: u32) {
+    status.result.store(S_OK, Ordering::Release);
+    status.completed.store(ticket, Ordering::Release);
+}
+
+/// Until the DSP's thread has done this stream's commands.
+fn drain(stream: &Stream) {
+    while stream.pending.load(Ordering::Acquire) != 0 {
+        std::thread::yield_now();
+    }
 }
 
 /// One block of work.
@@ -202,12 +297,13 @@ pub extern "system" fn XDspActivate(
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
             reserved: 0,
-            result: S_OK,
+            result: std::sync::atomic::AtomicI32::new(S_OK),
         }),
-        convolver,
+        convolver: Mutex::new(convolver),
+        pending: AtomicU32::new(0),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -223,6 +319,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
+    drain(&stream);
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -240,25 +337,48 @@ pub extern "system" fn XDspSubmitCommand(
         return E_INVALIDARG;
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let (stream, command) = unsafe { (&*stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
-        };
-        convolver.process(input, output, command.gains[0] * gain());
-    } else if !command.output.is_null() {
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-    }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
+    // Diagnostics (BTA 7 Dec): `LEONIDA_EXP_DSP_OFF` as an in-run A/B switch: no sums, silent output while
+    // on: the most the convolutions can cost the frame.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let off = leonida_gpu::switched("LEONIDA_EXP_DSP_OFF") == Some(true);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let off = false;
+    let computed = !off && !command.output.is_null() && !command.input.is_null() && {
+        // (a stream's convolver is only ever set at activation)
+        stream.convolver.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    };
+    let next = stream.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
+    stream.status.submitted.store(next, Ordering::Release);
+    if computed && asynchronous() {
+        // SAFETY: the title's input buffer holds one block of the stream; copied, as the title may
+        // fill it again before the DSP's thread gets to it.
+        let input: Box<[f32]> = unsafe { std::slice::from_raw_parts(command.input, samples) }.into();
+        stream.pending.fetch_add(1, Ordering::AcqRel);
+        let job = Job { stream: stream as *const Stream as usize, input, output: command.output as usize, gain: command.gains[0] * gain(), ticket: next };
+        if worker().send(job).is_err() {
+            stream.pending.fetch_sub(1, Ordering::AcqRel);
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            complete(&stream.status, next);
+        }
+    } else {
+        // in order: whatever the DSP's thread still has of this stream first
+        drain(stream);
+        if computed {
+            // SAFETY: the title's input and output buffers each hold one block of the stream.
+            let (input, output) = unsafe {
+                (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
+            };
+            if let Some(c) = stream.convolver.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                c.process(input, output, command.gains[0] * gain());
+            }
+        } else if !command.output.is_null() {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
+        complete(&stream.status, next);
     }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
@@ -323,7 +443,7 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe { ((*status).completed.load(Ordering::Acquire), (*status).result.load(Ordering::Acquire)) };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -375,6 +495,9 @@ mod tests {
         let command = Command { gains: [1.0, 1.0], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        // (LEONIDA_DSP_ASYNC=1: the DSP's thread done, the ticket completed)
+        drain(unsafe { &*stream });
+        assert_eq!(unsafe { (*status).completed.load(Ordering::Acquire) }, ticket);
         for n in 2..0x400 {
             let want = input[n - 2] * 0.5 * gain();
             assert!((output[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", output[n]);

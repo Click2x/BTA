@@ -817,7 +817,16 @@ try {
         New-Item -ItemType Directory -Force $logs | Out-Null
         Get-ChildItem $logs -Filter 'play-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -ErrorAction SilentlyContinue
         Write-Host "log: $logs\play-$stamp.log"
-        Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait -RedirectStandardError "$logs\play-$stamp.log"
+        if ($env:BTA_NGFX) {
+            # BTA (2026-12-07): BTA_NGFX=<ngfx.exe> starts the game under Nsight Graphics' GPU Trace (the settings above
+            # are inherited); BTA_NGFX_OPTS holds the trace's own options (start, length, output folder).
+            $ngfxArgs = @('--activity', '"GPU Trace Profiler"', '--exe', "`"$leonida`"",
+                '--dir', "`"$root`"", '--args', "`"$($runArgs -join ' ' -replace '"', '\"')`"", '--no-timeout') + ($env:BTA_NGFX_OPTS -split ' ')
+            Write-Host "under Nsight: $env:BTA_NGFX $($ngfxArgs -join ' ')"
+            Start-Process -FilePath $env:BTA_NGFX -ArgumentList $ngfxArgs -NoNewWindow -Wait -RedirectStandardError "$logs\play-$stamp.log"
+        } else {
+            Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait -RedirectStandardError "$logs\play-$stamp.log"
+        }
     } else {
         Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait
     }

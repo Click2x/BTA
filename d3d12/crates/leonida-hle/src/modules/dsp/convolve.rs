@@ -73,6 +73,132 @@ impl Fft {
     }
 }
 
+/// Silent blocks skipped and the AVX2/FMA sum (`LEONIDA_DSP_SLOW=1`: the plain sum over every block, as before).
+fn fast() -> bool {
+    // diagnostics: also an in-run A/B switch (on = the old path)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(slow) = leonida_gpu::switched("LEONIDA_DSP_SLOW") {
+        return !slow;
+    }
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| std::env::var_os("LEONIDA_DSP_SLOW").is_none_or(|v| v != "1"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx2() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
+/// While alive: denormal results flushed to zero and denormal inputs read as zero (MXCSR FTZ|DAZ);
+/// the thread's MXCSR as it was on drop.
+pub(crate) struct Flush {
+    #[cfg(target_arch = "x86_64")]
+    was: u32,
+}
+
+impl Flush {
+    const FTZ_DAZ: u32 = 0x8040;
+
+    pub(crate) fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut was = 0u32;
+            // SAFETY: stmxcsr/ldmxcsr on this thread's own control register; only FTZ and DAZ change.
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut was, options(nostack, preserves_flags));
+                let now = was | Self::FTZ_DAZ;
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &now, options(nostack, preserves_flags));
+            }
+            Self { was }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self {}
+    }
+}
+
+impl Drop for Flush {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as in `new`: the register as it was.
+        unsafe {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &self.was, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// y += x * h, complex, per bin.
+#[inline(always)]
+fn mac(yr: &mut [f32; B], yi: &mut [f32; B], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    let (xr, xi, hr, hi) = (&xr[..B], &xi[..B], &hr[..B], &hi[..B]);
+    for bin in 0..B {
+        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+    }
+}
+
+/// [`mac`] with fused multiply-adds, eight bins at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_avx2(yr: &mut [f32; B], yi: &mut [f32; B], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    use std::arch::x86_64::*;
+    let (xr, xi, hr, hi) = (&xr[..B], &xi[..B], &hr[..B], &hi[..B]);
+    for i in (0..B).step_by(8) {
+        // SAFETY: i + 8 <= B for every slice (all B long).
+        unsafe {
+            let (a, b) = (_mm256_loadu_ps(xr.as_ptr().add(i)), _mm256_loadu_ps(xi.as_ptr().add(i)));
+            let (c, d) = (_mm256_loadu_ps(hr.as_ptr().add(i)), _mm256_loadu_ps(hi.as_ptr().add(i)));
+            let mut r = _mm256_loadu_ps(yr.as_ptr().add(i));
+            let mut m = _mm256_loadu_ps(yi.as_ptr().add(i));
+            r = _mm256_fmadd_ps(a, c, r);
+            r = _mm256_fnmadd_ps(b, d, r);
+            m = _mm256_fmadd_ps(a, d, m);
+            m = _mm256_fmadd_ps(b, c, m);
+            _mm256_storeu_ps(yr.as_mut_ptr().add(i), r);
+            _mm256_storeu_ps(yi.as_mut_ptr().add(i), m);
+        }
+    }
+}
+
+/// What the sums cost, logged every 10 seconds (BTA 7 Dec): blocks, response windows in all and
+/// those summed (the others' input was silent), and the time in the sums.
+mod stats {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    struct S {
+        since: Option<Instant>,
+        blocks: u64,
+        parts: u64,
+        done: u64,
+        longest: usize,
+        time: Duration,
+    }
+    static S: Mutex<S> = Mutex::new(S { since: None, blocks: 0, parts: 0, done: 0, longest: 0, time: Duration::ZERO });
+    pub(super) fn note(parts: usize, done: usize, took: Duration) {
+        let mut s = S.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let since = *s.since.get_or_insert(now);
+        s.blocks += 1;
+        s.parts += parts as u64;
+        s.done += done as u64;
+        s.longest = s.longest.max(parts);
+        s.time += took;
+        let secs = (now - since).as_secs_f64();
+        if secs >= 10.0 {
+            tracing::info!(
+                "audio DSP convolutions: {:.0} blocks/s, {:.0} windows a block ({} at most), {:.0}% summed (the rest silent), \
+                 {:.1} ms/s in the sums",
+                s.blocks as f64 / secs,
+                s.parts as f64 / s.blocks as f64,
+                s.longest,
+                100.0 * s.done as f64 / s.parts.max(1) as f64,
+                s.time.as_secs_f64() * 1e3 / secs
+            );
+            *s = S { since: Some(now), blocks: 0, parts: 0, done: 0, longest: 0, time: Duration::ZERO };
+        }
+    }
+}
+
 /// One mono convolution stream's state.
 pub(super) struct Convolver {
     /// The response's windows: `parts` blocks of 1024 bins, split re/im.
@@ -83,6 +209,8 @@ pub(super) struct Convolver {
     x_re: Vec<f32>,
     x_im: Vec<f32>,
     head: usize,
+    /// Per ring slot: its input block was silent (its spectrum is zeros).
+    silent: Vec<bool>,
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
     quiet: usize,
@@ -120,6 +248,7 @@ impl Convolver {
             parts,
             x_re: vec![0f32; parts * B],
             x_im: vec![0f32; parts * B],
+            silent: vec![true; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -127,6 +256,14 @@ impl Convolver {
 
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
+        // BTA 7 Dec: reverb tails make denormal products, 50-100x slower on this CPU; the game ran
+        // these sums at ~3.7 us a window against ~0.2 us. Flushed to zero for the block only (the
+        // title thread's own MXCSR comes back after); values under 1e-38 are not audible.
+        let _flush = fast().then(Flush::new);
+        self.block(input, output, gain);
+    }
+
+    fn block(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
@@ -135,6 +272,7 @@ impl Convolver {
             self.x_re[slot..slot + B].fill(0.0);
             self.x_im[slot..slot + B].fill(0.0);
             if self.quiet >= self.parts {
+                self.silent[self.head] = true;
                 output.fill(0.0);
                 return;
             }
@@ -148,19 +286,33 @@ impl Convolver {
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
         }
-        // sum over k of X[t-k] * H[k]
+        self.silent[self.head] = silent;
+        // sum over k of X[t-k] * H[k]; a silent input block's spectrum is all zeros and adds nothing
+        // (BTA 7 Dec: the trace showed this sum at ~18% of the title's busiest thread).
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
+        let fast = fast();
+        let started = std::time::Instant::now();
+        let mut done = 0;
         for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
+            let slot = (self.head + self.parts - k) % self.parts;
+            if fast && self.silent[slot] {
+                continue;
+            }
+            done += 1;
+            let (x, h) = (slot * B, k * B);
             let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
             let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+            let (yr, yi) = ((&mut yr[..B]).try_into().unwrap(), (&mut yi[..B]).try_into().unwrap());
+            #[cfg(target_arch = "x86_64")]
+            if fast && avx2() {
+                // SAFETY: the CPU has AVX2 and FMA (checked).
+                unsafe { mac_avx2(yr, yi, xr, xi, hr, hi) };
+                continue;
             }
+            mac(yr, yi, xr, xi, hr, hi);
         }
+        stats::note(self.parts, done, started.elapsed());
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
         for bin in 1..B {
             yr[N - bin] = yr[bin];
@@ -209,7 +361,9 @@ mod tests {
     fn matches_a_direct_convolution_across_blocks() {
         let ir: Vec<f32> = (0..2500).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp()).collect();
         let mut c = Convolver::new(&layout(&ir)).unwrap();
-        let input: Vec<f32> = (0..B * 5).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
+        // block 2 silent: its slot is skipped in the sum
+        let input: Vec<f32> =
+            (0..B * 5).map(|i| if i / B == 2 { 0.0 } else { ((i * 13 % 29) as f32 - 14.0) / 20.0 }).collect();
         let mut got = vec![0f32; B * 5];
         for (i, o) in input.chunks(B).zip(got.chunks_mut(B)) {
             c.process(i, o, 1.0);
@@ -218,6 +372,70 @@ mod tests {
             let want: f32 = (0..=n).filter(|&m| n - m < ir.len()).map(|m| input[m] * ir[n - m]).sum();
             assert!((got[n] - want).abs() < 2e-3, "sample {n}: {} vs {want}", got[n]);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx2_sum_matches_the_plain_one() {
+        if !avx2() {
+            return;
+        }
+        let v = |s: usize| -> Vec<f32> { (0..B).map(|i| (((i * s) % 97) as f32 - 48.0) / 50.0).collect() };
+        let (xr, xi, hr, hi) = (v(3), v(7), v(11), v(13));
+        let (mut ar, mut ai, mut br, mut bi) = ([0.5f32; B], [0.25f32; B], [0.5f32; B], [0.25f32; B]);
+        mac(&mut ar, &mut ai, &xr, &xi, &hr, &hi);
+        // SAFETY: checked above.
+        unsafe { mac_avx2(&mut br, &mut bi, &xr, &xi, &hr, &hi) };
+        for n in 0..B {
+            assert!((ar[n] - br[n]).abs() < 1e-5 && (ai[n] - bi[n]).abs() < 1e-5, "bin {n}");
+        }
+    }
+
+    /// `cargo test -p leonida-hle --release convolver_speed -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn convolver_speed() {
+        let parts: usize = std::env::var("PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        let tiny: f32 = std::env::var("TINY").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let v = |s: usize| -> Vec<f32> { (0..parts * B).map(|i| (((i * s) % 97) as f32 - 48.0) / 50.0 * tiny).collect() };
+        let (xr, xi, hr, hi) = (v(3), v(7), v(11), v(13));
+        let (mut yr, mut yi) = ([0f32; B], [0f32; B]);
+        for (label, avx, flush) in [("plain", false, false), ("avx2", true, false), ("avx2+flush", true, true)] {
+            let _flush = flush.then(Flush::new);
+            let t = std::time::Instant::now();
+            for _ in 0..200 {
+                for k in 0..parts {
+                    let s = k * B..(k + 1) * B;
+                    if avx {
+                        // SAFETY: the test machine has AVX2 (BTA dev PC).
+                        unsafe { mac_avx2(&mut yr, &mut yi, &xr[s.clone()], &xi[s.clone()], &hr[s.clone()], &hi[s]) };
+                    } else {
+                        mac(&mut yr, &mut yi, &xr[s.clone()], &xi[s.clone()], &hr[s.clone()], &hi[s]);
+                    }
+                }
+            }
+            println!("{label}: {:.1} us a block of {parts} parts", t.elapsed().as_secs_f64() * 1e6 / 200.0);
+            std::hint::black_box((&yr, &yi));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_flush_is_undone() {
+        let read = || {
+            let mut v = 0u32;
+            // SAFETY: reads this thread's MXCSR.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
+            v
+        };
+        let before = read();
+        {
+            let _f = Flush::new();
+            assert_eq!(read() & Flush::FTZ_DAZ, Flush::FTZ_DAZ);
+            assert_eq!(std::hint::black_box(1e-20f32) * std::hint::black_box(1e-20f32), 0.0);
+        }
+        assert_eq!(read(), before);
     }
 
     #[test]

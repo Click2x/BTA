@@ -425,11 +425,40 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// BTA (2026-12-07): the title's "above normal" and "highest" job threads held at the cap
+/// (`LEONIDA_TITLE_PRIORITY_MAX=<n>`, unset: as asked); time critical (audio) kept. They spin while
+/// they wait, and at "highest" their `Sleep(0)` never gives a processor to our list translators at
+/// normal. The idea is upstream Darner's and JustNowaa/JustCity's (GPL-3.0-or-later, as this):
+/// 44.7 -> 40.8 ms on an RTX 5070 with a Ryzen 5 7500X3D; 28.1-28.7 -> 29.4-29.7 fps on an i5-13500H.
+fn capped(priority: i32) -> i32 {
+    const HIGHEST: i32 = 2;
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        let max = std::env::var("LEONIDA_TITLE_PRIORITY_MAX").ok().and_then(|v| v.trim().parse::<i32>().ok());
+        if let Some(max) = max {
+            tracing::info!(max, "the title's threads above this priority are held at it, time critical kept (LEONIDA_TITLE_PRIORITY_MAX)");
+        }
+        max
+    });
+    match max {
+        Some(max) if priority > max && priority <= HIGHEST => {
+            static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 {
+                tracing::info!(asked = priority, held_at = max, "a title thread's priority is held (LEONIDA_TITLE_PRIORITY_MAX)");
+            }
+            max
+        }
+        _ => priority,
+    }
+}
+
+/// [`title_priority`], then [`capped`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("LEONIDA_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = capped(priority);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }

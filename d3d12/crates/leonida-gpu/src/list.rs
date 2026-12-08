@@ -1977,8 +1977,35 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
+/// Diagnostics (`LEONIDA_BARRIER_COUNT=1`): a piece of work by the type of the title's list it is recorded in.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_kind(this: This, what: usize) {
+    if !this.is_null() {
+        // SAFETY: one of our lists.
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        crate::host::barriers::by_kind(what, kind);
+    }
+}
+
+/// Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_SKIP_COMPUTE_QUEUE`, diagnostics): the dispatches of the
+/// title's compute-queue lists are left out, so the picture is wrong while it is on. The most a second queue
+/// running them beside the drawing could save (BTA, 2026-12-07).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skip_compute_queue(this: This) -> bool {
+    // SAFETY: one of our lists.
+    !this.is_null()
+        && unsafe { (*this.cast::<List>()).kind } == 2
+        && crate::ab::pick("LEONIDA_EXP_SKIP_COMPUTE_QUEUE") == Some(true)
+}
+
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    note_kind(this, crate::host::barriers::DISPATCH);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if skip_compute_queue(this) {
+        return;
+    }
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
@@ -2345,18 +2372,28 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        super::note_kind(this, crate::host::barriers::DRAW);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        super::note_kind(this, crate::host::barriers::DISPATCH);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if super::skip_compute_queue(this) {
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        super::note_kind(this, crate::host::barriers::DRAW);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
@@ -2374,6 +2411,8 @@ mod state {
         _payload: u64,
     ) {
         super::count_draw();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        super::note_kind(this, crate::host::barriers::DRAW);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
@@ -2390,6 +2429,8 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        super::note_kind(this, crate::host::barriers::DRAW);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2455,6 +2496,12 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    note_kind(this, crate::host::barriers::INDIRECT);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if skip_compute_queue(this) {
+        return;
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };

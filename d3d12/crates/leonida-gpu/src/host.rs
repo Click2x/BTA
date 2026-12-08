@@ -5314,6 +5314,8 @@ fn constants_line(frames: f64) {
 fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     stalls::report(frames);
+    #[cfg(feature = "diagnostics")]
+    barriers::report(frames);
     if !late() {
         return;
     }
@@ -5487,6 +5489,8 @@ mod send;
 pub(crate) mod fed;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stalls;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod barriers;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
 #[cfg(feature = "diagnostics")]

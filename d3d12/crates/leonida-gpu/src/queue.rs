@@ -898,6 +898,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
+    if !this.is_null() {
+        for _ in 0..count {
+            crate::host::barriers::by_kind(crate::host::barriers::SUBMITTED, queue(this).kind);
+        }
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Leonida: with frame generation, a frame's first submission to a direct queue ends its
     // simulation for Reflex (`LEONIDA_FG_MARKERS`).

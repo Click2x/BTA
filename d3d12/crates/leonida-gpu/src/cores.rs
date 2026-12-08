@@ -69,6 +69,34 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// BTA 8 Dec: runs the calling thread on the slow cores only, where the processor has two kinds (none:
+/// nothing changes). For work no frame waits for that would otherwise share a fast core with the
+/// title's threads: the audio coprocessors' threads (their sums and decoding cost the frame 0.55 and
+/// 1.2 ms by load alone). Returns whether it was asked.
+pub fn keep_on_slow_cores(what: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let slow = SLOW.get_or_init(|| {
+        let sets = cpu_sets();
+        let fast = fast_of(&sets);
+        if fast.is_empty() { Vec::new() } else { sets.iter().map(|s| s.0).filter(|id| !fast.contains(id)).collect() }
+    });
+    if slow.is_empty() {
+        return false;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), slow.as_ptr(), slow.len() as u32) };
+    tracing::info!(what, slow = slow.len(), ok = ok != 0, "the thread is kept on the slow cores");
+    ok != 0
+}
+
+/// Undoes [`keep_on_slow_cores`]: any core.
+pub fn any_cores() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    // SAFETY: our own thread; no sets = no preference.
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0) };
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     if stage() < from {

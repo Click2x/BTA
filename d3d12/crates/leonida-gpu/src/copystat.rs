@@ -1257,6 +1257,7 @@ pub(crate) fn log(frames: f64) {
         c[C::FedMoves as usize],
         c[C::FedMoveUs as usize] / 1e3,
     );
+    crate::host::fed::timing::report(frames);
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

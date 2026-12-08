@@ -136,6 +136,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use cores::{any_cores, keep_on_slow_cores};
 
 /// Whether `switch` is on now, if it is one of those `LEONIDA_AB` turns on and
 /// off while the title runs (`ab`).

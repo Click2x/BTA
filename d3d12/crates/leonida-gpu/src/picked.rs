@@ -69,9 +69,9 @@ pub(crate) fn on() -> bool {
 fn stage() -> u8 {
     #[cfg(feature = "diagnostics")]
     {
-        static BIT: OnceLock<Option<u32>> = OnceLock::new();
-        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("LEONIDA_PICKED_WRITES")) {
-            return u8::from(crate::ab::on(bit));
+        // (Asked each time: a set read from LEONIDA_AB_FILE may number its switches anew.)
+        if let Some(on) = crate::ab::pick("LEONIDA_PICKED_WRITES") {
+            return u8::from(on);
         }
     }
     static STAGE: OnceLock<u8> = OnceLock::new();

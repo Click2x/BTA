@@ -701,6 +701,20 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                // Timing experiment (BTA 2026-12-07; `LEONIDA_AB` switch `LEONIDA_EXP_SUBMIT_DELAY`, diagnostics):
+                // the line's thread spins `LEONIDA_EXP_SUBMIT_DELAY_US` (2000) once a frame. A frame that grows by
+                // about as much says this thread is the frame's critical path; one that does not, that it is not.
+                #[cfg(feature = "diagnostics")]
+                if crate::ab::pick("LEONIDA_EXP_SUBMIT_DELAY") == Some(true) {
+                    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    let us = *US.get_or_init(|| {
+                        std::env::var("LEONIDA_EXP_SUBMIT_DELAY_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)
+                    });
+                    let until = Instant::now() + Duration::from_micros(us);
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                }
                 // A frame none of whose submissions came behind the list
                 // ahead of it: that goes now, so that what it uploads is there
                 // for the next; and the next frame's is recorded from here on.

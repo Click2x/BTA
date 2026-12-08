@@ -21,9 +21,55 @@ fn parse(text: &str) -> Option<Asked> {
     (!switches.is_empty() && switches.len() <= 8).then_some(Asked { seconds, switches })
 }
 
+/// BTA (2026-12-07): `LEONIDA_AB_FILE=<path>`: the same text as `LEONIDA_AB`, read from that
+/// file and read again (at a present, once a second) whenever it changes, so that one run of the
+/// title measures one experiment after another without a new start. A new set starts its phases
+/// from 0 with every switch off; the phase lines name the set (`set <k>`). An empty or unreadable
+/// file: no switches change. Switches read once at the start do not follow; those asked through
+/// [`pick`] each time do.
+static CURRENT: std::sync::atomic::AtomicPtr<Asked> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// The number of the set read from the file (0: from `LEONIDA_AB`, or none yet).
+static SET: AtomicU32 = AtomicU32::new(0);
+
+fn file() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("LEONIDA_AB_FILE").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+}
+
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
+    let current = CURRENT.load(std::sync::atomic::Ordering::Acquire);
+    if !current.is_null() {
+        // SAFETY: sets read from the file are leaked, never freed.
+        return Some(unsafe { &*current });
+    }
     ASKED.get_or_init(|| parse(&std::env::var("LEONIDA_AB").ok()?)).as_ref()
+}
+
+/// With [`file`]: whether its text changed into another set, now taken (once a second at most).
+fn reread(now: std::time::Instant) -> bool {
+    static LAST: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+    let Some(path) = file() else { return false };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(at, _)| (now - *at).as_secs_f64() < 1.0) {
+        return false;
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default().trim().to_string();
+    let changed = last.as_ref().is_none_or(|(_, was)| *was != text);
+    *last = Some((now, text.clone()));
+    if !changed {
+        return false;
+    }
+    let Some(new) = parse(&text) else {
+        if !text.is_empty() {
+            tracing::warn!(text, "LEONIDA_AB_FILE: not a set of switches (<seconds>,<switch>[,..]); nothing changes");
+        }
+        return false;
+    };
+    let set = SET.fetch_add(1, Relaxed) + 1;
+    tracing::info!(set, text, "A/B set {set} from LEONIDA_AB_FILE: phases start again, every switch off");
+    CURRENT.store(Box::into_raw(Box::new(new)), std::sync::atomic::Ordering::Release);
+    true
 }
 
 /// The switches that are on now, a bit each.
@@ -110,10 +156,25 @@ pub(crate) fn shown() {
 /// phase begins, before any switch changes, with what `switch` is and what it
 /// will be.
 pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    let now = std::time::Instant::now();
+    if file().is_some() {
+        let (old, old_bits) = (asked(), BITS.load(Relaxed));
+        if reread(now) {
+            // The old set's switches that are on go off; the new set begins at its phase 0.
+            if let Some(old) = old {
+                for (n, switch) in old.switches.iter().enumerate() {
+                    if old_bits >> n & 1 != 0 {
+                        change(switch, true, false);
+                    }
+                }
+            }
+            BITS.store(0, Relaxed);
+            *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
     let Some(asked) = asked() else {
         return;
     };
-    let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
     let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
     let p = phase.get_or_insert_with(|| Phase {
@@ -158,13 +219,14 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     tracing::info!(
         "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
          title presents jitter {title_jitter:.1} ms spread {title_spread:.1}; host presents {} mean {shown_mean:.1} ms jitter {shown_jitter:.1} spread {shown_spread:.1}; \
-         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}",
+         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}; set {}",
         p.number,
         on.join(" "),
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64,
         p.shown.len(),
-        (mean - idle).max(0.0)
+        (mean - idle).max(0.0),
+        SET.load(Relaxed)
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
