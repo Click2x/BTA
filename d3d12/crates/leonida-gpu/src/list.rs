@@ -443,6 +443,8 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        #[cfg(feature = "diagnostics")]
+        host.first_use(crate::draw::CUT_MARK);
     }
 }
 

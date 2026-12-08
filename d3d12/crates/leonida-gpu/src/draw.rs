@@ -944,7 +944,12 @@ static GPU_RANGES: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>
 /// range some shader was ever declared to write ([`GPU_RANGES`]); neither (a CPU clamp could take
 /// them); batches opened by such a record; batches holding only such records when they ended.
 #[cfg(feature = "diagnostics")]
-static CPU_SIDE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Diagnostics: the key a host list made at a cut (`crate::list::cut`) is marked with
+/// ([`HostList::first_use`]), so batches opened first in a cut part are told apart ([`CPU_SIDE`] 6).
+#[cfg(feature = "diagnostics")]
+pub(crate) const CUT_MARK: usize = usize::MAX - 0x5c1;
 
 /// Diagnostics: shaders may write `[address, address + len)` of title memory ([`GPU_RANGES`]).
 #[cfg(feature = "diagnostics")]
@@ -974,13 +979,13 @@ pub(crate) fn batch_why_line(frames: f64) {
     if !batch_why() {
         return;
     }
-    let [all, list, ever, neither, opened_cpu, batches_cpu] =
-        [0, 1, 2, 3, 4, 5].map(|i: usize| CPU_SIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [all, list, ever, neither, opened_cpu, batches_cpu, cut_firsts] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i: usize| CPU_SIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len());
     tracing::info!(
         "clamp records per frame: {all:.0}; written by the list's shaders so far {list:.0}, in a range ever declared GPU-written \
          {ever:.0}, neither {neither:.0} ({ranges} ranges known); batches opened by a neither record {opened_cpu:.0}, batches of \
-         neither records only {batches_cpu:.0}"
+         neither records only {batches_cpu:.0}; first batches of a host list made at a cut {cut_firsts:.0}"
     );
     let [opened, stored, undeclared, copied, written, full, read, unread] =
         [0, 1, 2, 3, 4, 5, 6, 7].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -6267,6 +6272,10 @@ impl State {
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            if batch_why() && list.used(CUT_MARK) {
+                CPU_SIDE[6].fetch_add(1, Ordering::Relaxed);
+            }
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
