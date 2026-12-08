@@ -946,6 +946,17 @@ static GPU_RANGES: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>
 #[cfg(feature = "diagnostics")]
 static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// `LEONIDA_EXP_TRUST_ARGS` ([`State::execute_indirect`]): executions that read the title's record unclamped;
+/// of them, those after a write of the list's shaders (a wait and a transition); a host list's first (a wait).
+#[cfg(feature = "diagnostics")]
+static TRUSTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Where `arguments` is in the host copy `args`.
+#[cfg(feature = "diagnostics")]
+fn offset_of_trusted(args: &crate::shadow::Shadow, arguments: u64) -> u64 {
+    args.offset(arguments)
+}
+
 /// Diagnostics: the key a host list made at a cut (`crate::list::cut`) is marked with
 /// ([`HostList::first_use`]), so batches opened first in a cut part are told apart ([`CPU_SIDE`] 6).
 #[cfg(feature = "diagnostics")]
@@ -976,6 +987,12 @@ fn gpu_ever(address: u64, len: u64) -> bool {
 /// programs behind the records declared written ([`BATCH_PAIRS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_why_line(frames: f64) {
+    let [trusted, transitioned, firsts] = [0, 1, 2].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if trusted > 0.0 {
+        tracing::info!(
+            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0};              after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}"
+        );
+    }
     if !batch_why() {
         return;
     }
@@ -6540,8 +6557,54 @@ impl State {
             self.batch = None;
             self.window = None;
         }
+        // BTA (2026-12-08) experiment `LEONIDA_EXP_TRUST_ARGS` (in-run switch, the owner's go of 8 Dec): single records
+        // without a count are not clamped; the execution reads the title's own record from its host copy. Shaders of
+        // this list that wrote the record since the last such read are waited for, and the copy moved to
+        // INDIRECT_ARGUMENT (the title's own transition, once per culling pass); a host list's first such read waits
+        // for every earlier write alone (cheap). shortcut: the copy is never moved back for the next writer (legal
+        // states are not kept; NVIDIA flushes at the next transition), and garbage records are not bounded: a hang risk.
+        #[cfg(feature = "diagnostics")]
+        let trusted = if !alone
+            && batches() == 4
+            && max == 1
+            && count.is_none()
+            && pack_k == 0
+            && crate::ab::pick("LEONIDA_EXP_TRUST_ARGS") == Some(true)
+        {
+            const TRUST_USE: usize = usize::MAX - 0x5c2;
+            args.refresh(list, arguments, len);
+            self.batch = None;
+            self.window = None;
+            let first = list.first_use(TRUST_USE);
+            let written = list.shaders_wrote_since(arguments, len);
+            TRUSTED[0].fetch_add(1, Ordering::Relaxed);
+            if written {
+                TRUSTED[1].fetch_add(1, Ordering::Relaxed);
+                let barriers = [
+                    crate::indirect::uav_barrier(),
+                    crate::host::transition(
+                        &args.buffer,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    ),
+                ];
+                // SAFETY: an open list; a live buffer the list keeps.
+                unsafe { list.list.ResourceBarrier(&barriers) };
+                list.batch_opened();
+            } else if first {
+                TRUSTED[2].fetch_add(1, Ordering::Relaxed);
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+                list.batch_opened();
+            }
+            Some((args.buffer.clone(), offset_of_trusted(&args, arguments)))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let trusted: Option<(ID3D12Resource, u64)> = None;
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
+        let batch = if trusted.is_none() && !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind, pack_k, len)
         } else {
@@ -6574,7 +6637,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
-        let (bounded, at) = match batch.or(hit) {
+        let (bounded, at) = match trusted.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
