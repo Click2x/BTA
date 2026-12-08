@@ -17,30 +17,64 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{Clamp, uav_barrier};
 use crate::host::transition;
 
-/// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
+/// The jobs of one pass (its room; [`jobs_cap`] says how many are used).
+pub(crate) const JOBS: u32 = 1024;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
-/// The source buffers a pass can read.
-pub(crate) const SOURCES: usize = 4;
+/// The source buffers a pass can read (its room; [`sources_cap`] says how many are used).
+pub(crate) const SOURCES: usize = 16;
+
+/// BTA (2026-12-08): batches ended for a full table or a fifth argument buffer (all of them: another buffer), 44 of 146 a frame on the
+/// balcony (LEONIDA_BATCH_WHY), and each batch's clamp costs ~30 us of frame (the argument barrier after it,
+/// notrans4-1208). `LEONIDA_BATCH_WIDE` (in-run switch, diagnostics): 16 sources and 1,024 jobs; otherwise 4
+/// and 256, as before.
+fn wide() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_BATCH_WIDE") {
+        return on;
+    }
+    crate::switch::on("LEONIDA_BATCH_WIDE")
+}
+
+/// The source buffers a new pass takes.
+pub(crate) fn sources_cap() -> usize {
+    if wide() { SOURCES } else { 4 }
+}
+
+/// The jobs a new pass takes.
+pub(crate) fn jobs_cap() -> u32 {
+    if wide() { JOBS } else { 256 }
+}
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), SRV(t12), SRV(t13), SRV(t14), SRV(t15), SRV(t16), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+ByteAddressBuffer src8 : register(t8);
+ByteAddressBuffer src9 : register(t9);
+ByteAddressBuffer src10 : register(t10);
+ByteAddressBuffer src11 : register(t11);
+ByteAddressBuffer src12 : register(t12);
+ByteAddressBuffer src13 : register(t13);
+ByteAddressBuffer src14 : register(t14);
+ByteAddressBuffer src15 : register(t15);
 // The count, the timing experiments' bits (`experiments`: 1 mesh records run empty, 2 draw records,
-// 4 dispatch records), 8 bytes of nothing, then per job: source (bits 0-1), kind
+// 4 dispatch records), 8 bytes of nothing, then per job: source (bits 0-3), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; for a
 // dispatch, the console groups a host group runs of a packed program (0: one).
-ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer jobs : register(t16);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
@@ -50,10 +84,24 @@ groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
-    if (source == 0) return src0.Load(at);
-    if (source == 1) return src1.Load(at);
-    if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+    switch (source) {
+    case 0: return src0.Load(at);
+    case 1: return src1.Load(at);
+    case 2: return src2.Load(at);
+    case 3: return src3.Load(at);
+    case 4: return src4.Load(at);
+    case 5: return src5.Load(at);
+    case 6: return src6.Load(at);
+    case 7: return src7.Load(at);
+    case 8: return src8.Load(at);
+    case 9: return src9.Load(at);
+    case 10: return src10.Load(at);
+    case 11: return src11.Load(at);
+    case 12: return src12.Load(at);
+    case 13: return src13.Load(at);
+    case 14: return src14.Load(at);
+    default: return src15.Load(at);
+    }
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -79,7 +127,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+            record[w] = load(job.x & 15, job.y + w * 4);
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
@@ -258,6 +306,8 @@ pub(crate) struct Table {
     /// The job of a record (source, offset, kind, the console groups to a host group of a packed
     /// program, 0: none).
     known: std::collections::HashMap<(u32, u32, u32, u32), u32>,
+    /// The jobs it takes ([`jobs_cap`] when it was made).
+    cap: u32,
 }
 
 impl Table {
@@ -273,7 +323,12 @@ impl Table {
             at.cast::<u32>().write_volatile(0);
             at.cast::<u32>().add(1).write_volatile(experiments());
         }
-        Table { at: at as usize, base, sources, ..Table::default() }
+        Table { at: at as usize, base, sources, cap: jobs_cap(), ..Table::default() }
+    }
+
+    /// Whether the pass reads the host copy `id`.
+    pub(crate) fn reads(&self, id: u64) -> bool {
+        self.sources.contains(&id)
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -305,7 +360,7 @@ impl Table {
             return Some(place(i));
         }
         let i = self.times.len() as u32;
-        if i == JOBS {
+        if i >= self.cap {
             return None;
         }
         self.times.push(1);
@@ -370,11 +425,33 @@ pub(super) fn record(
             },
         })),
     }
-    first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    // BTA (2026-12-08) experiment `LEONIDA_EXP_ENHANCED_ARG` (in-run switch): the scratch buffer's two state changes
+    // as enhanced buffer barriers (compute writes made visible to the indirect-argument read only), not legacy
+    // transitions; a legacy UAV -> INDIRECT_ARGUMENT here cost ~30 us of frame each (notrans4-1208).
+    #[cfg(feature = "diagnostics")]
+    let enhanced = crate::ab::pick("LEONIDA_EXP_ENHANCED_ARG") == Some(true) && enhanced_list(l).is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let enhanced = false;
+    if !enhanced {
+        first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&first);
+        if !first.is_empty() {
+            l.ResourceBarrier(&first);
+        }
+        if enhanced && let Some(l7) = enhanced_list(l) {
+            let read_before = before != D3D12_RESOURCE_STATE_COMMON;
+            buffer_barrier(
+                &l7,
+                dst,
+                if read_before { D3D12_BARRIER_SYNC_EXECUTE_INDIRECT } else { D3D12_BARRIER_SYNC_NONE },
+                if read_before { D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT } else { D3D12_BARRIER_ACCESS_NO_ACCESS },
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -386,6 +463,69 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        if enhanced && let Some(l7) = enhanced_list(l) {
+            buffer_barrier(
+                &l7,
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            );
+        } else {
+            l.ResourceBarrier(&[after]);
+        }
+    }
+}
+
+/// The list as one that takes enhanced barriers, if the device has them.
+fn enhanced_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
+    use windows::core::Interface;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    });
+    if on { l.cast().ok() } else { None }
+}
+
+/// One enhanced barrier on the whole of buffer `b`.
+///
+/// # Safety
+/// An open list; a live buffer.
+unsafe fn buffer_barrier(
+    l: &ID3D12GraphicsCommandList7,
+    b: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_after: D3D12_BARRIER_ACCESS,
+) {
+    let barrier = [D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(b) },
+        Offset: 0,
+        Size: u64::MAX,
+    }];
+    // SAFETY: the caller's.
+    unsafe {
+        l.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barrier.as_ptr() },
+        }]);
     }
 }

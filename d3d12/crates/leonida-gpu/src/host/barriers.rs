@@ -18,6 +18,25 @@ type Barrier = unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const D3D
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
+/// Transitions by (state before, state after, of a buffer) since the last report.
+static PAIRS: Mutex<Option<HashMap<(i32, i32, bool), u64>>> = Mutex::new(None);
+
+/// A resource state as short names of its bits.
+fn state_name(s: i32) -> String {
+    const NAMES: [(i32, &str); 18] = [
+        (0x1, "VCB"), (0x2, "IDX"), (0x4, "RT"), (0x8, "UAV"), (0x10, "DSW"), (0x20, "DSR"), (0x40, "NPS"),
+        (0x80, "PS"), (0x100, "SO"), (0x200, "ARG"), (0x400, "CPYD"), (0x800, "CPYS"), (0x1000, "RSD"),
+        (0x2000, "RSS"), (0x400000, "RTAS"), (0x1000000, "SRI"), (0x10000, "VDR"), (0x20000, "VDW"),
+    ];
+    if s == 0 {
+        return "COMMON".into();
+    }
+    let parts: Vec<&str> = NAMES.iter().filter(|(b, _)| s & b != 0).map(|(_, n)| *n).collect();
+    if parts.is_empty() { format!("{s:#x}") } else { parts.join("+") }
+}
+
+/// Transitions left out by `LEONIDA_EXP_NO_TRANSITIONS` since the last report.
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default, Clone, Copy)]
 struct Tally {
@@ -56,7 +75,14 @@ unsafe extern "system" fn counted(this: *mut core::ffi::c_void, n: u32, barriers
         // SAFETY: the caller's array of `n` barriers.
         for b in unsafe { std::slice::from_raw_parts(barriers, n as usize) } {
             match b.Type {
-                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => t.transitions += 1,
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    t.transitions += 1;
+                    // SAFETY: a transition's union member; the resource is alive while the call lasts.
+                    let tr = unsafe { &b.Anonymous.Transition };
+                    let buffer = tr.pResource.as_ref().is_some_and(|r| unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                    let mut pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+                    *pairs.get_or_insert_with(HashMap::new).entry((tr.StateBefore.0, tr.StateAfter.0, buffer)).or_default() += 1;
+                }
                 D3D12_RESOURCE_BARRIER_TYPE_ALIASING => t.aliasing += 1,
                 _ => {
                     // SAFETY: a UAV barrier's union member.
@@ -69,6 +95,54 @@ unsafe extern "system" fn counted(this: *mut core::ffi::c_void, n: u32, barriers
         map.get_or_insert_with(HashMap::new).entry(key).or_default().add(&t);
     }
     let original = ORIGINAL.load(Relaxed);
+    // BTA (2026-12-08), upper-bound experiment: while the in-run switch `LEONIDA_EXP_NO_TRANSITIONS` is on, every
+    // state transition is left out before the driver sees it (aliasing and UAV barriers go on). Our own state
+    // tracking is unchanged; only the card does not get them. The picture may be wrong meanwhile.
+    // `_BUF` / `_TEX`: only those of buffers / of textures (8 Dec, to split the -6 ms).
+    let every = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS") == Some(true);
+    let bufs = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_BUF") == Some(true);
+    let texs = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_TEX") == Some(true);
+    // `_ARG`: those into or out of the indirect-argument state; `_BUFREST`: the other buffers' ones.
+    let args = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_ARG") == Some(true);
+    let rest = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_BUFREST") == Some(true);
+    // `_ARGIN`: only those into the argument state (after a clamp); `_ARGOUT`: only those out of it (a scratch
+    // buffer made writable again for the next batch's clamp, or common at the list's end).
+    let arg_in = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_ARGIN") == Some(true);
+    let arg_out = crate::ab::pick("LEONIDA_EXP_NO_TRANSITIONS_ARGOUT") == Some(true);
+    if n > 0 && !barriers.is_null() && (every || bufs || texs || args || rest || arg_in || arg_out) {
+        // SAFETY: the caller's array of `n` barriers.
+        let all = unsafe { std::slice::from_raw_parts(barriers, n as usize) };
+        let left_out = |b: &D3D12_RESOURCE_BARRIER| {
+            if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                return false;
+            }
+            if every {
+                return true;
+            }
+            // SAFETY: a transition's union member; the resource is alive while the call lasts.
+            let tr = unsafe { &b.Anonymous.Transition };
+            let arg = (tr.StateBefore.0 | tr.StateAfter.0) & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 != 0;
+            if arg && args {
+                return true;
+            }
+            const ARG: i32 = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0;
+            if (arg_in && tr.StateAfter.0 & ARG != 0) || (arg_out && tr.StateBefore.0 & ARG != 0) {
+                return true;
+            }
+            let buffer = tr.pResource.as_ref().is_some_and(|r| unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+            if buffer { bufs || (rest && !arg) } else { texs }
+        };
+        let kept: Vec<D3D12_RESOURCE_BARRIER> =
+            // (Bitwise copies: a clone would add a reference to each resource that nothing releases.)
+            // SAFETY: plain reads of the caller's barriers, which outlive this call.
+            all.iter().filter(|b| !left_out(b)).map(|b| unsafe { std::ptr::read(b) }).collect();
+        DROPPED.fetch_add(n as usize - kept.len(), Relaxed);
+        if kept.is_empty() {
+            return;
+        }
+        // SAFETY: as below, with our filtered copy.
+        return unsafe { std::mem::transmute::<usize, Barrier>(original)(this, kept.len() as u32, kept.as_ptr()) };
+    }
     // SAFETY: the driver's own entry, saved before ours took its place.
     unsafe { std::mem::transmute::<usize, Barrier>(original)(this, n, barriers) }
 }
@@ -199,6 +273,35 @@ pub(crate) fn report(frames: f64) {
         "barriers per frame (LEONIDA_BARRIER_COUNT): {:.0} calls, {:.0} transitions, {:.0} aliasing, {:.0} UAV on one resource, {:.0} UAV on every resource",
         per(all.calls), per(all.transitions), per(all.aliasing), per(all.uav_one), per(all.uav_all)
     );
+    if let Some(pairs) = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        const READS: i32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x1000000;
+        let (mut rr, mut bufs, mut total) = (0u64, 0u64, 0u64);
+        for (&(before, after, buffer), &c) in &pairs {
+            total += c;
+            if buffer {
+                bufs += c;
+            }
+            if before != 0 && after != 0 && before & !READS == 0 && after & !READS == 0 {
+                rr += c;
+            }
+        }
+        tracing::info!(
+            "transitions per frame by kind (LEONIDA_BARRIER_COUNT): {:.0} of buffers, {:.0} of textures; {:.0} from one read state to another",
+            per(bufs), per(total - bufs), per(rr)
+        );
+        let mut top: Vec<_> = pairs.into_iter().collect();
+        top.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        for ((before, after, buffer), c) in top.into_iter().take(16) {
+            tracing::info!(
+                "  transitions per frame: {:.0} {} {} -> {}",
+                per(c), if buffer { "buffer" } else { "texture" }, state_name(before), state_name(after)
+            );
+        }
+    }
+    let dropped = DROPPED.swap(0, Relaxed);
+    if dropped > 0 {
+        tracing::info!("transitions left out per frame (LEONIDA_EXP_NO_TRANSITIONS): {:.0}", per(dropped as u64));
+    }
     let k = |w: usize, i: usize| BY_KIND[w][i].swap(0, Relaxed) as f64 / frames;
     let row = |w: usize| [k(w, 0), k(w, 2), k(w, 3)];
     let (d, x, g, s) = (row(DISPATCH), row(INDIRECT), row(DRAW), row(SUBMITTED));

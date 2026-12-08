@@ -920,7 +920,7 @@ pub(crate) fn batch_why() -> bool {
 /// are not all declared (4), by a copy, for a record declared written (3, 4), for a full
 /// table or another source; executions that read from a batch.
 #[cfg(feature = "diagnostics")]
-static BATCH_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static BATCH_WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// By writer and reader program ([`batch_why`]): how often a record the reader executes lay
 /// in a range declared for the writer since the batch's pass, and the smallest and largest
@@ -941,12 +941,12 @@ pub(crate) fn batch_why_line(frames: f64) {
     if !batch_why() {
         return;
     }
-    let [opened, stored, undeclared, copied, written, full, read] =
-        [0, 1, 2, 3, 4, 5, 6].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [opened, stored, undeclared, copied, written, full, read, unread] =
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "indirect batches per frame (LEONIDA_INDIRECT_BATCH={}): {opened:.0} opened; ended by a storing shader {stored:.0}, by one whose \
          stores are not all declared {undeclared:.0}, by a copy {copied:.0}, for a record declared written since the pass {written:.0}, \
-         for a full table or another source {full:.0}; {read:.0} executions read from an open batch",
+         for a full table or another source {full:.0} (another source {unread:.0}); {read:.0} executions read from an open batch",
         batches()
     );
     let said = crate::pipeline::BOUND_SAID.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
@@ -6253,6 +6253,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
                     BATCH_WHY[5].fetch_add(1, Ordering::Relaxed);
+                    // (Of those, the ones whose source the pass does not read.)
+                    if !b.table.reads(id) {
+                        BATCH_WHY[7].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
