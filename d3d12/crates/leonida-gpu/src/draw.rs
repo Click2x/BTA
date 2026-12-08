@@ -951,6 +951,23 @@ static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 #[cfg(feature = "diagnostics")]
 static TRUSTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+const TRUST_ARGS: usize = 0;
+const CLAMP_DRAWS: usize = 1;
+
+/// `LEONIDA_TRUST_ARGS` / `LEONIDA_CLAMP_DRAWS` (both on unless `=0`). Diagnostics builds ask the A/B file each
+/// time first: a switch the file names follows it even when the file is written after the start (8 Dec: through
+/// `toggled!` alone, read once during the load, the switch never followed a file written later, and an in-run
+/// A/B compared on with on).
+fn trust_switch(which: usize) -> bool {
+    const NAMES: [&str; 2] = ["LEONIDA_TRUST_ARGS", "LEONIDA_CLAMP_DRAWS"];
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = crate::ab::pick(NAMES[which]) {
+        return on;
+    }
+    static ON: [std::sync::OnceLock<bool>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    *ON[which].get_or_init(|| std::env::var_os(NAMES[which]).is_none_or(|v| v != "0"))
+}
+
 /// `LEONIDA_EXP_TRUST_ALL=1` (diagnostics, read once): executions with a count or several records read unclamped too.
 #[cfg(feature = "diagnostics")]
 fn trust_all() -> bool {
@@ -6589,8 +6606,8 @@ impl State {
             && batches() == 4
             && (max == 1 && count.is_none() || trust_all())
             && pack_k == 0
-            && crate::toggled!("LEONIDA_TRUST_ARGS")
-            && !((kind == DRAW || kind == INDEXED) && crate::toggled!("LEONIDA_CLAMP_DRAWS"))
+            && trust_switch(TRUST_ARGS)
+            && !((kind == DRAW || kind == INDEXED) && trust_switch(CLAMP_DRAWS))
         {
             const TRUST_USE: usize = usize::MAX - 0x5c2;
             args.refresh(list, arguments, len);
