@@ -949,7 +949,14 @@ static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `LEONIDA_EXP_TRUST_ARGS` ([`State::execute_indirect`]): executions that read the title's record unclamped;
 /// of them, those after a write of the list's shaders (a wait and a transition); a host list's first (a wait).
 #[cfg(feature = "diagnostics")]
-static TRUSTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TRUSTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// `LEONIDA_EXP_TRUST_ALL=1` (read once): [`TRUSTED`] reads take executions with a count or several records too.
+#[cfg(feature = "diagnostics")]
+fn trust_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_ALL").is_some_and(|v| v == "1"))
+}
 
 /// `LEONIDA_EXP_TRUST_LEGAL=1` (read once): [`TRUSTED`] reads wait with an enhanced buffer barrier, not a transition.
 #[cfg(feature = "diagnostics")]
@@ -994,10 +1001,10 @@ fn gpu_ever(address: u64, len: u64) -> bool {
 /// programs behind the records declared written ([`BATCH_PAIRS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_why_line(frames: f64) {
-    let [trusted, transitioned, firsts, enhanced] = [0, 1, 2, 3].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [trusted, transitioned, firsts, enhanced, multi] = [0, 1, 2, 3, 4].map(|i: usize| TRUSTED[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if trusted > 0.0 {
         tracing::info!(
-            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0}; after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}; as enhanced barriers {enhanced:.1}"
+            "unclamped indirect records per frame (LEONIDA_EXP_TRUST_ARGS, over all frames, on or off): {trusted:.0}; after a write of the list's shaders (wait + transition) {transitioned:.1}; a host list's first (wait) {firsts:.1}; as enhanced barriers {enhanced:.1}; with a count or several records {multi:.1}"
         );
     }
     if !batch_why() {
@@ -6573,8 +6580,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let trusted = if !alone
             && batches() == 4
-            && max == 1
-            && count.is_none()
+            && (max == 1 && count.is_none() || trust_all())
             && pack_k == 0
             && crate::ab::pick("LEONIDA_EXP_TRUST_ARGS") == Some(true)
         {
@@ -6583,7 +6589,16 @@ impl State {
             self.batch = None;
             self.window = None;
             let first = list.first_use(TRUST_USE);
-            let written = list.shaders_wrote_since(arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+                TRUSTED[4].fetch_add(1, Ordering::Relaxed);
+            } else if max > 1 {
+                TRUSTED[4].fetch_add(1, Ordering::Relaxed);
+            }
+            let counter_written = counter.as_ref().is_some_and(|(s, at)| {
+                list.shaders_wrote_since(*at, 4).then(|| s.buffer.clone()).is_some()
+            });
+            let written = list.shaders_wrote_since(arguments, len) || counter_written;
             TRUSTED[0].fetch_add(1, Ordering::Relaxed);
             if written {
                 TRUSTED[1].fetch_add(1, Ordering::Relaxed);
@@ -6603,9 +6618,22 @@ impl State {
                             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
                         );
+                        // (The count's copy too, if it is another buffer.)
+                        if let Some((s, _)) = &counter
+                            && s.id() != args.id()
+                        {
+                            crate::indirect::batch::buffer_barrier(
+                                &l7,
+                                &s.buffer,
+                                D3D12_BARRIER_SYNC_ALL_SHADING,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                            );
+                        }
                     }
                 } else {
-                    let barriers = [
+                    let mut barriers = vec![
                         crate::indirect::uav_barrier(),
                         crate::host::transition(
                             &args.buffer,
@@ -6613,6 +6641,15 @@ impl State {
                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                         ),
                     ];
+                    if let Some((s, _)) = &counter
+                        && s.id() != args.id()
+                    {
+                        barriers.push(crate::host::transition(
+                            &s.buffer,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        ));
+                    }
                     // SAFETY: an open list; a live buffer the list keeps.
                     unsafe { list.list.ResourceBarrier(&barriers) };
                 }
