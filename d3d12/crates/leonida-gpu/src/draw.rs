@@ -951,6 +951,13 @@ static CPU_SIDE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 #[cfg(feature = "diagnostics")]
 static TRUSTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// `LEONIDA_EXP_TRUST_ARGS=1` (read once), when the switch is not one of the A/B's: on for the whole run.
+#[cfg(feature = "diagnostics")]
+fn trust_fixed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_EXP_TRUST_ARGS").is_some_and(|v| v == "1"))
+}
+
 /// `LEONIDA_EXP_TRUST_ALL=1` (read once): [`TRUSTED`] reads take executions with a count or several records too.
 #[cfg(feature = "diagnostics")]
 fn trust_all() -> bool {
@@ -6582,7 +6589,7 @@ impl State {
             && batches() == 4
             && (max == 1 && count.is_none() || trust_all())
             && pack_k == 0
-            && crate::ab::pick("LEONIDA_EXP_TRUST_ARGS") == Some(true)
+            && crate::ab::pick("LEONIDA_EXP_TRUST_ARGS").unwrap_or_else(trust_fixed)
         {
             const TRUST_USE: usize = usize::MAX - 0x5c2;
             args.refresh(list, arguments, len);
@@ -6607,13 +6614,20 @@ impl State {
                 let enhanced = trust_legal().then(|| crate::indirect::batch::enhanced_list(&list.list)).flatten();
                 if let Some(l7) = enhanced {
                     TRUSTED[3].fetch_add(1, Ordering::Relaxed);
+                    // In-run switch `LEONIDA_EXP_TRUST_NARROW`: wait for compute shading only (every argument writer
+                    // seen on the balcony is a compute program; draws in flight are not drained), and no wait for
+                    // every write. shortcut: a graphics writer of arguments would be missed.
+                    let narrow = crate::ab::pick("LEONIDA_EXP_TRUST_NARROW") == Some(true);
+                    let sync = if narrow { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
                     // SAFETY: an open list; a live buffer the list keeps.
                     unsafe {
-                        list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                        if !narrow {
+                            list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                        }
                         crate::indirect::batch::buffer_barrier(
                             &l7,
                             &args.buffer,
-                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            sync,
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
@@ -6625,7 +6639,7 @@ impl State {
                             crate::indirect::batch::buffer_barrier(
                                 &l7,
                                 &s.buffer,
-                                D3D12_BARRIER_SYNC_ALL_SHADING,
+                                sync,
                                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
