@@ -276,14 +276,22 @@ impl Back {
 /// the title gets, cause about half the foliage pops (pop watch 7 Dec: 0.076 blip blocks a
 /// frame without the third group's copies, 0.130-0.140 with; boat drive 730 m against 769 m).
 /// A group is known as the third once 128x128 textures 0x180000 and 0x300000 below it have
-/// been seen. `LEONIDA_TEXTURE_BACK_ALL_RINGS=1` copies all three, as before.
+/// been seen.
+///
+/// **Off since 9 Dec: without the third group the boat can sink.** Left lying still it filled from
+/// the stern, its engines then smoked and the mission failed ("The boat was destroyed"), twice in
+/// one run of the owner's; with all three groups it floated. All three are copied;
+/// `LEONIDA_TEXTURE_BACK_ALL_RINGS=0` leaves the third out (7-9 Dec's default).
 fn third_ring(desc: &leonida_formats::texture::Desc, at: usize) -> bool {
+    static LEAVE_OUT: OnceLock<bool> = OnceLock::new();
+    *LEAVE_OUT.get_or_init(|| std::env::var("LEONIDA_TEXTURE_BACK_ALL_RINGS").is_ok_and(|v| v.trim() == "0"))
+        && is_third_ring(desc, at)
+}
+
+/// Whether a texture at `at` is of the third group ([`third_ring`]).
+fn is_third_ring(desc: &leonida_formats::texture::Desc, at: usize) -> bool {
     const APART: usize = 0x18_0000;
     const SPAN: usize = 0x14_0000;
-    static ALL: OnceLock<bool> = OnceLock::new();
-    if *ALL.get_or_init(|| std::env::var("LEONIDA_TEXTURE_BACK_ALL_RINGS").is_ok_and(|v| v.trim() == "1")) {
-        return false;
-    }
     let (w, h, bytes) = (desc.width, desc.height, desc.element_bytes);
     let head = (w, h, bytes) == (128, 128, 4) && desc.mips == 1;
     let member = (w, h, bytes) == (64, 64, 8) && desc.mips == 1;
@@ -300,7 +308,7 @@ fn third_ring(desc: &leonida_formats::texture::Desc, at: usize) -> bool {
     let skipped = heads.range(at.saturating_sub(SPAN - 1)..=at).next_back().is_some_and(|&x| third(x));
     if skipped {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(at = format_args!("{at:#x}"), "texture read-backs of the third water group left out (LEONIDA_TEXTURE_BACK_ALL_RINGS=1 keeps them)"));
+        ONCE.call_once(|| tracing::info!(at = format_args!("{at:#x}"), "texture read-backs of the third water group left out (LEONIDA_TEXTURE_BACK_ALL_RINGS=0)"));
     }
     skipped
 }
@@ -782,7 +790,7 @@ mod tests {
 
     /// The third of three alike water groups is left out, the first two and other textures not.
     #[test]
-    fn the_third_water_group_is_not_read_back() {
+    fn the_third_water_group_is_known_by_its_place() {
         use leonida_formats::texture::{Desc, Dimension, Swizzle};
         let kind = |w: u32, bytes: u32| Desc {
             dimension: Dimension::Tex2d,
@@ -800,16 +808,16 @@ mod tests {
         let base = 0x7_0000_0000usize;
         let groups = [base, base + 0x18_0000, base + 0x30_0000];
         // A member before its head is known keeps its copy.
-        assert!(!third_ring(&member, groups[2] + 0x5_0000));
+        assert!(!is_third_ring(&member, groups[2] + 0x5_0000));
         for (i, &g) in groups.iter().enumerate() {
             let third = i == 2;
-            assert_eq!(third_ring(&head, g), third, "head of group {}", i + 1);
+            assert_eq!(is_third_ring(&head, g), third, "head of group {}", i + 1);
             for m in [0x5_0000, 0xa_0000, 0xf_0000] {
-                assert_eq!(third_ring(&member, g + m), third, "member {m:#x} of group {}", i + 1);
+                assert_eq!(is_third_ring(&member, g + m), third, "member {m:#x} of group {}", i + 1);
             }
         }
-        assert!(!third_ring(&other, groups[2]), "another kind at the third group's address");
-        assert!(!third_ring(&member, groups[2] + 0x14_0000), "past the third group's span");
+        assert!(!is_third_ring(&other, groups[2]), "another kind at the third group's address");
+        assert!(!is_third_ring(&member, groups[2] + 0x14_0000), "past the third group's span");
     }
 
     #[test]
