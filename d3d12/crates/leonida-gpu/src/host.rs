@@ -10417,8 +10417,8 @@ mod batch_scratch_tests {
         // (Never more than it may hold, if it ever held more.)
         assert_eq!(batches_kept(2000, 3, 1024), 0);
         assert_eq!(batches_kept(7, 0, 1024), 0);
-        // A buffer holds eight batches of 256 records of 32 bytes.
-        assert_eq!(BATCH_SCRATCH, 65_536);
+        // A buffer holds eight batches of 1024 records of 32 bytes (256 until 8 Dec).
+        assert_eq!(BATCH_SCRATCH, 262_144);
     }
 
     /// (`LEONIDA_ALLOCATOR_TRIM`) An allocator is taken anew once it is as
