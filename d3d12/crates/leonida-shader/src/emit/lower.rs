@@ -13912,6 +13912,12 @@ impl<'a> Lower<'a> {
                         args.extend([off, iu]);
                     }
                 }
+                if count == 4 && super::mesh_records() {
+                    // BTA: a mesh dispatch record (`FormsFor::mesh_records`).
+                    let one = self.s.m.i32(1);
+                    vals[1] = one;
+                    vals[2] = one;
+                }
                 args.extend(&vals);
                 args.resize(3 + 4, iu);
                 (140, "rawBufferStore.i32")

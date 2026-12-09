@@ -496,12 +496,16 @@ pub struct FormsFor {
     /// `shader_cache`, `LEONIDA_NAN_SCRUB_EXEMPT`): to see what a few programs write without it,
     /// with every other program translated as before.
     pub nan_scrub_off: bool,
+    /// BTA: its four-dword raw buffer stores are mesh dispatch records, written (X, 1, 1) where the
+    /// console code says (X, 0, 0): the console reads X alone, D3D12 runs X * Y * Z groups
+    /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_MESH_RECORDS_FOR`: the terrain's tessellation).
+    pub mesh_records: bool,
 }
 
 thread_local! {
     /// See [`with_forms_for`].
     static FORMS_FOR: std::cell::Cell<FormsFor> =
-        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false, nan_scrub_off: false }) };
+        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false, nan_scrub_off: false, mesh_records: false }) };
 }
 
 /// Whether the program being translated on this thread takes its LDS accesses as in bounds
@@ -514,6 +518,11 @@ pub(super) fn lds_unbounded() -> bool {
 /// ([`FormsFor::nan_scrub_off`]).
 pub(crate) fn nan_scrub_off() -> bool {
     FORMS_FOR.get().nan_scrub_off
+}
+
+/// Whether the program being translated writes mesh dispatch records ([`FormsFor::mesh_records`]).
+pub(crate) fn mesh_records() -> bool {
+    FORMS_FOR.get().mesh_records
 }
 
 /// Runs `f` (a translation, on this thread) with `forms` asked for its program.

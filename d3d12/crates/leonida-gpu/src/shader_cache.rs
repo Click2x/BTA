@@ -196,12 +196,20 @@ fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 /// bounds (`FormsFor::lds_unbounded`); unset, the face programs ([`FACE_PROGRAMS`]); `0` or
 /// empty, none.
 fn forms_for(container: &[u8]) -> FormsFor {
-    static NAMED: OnceLock<[Vec<String>; 4]> = OnceLock::new();
-    let [paired, wide, unbounded, unscrubbed] = NAMED.get_or_init(|| {
-        ["LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT", "LEONIDA_NAN_SCRUB_EXEMPT"].map(|switch| {
+    static NAMED: OnceLock<[Vec<String>; 5]> = OnceLock::new();
+    let [paired, wide, unbounded, unscrubbed, records] = NAMED.get_or_init(|| {
+        [
+            "LEONIDA_PAIRED_FOR",
+            "LEONIDA_WAVE_WIDE_FOR",
+            "LEONIDA_LDS_BOUNDS_EXEMPT",
+            "LEONIDA_NAN_SCRUB_EXEMPT",
+            "LEONIDA_MESH_RECORDS_FOR",
+        ]
+        .map(|switch| {
             let value = std::env::var(switch).ok();
             let value = match (switch, value) {
                 ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
+                ("LEONIDA_MESH_RECORDS_FOR", None) => MESH_RECORD_PROGRAMS.join(","),
                 (_, Some(v)) if v.trim() == "0" => String::new(),
                 (_, v) => v.unwrap_or_default(),
             };
@@ -215,13 +223,29 @@ fn forms_for(container: &[u8]) -> FormsFor {
             named
         })
     });
-    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() && unscrubbed.is_empty() {
+    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() && unscrubbed.is_empty() && records.is_empty() {
         return FormsFor::default();
     }
     let hash = blake3::hash(container).to_hex();
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
-    FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded), nan_scrub_off: is(unscrubbed) }
+    FormsFor {
+        paired_first: is(paired),
+        wide: is(wide),
+        lds_unbounded: is(unbounded),
+        nan_scrub_off: is(unscrubbed),
+        mesh_records: is(records),
+    }
 }
+
+/// `LEONIDA_MESH_RECORDS_FOR` unset (`0` or empty: none): the programs that write mesh dispatch
+/// records as (X, 0, 0), translated to write (X, 1, 1) (`FormsFor::mesh_records`). The console reads
+/// X alone; D3D12 runs X * Y * Z groups, so as written every such draw is empty. The one known is
+/// `CS_CalcChunkOffsets`, the terrain tessellation's: the near ground was in depth but not in the
+/// G-buffer, black up close (captured 9 Dec: 126 such ground draws in one listing). The cause is
+/// VIctory-NVIDIA 216bca9's (invismann, GPL-3.0); the writer is changed besides the clamps
+/// (`indirect`) because single mesh records are read as written, past the clamps
+/// (`LEONIDA_TRUST_ARGS`). That the writer can be the place is larp's finding (GPL-3.0); no code taken.
+const MESH_RECORD_PROGRAMS: [&str; 1] = ["792af18f4ca4c474"];
 
 /// The programs that use group-shared memory past the size their header gives: the face
 /// network's operations (matrix and dot products, reductions) and the two programs that rebuild
@@ -258,6 +282,10 @@ fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
     // BTA: `LEONIDA_NAN_SCRUB_EXEMPT`.
     if forms.nan_scrub_off {
         hash.update(b"nan scrub off");
+    }
+    // BTA: `LEONIDA_MESH_RECORDS_FOR`.
+    if forms.mesh_records {
+        hash.update(b"mesh records (X, 1, 1)");
     }
     *hash.finalize().as_bytes()
 }

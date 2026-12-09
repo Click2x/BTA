@@ -67,7 +67,9 @@ fn main() {
             }
         }
         let t = std::time::Instant::now();
-        match emit::translate(&bytes) {
+        // `TRANSLATE_MESH_RECORDS=1`: as a writer of mesh dispatch records (`FormsFor::mesh_records`).
+        let forms = emit::FormsFor { mesh_records: std::env::var_os("TRANSLATE_MESH_RECORDS").is_some(), ..Default::default() };
+        match emit::with_forms_for(forms, || emit::translate(&bytes)) {
             Ok(h) if census_only => {
                 #[cfg(windows)]
                 if let Some(v) = validator.as_mut() {
