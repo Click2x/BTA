@@ -374,7 +374,14 @@ if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
 # BTA (2026-11-30): AMD's FSR 3 frame generation by default where AMD's two signed DLLs are (amd-sdk\FidelityFX\bin
 # or -FidelityFxDir) and no DLSS frame generation runs: about twice the frames shown on RTX 20 and 30 cards.
 # -NoFrameGen leaves it off.
-if (-not $FsrFrameGen -and -not $NoFrameGen -and -not $FrameGen) {
+# BTA (2026-12-09): DLSS frame generation 2x comes first wherever it runs: built in on RTX 40 and 50, and on RTX 20 and
+# 30 through dlssg_for_sm86 beside the exe (Get-DLSS-FrameGen-RTX20-30.cmd). FSR 3 only where neither is.
+$fgCard = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
+$exeDir = Split-Path -Parent $leonida
+$dlssgMod = (Test-Path (Join-Path $exeDir 'winmm.dll')) -and (Test-Path (Join-Path $exeDir 'dlssg_sm86'))
+$dlssFgCard = ($fgCard -match 'RTX\s*(40|50)\d\d') -or ($dlssgMod -and $fgCard -match 'RTX\s*(20|30)\d\d')
+$dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing -and ($Resolution -or $Lowest)
+if (-not $FsrFrameGen -and -not $NoFrameGen -and -not $FrameGen -and -not $dlssFgHere) {
     $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
     if ((Test-Path (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path (Join-Path $fsrDir 'amd_fidelityfx_framegeneration_dx12.dll'))) { $FsrFrameGen = $true }
 }
@@ -384,8 +391,7 @@ if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
 if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
-    $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
-    if ($card -match 'RTX\s*(40|50)\d\d') {
+    if ($dlssFgCard) {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
         # evenly between the rendered ones (fg.rs, limit_us). Same save, 1080 lines, RTX 4060 Ti (2026-11-28): rendered
@@ -401,6 +407,10 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         $settings.LEONIDA_FG_LIMIT_FPS = '0'
     }
 }
+# BTA (2026-12-09): the title's memory windows kept on the graphics card, up to 4 GB a window (+18% fps while driving
+# on the Series X profile, RTX 3090, 8 Dec). The layer keeps them in the PC's memory past 80% of the card's budget, so
+# smaller cards use what fits. -More @{LEONIDA_CARD_WINDOWS_MB='0'} or the F1 file turns it off.
+if (-not $settings.ContainsKey('LEONIDA_CARD_WINDOWS_MB')) { $settings.LEONIDA_CARD_WINDOWS_MB = '4096' }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }

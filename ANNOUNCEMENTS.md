@@ -7,6 +7,23 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 9 Dec 2026: BTA, 4K tests and the console's own dynamic resolution
+
+- 🏷️ **The project is now BTA**, at https://github.com/Click2x/BTA. The old address forwards here, so **Update** keeps working
+- ✅ **4K output from a 1440p render, no frame generation: 23.4 fps** over an 8-minute drive on an RTX 3090, no crashes
+- ✅ **The title's own dynamic resolution now works like the console's, on by default**: it sees its real graphics-card
+  time and picks its height frame by frame, from 720 lines up. The Series X profile is now the default
+- ✅ **The title's memory on the graphics card, on by default**: **+18%** while driving, **27.4 fps** rendered on the Series X
+  profile and **29.4** on Series S at 720p, no frame generation. It uses up to about 20 GB of video memory; smaller cards keep
+  the rest in PC memory and get part of the gain
+- ✅ **Frame generation looks cleaner**: the smearing around moving people and objects is fixed
+- ✅ **DLSS frame generation 2x by default wherever it runs**: built in on RTX 40/50; on RTX 20/30 the menu offers the
+  community dlssg_for_sm86 mod (asks first, the tested release only). ~56 shown from ~25 rendered on an RTX 3090
+- 🔧 Working on now: 30 rendered without frame generation, and dark ground under dense trees
+- 🔧 Updating: **U**, then **Y**, then **Play**: see [UPDATING.md](UPDATING.md)
+
+---
+
 ## 6 Dec 2026: In-between update: a faster graphics heap
 
 - ✅ **The game's graphics heap now reaches the card the moment the game writes it**, from the game's own write notices

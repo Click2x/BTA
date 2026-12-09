@@ -36,7 +36,7 @@ This repository already contains both files. To get everything in one step, clon
 leaves the submodule out):
 
 ```powershell
-git clone --recursive https://github.com/Click2x/bananatheftauto
+git clone --recursive https://github.com/Click2x/BTA
 ```
 
 Already have [upstream Leonida](https://github.com/ubiquitarianism/leonida)? Just copy the two files into it. (The

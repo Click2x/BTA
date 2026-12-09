@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="776" viewBox="0 0 1200 776" role="img" aria-label="How to install BTA: 1, open Terminal (not as administrator) and go to a drive with space; 2, get it with git clone --recursive https://github.com/Click2x/BTA; 3, run the menu with cd BananaTheftAuto then .\Leonida.bat, and choose Play">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="776" viewBox="0 0 1200 776" role="img" aria-label="How to install BTA: 1, open Terminal (not as administrator) and go to a drive with space; 2, get it with git clone --recursive https://github.com/Click2x/BTA; 3, run the menu with cd BTA then .\Leonida.bat, and choose Play">
   <defs>
     <linearGradient id="i-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#1b0638"/><stop offset="1" stop-color="#3a0f5e"/>
@@ -14,7 +14,7 @@
     <path d="M58,10 L62,7" stroke="#6b4a00" stroke-width="5" stroke-linecap="round"/>
   </g>
   <text x="150" y="78" font-family="Arial Black, Impact, Segoe UI, sans-serif" font-weight="900" font-size="40" letter-spacing="2" fill="#ffe14d">HOW TO INSTALL</text>
-  <text x="152" y="108" font-family="Segoe UI, Arial, sans-serif" font-size="20" fill="#d9c6f0">BTA, from your own copy of the game (Xbox Series, 1.0.2.1)</text>
+  <text x="152" y="108" font-family="Segoe UI, Arial, sans-serif" font-size="20" fill="#d9c6f0">BTA, from your own copy of the title (Xbox Series, 1.0.2.1)</text>
   <rect x="60" y="128" width="1080" height="6" rx="3" fill="url(#i-bar)"/>
 
   <g font-family="Segoe UI, Arial, sans-serif">
@@ -43,7 +43,7 @@
     <text x="118" y="589" text-anchor="middle" font-family="Arial Black, Impact, sans-serif" font-weight="900" font-size="38" fill="#3a0f5e">3</text>
     <text x="180" y="550" font-weight="700" font-size="28" fill="#fff6d6">Run the menu and choose Play</text>
     <rect x="180" y="568" width="520" height="44" rx="8" fill="#12041f" stroke="#5f3d8a"/>
-    <text x="198" y="597" font-family="Cascadia Mono, Consolas, monospace" font-size="20" fill="#9cff9c">cd BananaTheftAuto; .\Leonida.bat</text>
+    <text x="198" y="597" font-family="Cascadia Mono, Consolas, monospace" font-size="20" fill="#9cff9c">cd BTA; .\Leonida.bat</text>
     <text x="725" y="586" font-size="17" fill="#d9c6f0">Offers Python, Rust and the build tools</text>
     <text x="725" y="608" font-size="17" fill="#d9c6f0">if they're missing (asks first).</text>
     <text x="180" y="636" font-size="17" fill="#bba6d9">The first start builds and prepares shaders (about 10 minutes), then puts a desktop icon there for next time.</text>

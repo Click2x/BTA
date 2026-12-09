@@ -1568,11 +1568,19 @@ def step_frame_files(st):
     have = {
         "dlss": os.path.isfile(os.path.join(d3d, "nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "x64", "nvsdk_ngx_d.lib")),
         "fsr": all(os.path.isfile(os.path.join(d3d, "amd-sdk", "FidelityFX", "bin", n)) for n in FSR_DLLS),
+        "dlssg": os.path.isfile(os.path.join(d3d, "target", "diag", "winmm.dll"))
+                 and os.path.isdir(os.path.join(d3d, "target", "diag", "dlssg_sm86")),
     }
     wanted = []
     if any("NVIDIA" in g.upper() for g in gpus()):
         wanted.append(("dlss", "NVIDIA DLSS", "get-nvidia-sdks.ps1", "Get-NVIDIA-DLSS.cmd",
                        "about 70 MB from NVIDIA's GitHub: a sharp picture from the game's 720p"))
+    # BTA (2026-12-09): DLSS frame generation 2x on RTX 20 and 30 through sdli1995's dlssg_for_sm86 (MIT, pinned and
+    # hash-checked by get-dlssg-mod.ps1); the launcher prefers it to FSR 3. RTX 40 and 50 have it built in.
+    if any(re.search(r"RTX\s*(20|30)\d\d", g.upper()) for g in gpus()):
+        wanted.append(("dlssg", "DLSS frame generation for RTX 20/30 (dlssg_for_sm86 mod)", "get-dlssg-mod.ps1",
+                       "Get-DLSS-FrameGen-RTX20-30.cmd",
+                       "about 60 MB from the mod author's GitHub: twice the frames shown, smoother than FSR 3"))
     wanted.append(("fsr", "AMD FSR 3 frame generation", "get-amd-fsr.ps1", "Get-AMD-FSR.cmd",
                    "about 30 MB from AMD's GitHub: a steady 30 fps on screen"))
     for key, label, script, cmd, why in wanted:
@@ -1639,7 +1647,7 @@ def screen_play(st):
             return
     line("ok", "C++ build tools", "found")
     step_frame_files(st)
-    series_x = yesno("Use the Series X profile (sharper, much slower) instead of Series S", st.get("d3d12_series_x", False))
+    series_x = yesno("Use the Series X profile (the console's own settings; Series S is lighter)", st.get("d3d12_series_x", True))
     st["d3d12_series_x"] = series_x
     save(st)
     start = pick_start()

@@ -29,7 +29,7 @@
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
-# -Lowest        the lowest height of the title's own dynamic resolution (1080 by default on Series X): it renders
+# -Lowest        the lowest height of the title's own dynamic resolution (720 by default on Series X): it renders
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
@@ -113,9 +113,10 @@ $launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion)
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true
-    # 1080 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
-    # (-Resolution) or DLSS (which -FrameGen brings with it) makes the output.
-    if (-not $Resolution -and -not $Lowest -and -not $Dlss -and -not $FrameGen) { $Lowest = '1080' }
+    # 720 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
+    # (-Resolution) or DLSS (which -FrameGen brings with it) makes the output. BTA (2026-12-09): from 720, as the
+    # console goes, now that the title sees its real GPU time.
+    if (-not $Resolution -and -not $Lowest -and -not $Dlss -and -not $FrameGen) { $Lowest = '720' }
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }

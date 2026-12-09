@@ -183,3 +183,20 @@ Games or the publisher.*
 4. **The flickering bars.** In cutscenes the bars at the top and bottom of the picture flickered with frame
    generation on (101 times in 2.5 minutes of the boat cutscene) and never without it. Generated frames now leave the
    bars alone: none since.
+
+## 2026-12-06 to 12-09: Moving play, real GPU time, and 4K
+
+1. **A drive, not a balcony.** Standing still on a balcony flattered some changes and hid others: one change that won there
+   lost 7 fps once the boat moved. Each candidate now has to pass a scripted boat drive of several minutes. The drive steers
+   itself and checks that the boat really moves.
+2. **The title's memory on the card.** The graphics card was waiting on title memory that it read over the PCIe bus. With that
+   memory kept on the card, the drive went from 23.3 to 27.4 fps (+18%), and the Series S profile reached 29.4. It costs video
+   memory (about 20 GB of 24 on Series X); on smaller cards what doesn't fit stays in PC memory. On by default from 9 Dec.
+3. **The title was told its GPU took no time.** Its timing pairs read about 0 ms, so its own dynamic resolution never had a
+   reason to move. It now gets the card's real times (21 to 35 ms a frame), and its resolution behaves as on the console,
+   holding at its floor while the frame is over budget. An earlier reading that the title "reacted" to a made-up GPU time
+   was wrong: the picture changed because the camera framing changed.
+4. **Frame-generation smears.** On the Series X picture path, frame generation read depth and motion after the next frame
+   had begun writing them, which smeared everything that moved. They're now copied at the right moment.
+5. **A 4K lab run.** 4K output from a 1440p render, the title's own upscaler at two thirds, no frame generation of any
+   kind: 23.4 fps over 8.2 minutes of driving, p99 77 ms, no faults. A rerun on a true 3840x2160 desktop showed the same.

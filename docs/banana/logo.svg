@@ -16,7 +16,7 @@
   <path d="M0,352 H512 V416 A96,96 0 0 1 416,512 H96 A96,96 0 0 1 0,416 Z" fill="#1a0633"/>
   <rect x="0" y="352" width="512" height="3" fill="#ffd36b" opacity=".6"/>
   <g font-family="Arial Black, Impact, Segoe UI, sans-serif" text-anchor="middle" font-weight="900">
-    <text x="256" y="408" font-size="50" letter-spacing="4" fill="url(#t)">BANANA</text>
-    <text x="256" y="466" font-size="50" letter-spacing="4" fill="url(#t)">THEFT AUTO</text>
+    <text x="256" y="408" font-size="50" letter-spacing="4" fill="url(#t)">BTA</text>
+    <text x="256" y="466" font-size="50" letter-spacing="4" fill="url(#t)"></text>
   </g>
 </svg>

@@ -1,5 +1,5 @@
 //! BTA (8 Dec 2026): the title's GPU timestamps from the card's own clock
-//! (`LEONIDA_REAL_GPU_TIME=1`, or as a switch of `LEONIDA_AB`).
+//! (on by default since 9 Dec 2026; `LEONIDA_REAL_GPU_TIME=0` turns it off, or a switch of `LEONIDA_AB`).
 //!
 //! Without it every timestamp the title asks for is the CPU's time when the
 //! frame's last submission has landed, so each start/end pair it reads says
@@ -51,7 +51,7 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_REAL_GPU_TIME").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_REAL_GPU_TIME").is_none_or(|v| v != "0"))
 }
 
 fn ring() -> Option<&'static Ring> {
