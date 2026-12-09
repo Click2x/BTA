@@ -43,6 +43,8 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
+pub use super::library::or_starter_list;
+
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
@@ -170,7 +172,11 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+    walk_entries(&std::fs::read(dir.join(PIPELINES)).unwrap_or_default(), &mut f)
+}
+
+/// [`walk_pipelines`] over the file's bytes.
+fn walk_entries(bytes: &[u8], mut f: impl FnMut(usize, &[u8])) -> u64 {
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -179,6 +185,79 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         (at, n) = (at + 4 + size, n + 1);
     }
     at as u64
+}
+
+/// The stage and container hash of each shader of a pipeline's entry; `None`: it is cut short.
+fn entry_shaders(entry: &[u8]) -> Option<Vec<(u8, [u8; 32])>> {
+    let (&count, rest) = entry.get(16..)?.split_first()?;
+    let shaders = rest.get(..33 * usize::from(count))?;
+    Some(shaders.chunks_exact(33).map(|s| (s[0], s[1..].try_into().unwrap_or([0; 32]))).collect())
+}
+
+/// BTA: the entries (as [`PIPELINES`] has them) of the pipelines of the starter list
+/// ([`super::library::or_starter_list`]): keys, the hashes of their containers and their states, none of the title's
+/// code. A new install has no book of its own before its first run, and made its first scene's pipelines in it, at
+/// about 0.2 frames a second for six minutes (9 Dec 2026).
+const FIRST_RECIPES: &[u8] = include_bytes!("first-pipelines.recipes");
+
+/// BTA: the book a new install begins with: [`FIRST_RECIPES`], with their containers from the title's own files as
+/// the shader precompile comes past them.
+pub struct FirstBook {
+    dir: PathBuf,
+    wanted: HashSet<[u8; 32]>,
+    found: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+}
+
+impl FirstBook {
+    /// `None` where `dir` has a book, or with `LEONIDA_STARTER_LIST=0`.
+    pub fn new(dir: PathBuf) -> Option<FirstBook> {
+        if dir.join(PIPELINES).exists() || !super::library::starter_list_on() {
+            return None;
+        }
+        let mut wanted = HashSet::new();
+        walk_entries(FIRST_RECIPES, |_, e| wanted.extend(entry_shaders(e).into_iter().flatten().map(|s| s.1)));
+        Some(FirstBook { dir, wanted, found: Mutex::default() })
+    }
+
+    /// A container of the title's files.
+    pub fn offer(&self, hash: &[u8; 32], container: &[u8]) {
+        if self.wanted.contains(hash) {
+            self.found.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, container.to_vec());
+        }
+    }
+
+    /// Writes the book of those pipelines whose containers were all there: how many, and of how many.
+    pub fn write(self) -> std::io::Result<(usize, usize)> {
+        let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (mut shaders, mut pipelines) = (Vec::new(), Vec::new());
+        let mut put = HashSet::new();
+        let (mut whole, mut all) = (0, 0);
+        walk_entries(FIRST_RECIPES, |_, e| {
+            all += 1;
+            let Some(stages) = entry_shaders(e).filter(|s| s.iter().all(|(_, h)| found.contains_key(h))) else { return };
+            for (stage, hash) in stages {
+                if put.insert(hash) {
+                    let container = &found[&hash];
+                    shaders.push(stage);
+                    shaders.extend(hash);
+                    shaders.extend((container.len() as u32).to_le_bytes());
+                    shaders.extend(container);
+                }
+            }
+            pipelines.extend((e.len() as u32).to_le_bytes());
+            pipelines.extend(e);
+            whole += 1;
+        });
+        if whole > 0 {
+            std::fs::create_dir_all(&self.dir)?;
+            // The pipelines last: without them there is no book, and the next start begins again.
+            std::fs::write(self.dir.join(SHADERS), shaders)?;
+            let part = self.dir.join("known-pipelines.part");
+            std::fs::write(&part, pipelines)?;
+            std::fs::rename(part, self.dir.join(PIPELINES))?;
+        }
+        Ok((whole, all))
+    }
 }
 
 /// How many pipelines are known in `dir`.
@@ -271,8 +350,18 @@ fn twins(dir: &Path) -> Vec<(String, usize, Option<u32>)> {
 /// both, and what is found is listed in [`MASKED`]. How many were found now.
 pub fn find_twins<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) -> usize {
     let listed = std::fs::read_to_string(dir.join(MASKED)).unwrap_or_default();
-    let seen: HashSet<&str> = listed.lines().filter_map(|l| l.split_whitespace().next()).collect();
     let booked: HashSet<String> = keys(dir).into_iter().collect();
+    // BTA: one not found is looked for again once the book has grown (its third word: the book's size then). A
+    // title makes many of its pipelines only as it loads its world.
+    let seen: HashSet<&str> = listed
+        .lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let key = words.next()?;
+            let stale = words.next() == Some("-") && words.next().is_some_and(|n| n.parse() != Ok(booked.len()));
+            (!stale).then_some(key)
+        })
+        .collect();
     let mut wanted: HashSet<&str> = used.filter(|k| !k.is_empty() && !seen.contains(k) && !booked.contains(*k)).collect();
     if wanted.is_empty() {
         return 0;
@@ -324,7 +413,7 @@ pub fn find_twins<'a>(dir: &Path, used: impl Iterator<Item = &'a str>) -> usize 
         }
     });
     for key in wanted {
-        found.push_str(&format!("{key} -\n"));
+        found.push_str(&format!("{key} - {}\n", booked.len()));
     }
     let written = std::fs::OpenOptions::new()
         .create(true)
@@ -377,12 +466,12 @@ pub fn save_library() {
 /// the driver's cache, which [`make`]'s processes filled where it still has them) and stored there.
 /// `jobs` threads make them, as the game's workers do: one at a time, 4,000 that the driver's cache
 /// did not have took over 20 minutes. `each` is told, after each, its number, the milliseconds and
-/// whether the pipeline is in the library now.
+/// whether the pipeline is in the library now (`None`: it got no host pipeline).
 ///
 /// The precompile's pipelines were left to the driver's own cache on disk, which the game's runs
 /// did not take them from (no file of it written in the four minutes a run compiled 1,700
 /// pipelines, run d287, 2026-12-01); the game loads from the library, saved at the end of a run.
-pub fn store(dir: &Path, which: &[usize], jobs: usize, mut each: impl FnMut(usize, f64, bool)) {
+pub fn store(dir: &Path, which: &[usize], jobs: usize, mut each: impl FnMut(usize, f64, Option<bool>)) {
     let source = Source::new(dir, which);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (told, hear) = std::sync::mpsc::channel();
@@ -395,7 +484,8 @@ pub fn store(dir: &Path, which: &[usize], jobs: usize, mut each: impl FnMut(usiz
                 while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     super::library::take_in_library();
                     let Some((ms, made)) = source.make(n, &mut file, || ()) else { continue };
-                    if told.send((n, ms, made && super::library::take_in_library())).is_err() {
+                    let there = super::library::take_in_library();
+                    if told.send((n, ms, made.then_some(there))).is_err() {
                         return;
                     }
                 }
@@ -651,6 +741,31 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The starter entries are whole, each has a key of the starter list or is a twin's base, and a book written from
+    /// made-up containers is read back.
+    #[test]
+    fn a_first_book_holds_the_pipelines_whose_containers_were_found() {
+        let dir = std::env::temp_dir().join(format!("leonida-first-book-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = None;
+        let end = walk_entries(FIRST_RECIPES, |_, e| {
+            let shaders = entry_shaders(e).expect("a whole entry");
+            assert!(shaders.iter().all(|s| usize::from(s.0) < STAGES.len()));
+            first.get_or_insert(shaders);
+        });
+        assert_eq!(end, FIRST_RECIPES.len() as u64);
+        let book = FirstBook::new(dir.clone()).expect("no book yet");
+        for (_, hash) in first.expect("entries") {
+            book.offer(&hash, b"container");
+        }
+        book.offer(&[7; 32], b"not asked for");
+        let (whole, all) = book.write().unwrap();
+        assert!(whole >= 1 && whole < all);
+        assert_eq!(count(&dir), whole);
+        assert!(FirstBook::new(dir.clone()).is_none(), "there is a book now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

@@ -724,7 +724,7 @@ if (-not $NoPrecompile) {
     try {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
         Write-Host '@@stage shaders Checking the game''s shaders'
-        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate|^@@' } |
+        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate|pipelines of the opening|^@@' } |
             ForEach-Object { Write-Host "  $_" }
         Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each

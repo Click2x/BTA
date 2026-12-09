@@ -1117,6 +1117,26 @@ pub(crate) fn use_list(dir: PathBuf) {
     let _ = LIST_ONLY.set(dir);
 }
 
+/// BTA: the list a new install begins with: the samplers our own installs met, in one order. With none, a first
+/// start's pipelines each waited for the next run's list: 700 of 1,874 went into the library, and what the precompile
+/// had compiled under other places was all compiled again (9 Dec 2026).
+const FIRST_SAMPLERS: &str = include_str!("first-samplers.txt");
+
+/// Puts [`FIRST_SAMPLERS`] in `dir` where no list is yet (a process that loses the race leaves the other's).
+fn begin_list(dir: &Path) {
+    use std::io::Write;
+    let file = dir.join(FILE);
+    if file.exists() || !super::library::starter_list_on() {
+        return;
+    }
+    let begun = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&file))
+        .and_then(|mut f| f.write_all(FIRST_SAMPLERS.as_bytes()));
+    if let Err(e) = begun {
+        tracing::info!(error = %e, "the first list of static samplers was not written");
+    }
+}
+
 /// The host device was made: its listed static samplers are made now,
 /// before anything else is made with it ([`Places::start`]). Nothing on
 /// another vendor's card, without a cache folder, or with
@@ -1128,6 +1148,9 @@ pub(crate) fn start(device: &ID3D12Device) {
             || !nvidia(device)
         {
             return None;
+        }
+        if let Some(dir) = super::library::folder().or_else(|| LIST_ONLY.get().cloned()) {
+            begin_list(&dir);
         }
         match super::library::folder() {
             Some(dir) => Places::start(device, &dir, true),

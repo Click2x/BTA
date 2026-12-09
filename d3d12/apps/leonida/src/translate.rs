@@ -397,6 +397,8 @@ pub fn run(
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = leonida_core::Config::load()?;
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // BTA: a new install's first list of pipelines, for the `warm` after this.
+    let first_book = leonida_hle::known_pipelines::FirstBook::new(cfg.cache_subdir("shaders")?.with_file_name("pipelines"));
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -422,6 +424,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
+                            }
+                            if let Some(book) = &first_book {
+                                book.offer(hash.as_bytes(), &bytes);
                             }
                             match leonida_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
@@ -452,6 +457,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    if let Some(book) = first_book {
+        match book.write() {
+            Ok((whole, all)) => println!("{whole} of {all} pipelines of the opening found in the game's files"),
+            Err(e) => println!("the opening's pipelines were not written down: {e}"),
+        }
+    }
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }

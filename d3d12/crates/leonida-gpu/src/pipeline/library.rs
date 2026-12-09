@@ -985,6 +985,21 @@ impl Used {
     }
 }
 
+/// BTA: the keys of title pipelines our own runs drew with (hashes only), for an install that has no list yet.
+/// The keys are the same on every PC: the runs of other days held 2,476 of the 2,573 a new install drew with.
+const FIRST_PIPELINES: &str = include_str!("first-pipelines.txt");
+
+/// `LEONIDA_STARTER_LIST=0`: a new install begins with no list, as before.
+pub(super) fn starter_list_on() -> bool {
+    std::env::var("LEONIDA_STARTER_LIST").map_or(true, |v| v.trim() != "0")
+}
+
+/// BTA: the early list `listed`, or on a new install, which has none, [`FIRST_PIPELINES`]: it made its first scene's
+/// pipelines only when they were drawn with, about six minutes at 0.2 frames a second (9 Dec 2026).
+pub fn or_starter_list(listed: String) -> String {
+    if listed.trim().is_empty() && starter_list_on() { FIRST_PIPELINES.to_owned() } else { listed }
+}
+
 static USED: Mutex<Option<Used>> = Mutex::new(None);
 /// This run's title pipelines in the order the title first asked for them (BTA): saved ahead of
 /// the earlier runs' keys this run did not reach, so the list's order follows the latest run.
@@ -999,7 +1014,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
         let mut list = Used::default();
-        for line in listed.lines().filter(|l| !l.is_empty()) {
+        for line in or_starter_list(listed).lines().filter(|l| !l.is_empty()) {
             list.insert(line);
         }
         tracing::info!(pipelines = list.order.len(), "title pipelines to start early");
@@ -1073,6 +1088,14 @@ pub(crate) fn note_used(key: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_starter_list_holds_pipeline_keys_once_each() {
+        let keys: Vec<&str> = super::FIRST_PIPELINES.lines().collect();
+        assert!(keys.len() > 2000);
+        assert!(keys.iter().all(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), keys.len());
+    }
+
     use super::*;
 
     #[test]

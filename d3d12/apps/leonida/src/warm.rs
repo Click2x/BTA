@@ -50,7 +50,8 @@ pub fn run(
     let in_library = library_done(&dir, &fingerprint);
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let slow_file = dir.join("slow-pipelines.txt");
+    let early = known::or_starter_list(std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default());
     // Leonida: pipelines drawn with that the title never created (masked twins) are looked for first.
     if twins_on() {
         let looked = Instant::now();
@@ -104,12 +105,35 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    // BTA (9 Dec 2026): one pass, in which many threads of one process make each pipeline and put it into the library
+    // as it is made. The two passes below compiled a new install's pipelines twice: 378 s for the driver's cache,
+    // then 282 s again for the library. They are for what a driver fails on: a process of its own tells which it is.
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if one_pass() && library_store_on() && !FAILED.load(Ordering::Relaxed) {
+        let mut todo = all.clone();
+        let asked: HashSet<usize> = all.iter().copied().collect();
+        todo.extend(keys.numbers().filter(|&n| {
+            let key = keys[n].as_str();
+            let (made, kept) = (done.contains(key), in_library.contains(key));
+            (made || kept)
+                && (again || !(made && kept))
+                && !asked.contains(&n)
+                && !bad.contains(key)
+                && (!used || early_at.contains_key(key))
+        }));
+        todo.sort_by_key(|&n| (early_at.get(keys[n].as_str()).copied().unwrap_or(usize::MAX), &keys[n]));
+        if store_in_library(&dir, &fingerprint, &mark, &keys, &todo, Some(&slow_file)) {
+            return Ok(());
+        }
+        FAILED.store(true, Ordering::Relaxed);
+        return run(Some(jobs), limit, again, used, None, first, store);
+    }
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&slow_file)?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     let done_all = done_all();
     std::thread::scope(|s| {
@@ -118,7 +142,9 @@ pub fn run(
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, None, |n, ms, there| {
+                        let (made, ended) = child(rest, None, |told| {
+                            let Told::Made(n, ms, kept) = told else { return };
+                            let there = kept == 1;
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -189,7 +215,7 @@ pub fn run(
         .collect();
     todo.sort_by_key(|&n| (early_at.get(keys[n].as_str()).copied().unwrap_or(usize::MAX), &keys[n]));
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
+    store_in_library(&dir, &fingerprint, &mark, &keys, &todo, None);
     Ok(())
 }
 
@@ -250,9 +276,20 @@ fn library_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling. The game loads
 /// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Keys, todo: &[usize]) {
+///
+/// BTA: also all of a precompile ([`one_pass`]); those that took long are then noted in `slow`. The library is written
+/// every [`SAVE_EVERY`] while it goes, and what is in it noted then, so a start closed half way keeps it. Whether the
+/// process ended well.
+fn store_in_library(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &known::Keys,
+    todo: &[usize],
+    slow: Option<&Path>,
+) -> bool {
     if !library_store_on() || todo.is_empty() {
-        return;
+        return true;
     }
     let done_file = dir.join("library-done.txt");
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
@@ -261,7 +298,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Key
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
     if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
         println!("the pipeline library is not written for this translation (its store failed twice)");
-        return;
+        return slow.is_none();
     }
     println!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
     let began = Instant::now();
@@ -271,11 +308,39 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Key
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
         println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
-        return;
+        return slow.is_none();
     }
-    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
-        if kept {
-            there.push(n);
+    let append = |file: &Path, text: String| {
+        let noted = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = noted {
+            println!("the pipeline library's lists could not be written: {e}");
+        }
+    };
+    // In the library for the translation, and seen by this name's driver cache.
+    let note = |there: &[usize]| {
+        for (file, of) in [(&done_file, fingerprint), (&dir.join("warm-done.txt"), mark)] {
+            append(file, there.iter().map(|&n| format!("{of} {}\n", keys[n])).collect());
+        }
+    };
+    let (mut noted, mut refused) = (0, 0);
+    let (_, ended) = child(todo, Some(&listed), |told| {
+        let Told::Made(n, ms, kept) = told else {
+            note(&there[noted..]);
+            noted = there.len();
+            return;
+        };
+        match kept {
+            1 => there.push(n),
+            // Made, but not for the library: the driver's own cache has it.
+            2 => append(&dir.join("warm-done.txt"), format!("{mark} {}\n", keys[n])),
+            _ => refused += 1,
+        }
+        if let Some(slow) = slow.filter(|_| ms >= SLOW_MS) {
+            append(slow, format!("\n{} {ms:.0}\n", keys[n]));
         }
         count += 1;
         if count % 1000 == 0 {
@@ -289,26 +354,19 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &known::Key
     let _ = std::fs::remove_file(&listed);
     match ended {
         None => {
-            // In the library for the translation, and seen by this name's driver cache.
-            for (file, of) in [(done_file, fingerprint), (dir.join("warm-done.txt"), mark)] {
-                let lines: String = there.iter().map(|&n| format!("{of} {}\n", keys[n])).collect();
-                let noted = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file)
-                    .and_then(|mut f| f.write_all(lines.as_bytes()));
-                if let Err(e) = noted {
-                    println!("the pipeline library's lists could not be written: {e}");
-                }
-            }
+            note(&there[noted..]);
             println!(
-                "{} of {} in the pipeline library, written in {:.0} s",
+                "{} of {} in the pipeline library, written in {:.0} s ({refused} have no host pipeline)",
                 there.len(),
                 todo.len(),
                 began.elapsed().as_secs_f64()
             );
+            true
         }
-        Some(why) => println!("the pipeline library was not written ({why}): the game makes those pipelines itself"),
+        Some(why) => {
+            println!("the pipeline library was not written to its end ({why}); {noted} pipelines of this precompile are in it");
+            false
+        }
     }
 }
 
@@ -327,9 +385,21 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let mut out = std::io::stdout();
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = std::env::var("LEONIDA_WARM_STORE_JOBS").ok().and_then(|v| v.trim().parse().ok());
+    let mut saved = Instant::now();
     known::store(dir, &these, jobs.unwrap_or(cores * 2 / 3), |n, ms, there| {
-        let told = writeln!(out, "made {n} {ms:.2} {}", u8::from(there));
-        if told.and_then(|()| out.flush()).is_err() {
+        let kept = match there {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        let mut told = writeln!(out, "made {n} {ms:.2} {kept}").and_then(|()| out.flush());
+        if saved.elapsed() >= SAVE_EVERY {
+            // All told so far was put into it before it is written.
+            known::save_library();
+            told = told.and_then(|()| writeln!(out, "saved")).and_then(|()| out.flush());
+            saved = Instant::now();
+        }
+        if told.is_err() {
             std::process::exit(1);
         }
     });
@@ -362,8 +432,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// BTA: whether a precompile makes its pipelines in one pass, straight into the library (`LEONIDA_WARM_ONE_PASS`, on
+/// unless `0`).
+fn one_pass() -> bool {
+    std::env::var("LEONIDA_WARM_ONE_PASS").map_or(true, |v| v.trim() != "0")
+}
+
+/// How often the library is written while pipelines are put into it.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+
+/// What a precompile's process says.
+enum Told {
+    /// A pipeline's number, its milliseconds, and 0: it got no host pipeline, 1: it has one (a store: in the library),
+    /// 2: a store made it, but the library does not take it.
+    Made(usize, f64, u8),
+    /// All it made so far is in the library's file.
+    Saved,
+}
+
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(Told)) -> (usize, Option<String>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
@@ -402,12 +490,15 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
             let mut words = line.split(' ');
+            if line == "saved" {
+                each(Told::Saved);
+            }
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+                && let (Ok(n), Ok(ms), Ok(there)) = (n.parse(), ms.parse(), there.parse())
             {
                 made += 1;
-                each(n, ms, there == "1");
+                each(Told::Made(n, ms, there));
             }
         }
         over.store(true, Ordering::Relaxed);
