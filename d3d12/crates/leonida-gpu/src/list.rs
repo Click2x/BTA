@@ -2024,7 +2024,16 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn query_mark(this: This, heap: This, kind: u32, index: u32) {
+    // BTA (8 Dec 2026): a timestamp (only `EndQuery` takes one) is taken by the card here when
+    // `LEONIDA_REAL_GPU_TIME` is on (`host::gputime`), and given to the title when resolved.
+    #[cfg(windows)]
+    if kind == 2 {
+        crate::host::gputime::mark(host_list(this), heap as usize, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -2035,9 +2044,9 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 /// not measured ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -2068,6 +2077,14 @@ extern "system" fn resolve_queries(
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
+            #[cfg(windows)]
+            let what = match what {
+                Written::GpuTimestamp => crate::host::gputime::marked(heap as usize, first + i as u32)
+                    .map_or(what, Written::Card),
+                other => other,
+            };
+            #[cfg(not(windows))]
+            let _ = (heap, first);
             defer_write(this, at as u64, what, 8);
         }
     }
@@ -2800,6 +2817,11 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
+        // BTA (8 Dec 2026): with `LEONIDA_REAL_GPU_TIME`, the card's own clock here (`host::gputime`).
+        #[cfg(windows)]
+        GPU_TIMESTAMP if crate::host::gputime::on() => {
+            host_list(this).and_then(crate::host::gputime::stamp).map_or(Written::GpuTimestamp, Written::Card)
+        }
         GPU_TIMESTAMP => Written::GpuTimestamp,
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),

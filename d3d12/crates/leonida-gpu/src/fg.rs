@@ -1817,6 +1817,22 @@ pub(crate) fn snapshot(list: &crate::host::HostList, depth: u64, motion: u64) {
     }
 }
 
+/// BTA (8 Dec 2026): [`snapshot`] for the G-buffer pass (Series X: the title upscales by itself, no upscale of ours
+/// hands anything over), called when the list that drew the pass closes. Until 8 Dec only upscales were copied, so
+/// on this path FidelityFX read the title's textures at the present, when they can hold the next frame's pass already
+/// (smears and torn edges around everything that moves, owner's photo of 8 Dec). Smaller passes of the same kind
+/// (960x960, 1024x1024) are left out: the present tags the largest.
+pub(crate) fn snapshot_gbuffer(list: &crate::host::HostList, depth: u64, motion: u64, size: [u32; 2]) {
+    if !collecting() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
+        return;
+    }
+    let largest = LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.render);
+    if largest.is_some_and(|r| u64::from(size[0]) * u64::from(size[1]) < u64::from(r[0]) * u64::from(r[1])) {
+        return;
+    }
+    snapshot(list, depth, motion);
+}
+
 /// Leonida: whether upscales and the G-buffer pass hand their depth, motion vectors and numbers over: Streamline
 /// presents ([`active`]), or FidelityFX's frame interpolation swap chain does (`crate::fsr`).
 pub(crate) fn collecting() -> bool {

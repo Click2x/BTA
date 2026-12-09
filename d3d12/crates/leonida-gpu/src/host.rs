@@ -5497,6 +5497,7 @@ pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::beside_line as send_beside_line;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod gputime;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -8614,6 +8615,12 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // BTA (8 Dec 2026): frame generation's own copy of a G-buffer pass's depth and motion vectors, taken behind
+        // the pass in its own list (`crate::fg::snapshot_gbuffer`).
+        let gbuffer = *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((depth, motion, size)) = gbuffer {
+            crate::fg::snapshot_gbuffer(self, depth, motion, size);
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -12830,6 +12837,7 @@ impl Meter {
             card_clock_line(frames, ms);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
+            gputime::line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

@@ -1150,7 +1150,14 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     unsafe { out.write(TIMESTAMP_FREQUENCY) };
     S_OK
 }
-const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
+pub(crate) const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
+
+/// The title's GPU clock now: [`TIMESTAMP_FREQUENCY`] ticks since the process's first timestamp.
+pub(crate) fn title_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
+}
 
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
@@ -1159,6 +1166,10 @@ pub(crate) enum Written {
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
+    /// BTA (8 Dec 2026): the card's own timestamp in that slot of `host::gputime`'s ring, in the same
+    /// clock (`LEONIDA_REAL_GPU_TIME`); [`Written::GpuTimestamp`] if it has none.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Card(u32),
     /// The CPU's performance counter.
     SystemTimestamp,
 }
@@ -1169,12 +1180,27 @@ impl Written {
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now = title_now();
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
-                as_loaded(now, at as usize, gpu_load())
+                let v = as_loaded(now, at as usize, gpu_load());
+                #[cfg(windows)]
+                crate::host::gputime::wrote(at as usize, v);
+                v
+            }
+            Written::Card(slot) => {
+                #[cfg(windows)]
+                let real = crate::host::gputime::title_ticks(slot);
+                #[cfg(not(windows))]
+                let real: Option<u64> = { let _ = slot; None };
+                match real {
+                    Some(v) => {
+                        #[cfg(windows)]
+                        crate::host::gputime::wrote(at as usize, v);
+                        v
+                    }
+                    None => return Written::GpuTimestamp.write(at, bytes),
+                }
             }
             Written::SystemTimestamp => system_timestamp(),
         };
