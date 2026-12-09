@@ -6791,18 +6791,35 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true, mode);
         }
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_MESH_EMPTY`, 8 Dec): each of the title's mesh
+        // executions reads one record of zeros instead of its own, so its binds and pipeline stay and no group
+        // runs. Against LEONIDA_EXP_MESH_SKIP (the whole draw left out) it splits the mesh card time into the
+        // programs' work and the per-draw state. Picture wrong while on.
+        #[cfg(feature = "diagnostics")]
+        let emptied = kind == MESH
+            && crate::ab::pick("LEONIDA_EXP_MESH_EMPTY") == Some(true)
+            && empty_record().is_some_and(|zero| {
+                // SAFETY: an open list with everything set; a buffer of zeros larger than any record, kept
+                // for good, read through implicit promotion from the common state.
+                unsafe { list.list.ExecuteIndirect(&signature, 1, &zero.0, 0, None::<&ID3D12Resource>, 0) };
+                true
+            });
+        #[cfg(not(feature = "diagnostics"))]
+        let emptied = false;
+        if !emptied {
+            // SAFETY: an open list with everything set; the scratch buffer and
+            // host copies are kept alive by the list, and the signature is cached.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_EMPTY_INDIRECT`): after each of the title's
         // mesh executions one more of the same signature, whose record launches nothing (a buffer of
         // zeros): what an indirect execution costs the card by itself, its work aside.

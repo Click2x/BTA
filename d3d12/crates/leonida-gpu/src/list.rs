@@ -1994,10 +1994,18 @@ fn note_kind(this: This, what: usize) {
 /// running them beside the drawing could save (BTA, 2026-12-07).
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skip_compute_queue(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
     // SAFETY: one of our lists.
-    !this.is_null()
-        && unsafe { (*this.cast::<List>()).kind } == 2
-        && crate::ab::pick("LEONIDA_EXP_SKIP_COMPUTE_QUEUE") == Some(true)
+    let kind = unsafe { (*this.cast::<List>()).kind };
+    // (8 Dec, Fable plan step 4: `LEONIDA_EXP_SKIP_DIRECT_DISPATCH` leaves out the dispatches of every other
+    // list instead, the small compute jobs between the draws: the most reordering or merging them could save.)
+    if kind == 2 {
+        crate::ab::pick("LEONIDA_EXP_SKIP_COMPUTE_QUEUE") == Some(true)
+    } else {
+        crate::ab::pick("LEONIDA_EXP_SKIP_DIRECT_DISPATCH") == Some(true)
+    }
 }
 
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
