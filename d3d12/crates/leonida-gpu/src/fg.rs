@@ -1035,10 +1035,27 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             };
             Some((l, look(l.depth)?, look(l.motion)?))
         });
+        // BTA (9 Dec 2026): our copies of this frame's depth and motion vectors, taken when the list that drew them
+        // closed ([`snapshot_gbuffer`], [`snapshot`]): a fresh one if this present has one, else the last one again
+        // (a present with no new pass shows the same frame's).
+        let own: Option<(ID3D12Resource, ID3D12Resource)> = {
+            let mut last = lock(&DLSS_OWN);
+            if fresh && let Some(new) = lock(&SNAPSHOTS).ready.take() {
+                last.0 = Some(new);
+                if !DLSS_OWN_TOLD.swap(true, Ordering::Relaxed) {
+                    tracing::info!(index, "frame generation (DLSS): tagged with our copies of the depth and motion vectors (first present)");
+                }
+            }
+            last.0.clone()
+        };
         if let Some((l, (depth, depth_state), (motion, motion_state))) = found {
             let r = fg.sl.set_constants(&constants(l), token, &VIEWPORT);
-            let mut depth_res = sl::Resource::d3d12_tex2d(depth.texture.as_raw(), depth_state);
-            let mut motion_res = sl::Resource::d3d12_tex2d(motion.texture.as_raw(), motion_state);
+            let (depth_raw, depth_state, motion_raw, motion_state) = match own.as_ref() {
+                Some((d, m)) => (d.as_raw(), SNAPSHOT_READ, m.as_raw(), SNAPSHOT_READ),
+                None => (depth.texture.as_raw(), depth_state, motion.texture.as_raw(), motion_state),
+            };
+            let mut depth_res = sl::Resource::d3d12_tex2d(depth_raw, depth_state);
+            let mut motion_res = sl::Resource::d3d12_tex2d(motion_raw, motion_state);
             let extent = Some(sl::Extent { top: 0, left: 0, width: l.render[0], height: l.render[1] });
             let mut tags = vec![
                 sl::ResourceTag::new(&mut depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, extent),
@@ -1083,6 +1100,15 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     }
     let _ = fg.sl.pcl_set_marker(sl::PCLMarker::ePresentStart, token);
 }
+
+/// BTA (9 Dec 2026): the copies DLSS-G was last tagged with ([`present_start`]); held so a present with no new pass
+/// reuses them, and so they live through the present.
+struct DlssOwn(Option<(ID3D12Resource, ID3D12Resource)>);
+static DLSS_OWN: Mutex<DlssOwn> = Mutex::new(DlssOwn(None));
+
+// SAFETY: D3D12 resources may be used from any thread; behind its lock.
+unsafe impl Send for DlssOwn {}
+static DLSS_OWN_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// The present now ending had constants and tags.
 static PRESENT_TAGGED: AtomicBool = AtomicBool::new(false);
@@ -1750,7 +1776,10 @@ fn snapshot_on() -> bool {
 /// BTA: after an upscale recorded in `list` that read the title's `depth` and `motion`: copies them for the next
 /// present ([`inputs_for_present`]). FidelityFX's generation only; Streamline takes its tags itself.
 pub(crate) fn snapshot(list: &crate::host::HostList, depth: u64, motion: u64) {
-    if !crate::fsr::live_swap_chain() || !snapshot_on() || depth == 0 || motion == 0 {
+    // BTA (9 Dec 2026): for DLSS frame generation (Streamline) too, not only FSR 3's swap chain: until now DLSS-G was
+    // tagged the title's own textures at the present, which can hold the next frame's pass by then (the picture
+    // jumped around everything that moves; owner, release check of 9 Dec).
+    if !collecting() || !snapshot_on() || depth == 0 || motion == 0 {
         return;
     }
     let titles = [depth as usize as crate::object::This, motion as usize as crate::object::This];
