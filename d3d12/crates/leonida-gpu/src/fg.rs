@@ -1593,6 +1593,16 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
     }
 }
 
+/// BTA: the same for FSR 3 frame generation, which has no Streamline ([`present_start`] returns at once then, so
+/// the draws were never looked at and its generated frames moved the interface with the scene): the copy of
+/// `presented` without the interface that belongs to this present, a copy's destination, if any.
+pub(crate) fn hudless_for_fsr(presented: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+    if !crate::fsr::live_swap_chain() || state().is_some() {
+        return None;
+    }
+    hudless_at_present(crate::fsr::wanted_last(), presented).map(|h| h.texture)
+}
+
 /// Every 300 presents while the picture without the interface is wanted: what was copied and tagged.
 fn log_hudless(index: u32) {
     if !hudless_switch() {

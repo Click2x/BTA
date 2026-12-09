@@ -406,8 +406,15 @@ fn generation_rect(
     swap_chain: &IDXGISwapChain3,
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
+    picture: Option<[u32; 4]>,
 ) -> Rect {
-    let whole = Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 };
+    // BTA: with bars at the picture's sides (a window of another shape), the picture: the bars were taken for
+    // part of the scene and torn along with it (9 Dec, on 3414x1440).
+    let [left, _, across, _] = picture.unwrap_or([0, 0, size[0], size[1]]);
+    let whole = match picture {
+        Some([x, y, w, h]) => Rect { left: x as i32, top: y as i32, width: w as i32, height: h as i32 },
+        None => Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
+    };
     if std::env::var_os("LEONIDA_FSR_BARS").is_some_and(|v| v == "0") || size[0] == 0 || size[1] == 0 {
         return whole;
     }
@@ -473,7 +480,7 @@ fn generation_rect(
     }
     let column = bar_column_bytes(size[1]);
     for (c, part) in BAR_COLUMNS.iter().enumerate() {
-        let x = ((size[0] as f32 * part) as u32).min(size[0] - 1);
+        let x = (left + (across as f32 * part) as u32).min(size[0] - 1);
         let dst = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed for the call; the slot's buffer outlives the list (kept in `BARS`).
             pResource: unsafe { std::mem::transmute_copy(&bars.slots[slot].0) },
@@ -498,8 +505,99 @@ fn generation_rect(
     bars.slots[slot].1 = true;
     match bars.now {
         (0, 0) => whole,
-        (top, bottom) => Rect { left: 0, top: top as i32, width: size[0] as i32, height: (size[1] - top - bottom) as i32 },
+        (top, bottom) => Rect { left: left as i32, top: top as i32, width: across as i32, height: (size[1] - top - bottom) as i32 },
     }
+}
+
+/// Our textures of the back buffer's size with the picture without the interface between black bars.
+struct Framed {
+    size: [u32; 2],
+    place: [u32; 4],
+    format: i32,
+    textures: [ID3D12Resource; 3],
+    next: usize,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Framed {}
+
+static FRAMED: Mutex<Option<Framed>> = Mutex::new(None);
+
+/// BTA: `texture` (the picture without the interface, in `state`) copied into the middle of a texture of the back
+/// buffer's `size`, at `place`, black around it as the back buffer is: FidelityFX compares the two pixel by pixel.
+/// The result stays a copy's destination. `None`: it could not be made, or the picture is no `place` in size.
+fn framed_hudless(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    state: u32,
+    size: [u32; 2],
+    place: [u32; 4],
+    keep: &dyn Fn(&ID3D12Resource),
+) -> Option<ID3D12Resource> {
+    // SAFETY: a live texture.
+    let from = unsafe { texture.GetDesc() };
+    let [left, top, width, height] = place;
+    if [from.Width as u32, from.Height] != [width, height] || left + width > size[0] || top + height > size[1] {
+        return None;
+    }
+    let mut guard = FRAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|f| f.size != size || f.place != place || f.format != from.Format.0) {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC { Width: u64::from(size[0]), Height: size[1], Alignment: 0, Flags: D3D12_RESOURCE_FLAG_NONE, ..from };
+        let make = || {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a texture; zeroed by the system (no CREATE_NOT_ZEROED): black bars.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made) }.ok()?;
+            made
+        };
+        let (Some(a), Some(b), Some(c)) = (make(), make(), make()) else {
+            once!(warn, "FSR 3 frame generation: no texture for the picture without the interface between bars");
+            return None;
+        };
+        tracing::info!(?size, ?place, "FSR 3 frame generation: the picture without the interface is given between the bars");
+        // Those of before may still be read by presents on their way.
+        if let Some(old) = guard.take() {
+            old.textures.iter().for_each(keep);
+        }
+        *guard = Some(Framed { size, place, format: from.Format.0, textures: [a, b, c], next: 0 });
+    }
+    let framed = guard.as_mut()?;
+    let into = framed.textures[framed.next].clone();
+    framed.next = (framed.next + 1) % framed.textures.len();
+    keep(&into);
+    keep(texture);
+    let before = D3D12_RESOURCE_STATES(state as i32);
+    let barrier = |a, b| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed for the call.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: a,
+                StateAfter: b,
+            }),
+        },
+    };
+    let at = |t: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed for the call.
+        pResource: unsafe { std::mem::transmute_copy(t) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: live textures of one format, in the states named; the picture fits at its place (checked above).
+    unsafe {
+        if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            list.ResourceBarrier(&[barrier(before, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        list.CopyTextureRegion(&at(&into), left, top, 0, &at(texture), None);
+        if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, before)]);
+        }
+    }
+    Some(into)
 }
 
 /// `LEONIDA_FSR_FRAMEGEN=1` at the start.
@@ -513,9 +611,26 @@ fn asked() -> bool {
 fn wanted_now() -> bool {
     let n = PRESENTS.fetch_add(1, Relaxed);
     if n.is_multiple_of(8) {
-        WANTED.store(std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1"), Relaxed);
+        WANTED.store(std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1") && !held_off(), Relaxed);
     }
     WANTED.load(Relaxed)
+}
+
+/// What [`wanted_now`] last said.
+pub(crate) fn wanted_last() -> bool {
+    WANTED.load(Relaxed)
+}
+
+/// BTA, diagnostics: generation is off while the file `LEONIDA_FSR_OFF_FILE` names is there (a run's on/off
+/// comparison from outside the game).
+fn held_off() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        return FILE.get_or_init(|| std::env::var_os("LEONIDA_FSR_OFF_FILE").map(PathBuf::from)).as_ref().is_some_and(|f| f.exists());
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
 }
 
 /// `LEONIDA_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
@@ -756,7 +871,8 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// Into `list` (the presenter's last list before `Present`, on the swap chain's queue): with a fresh upscale, the
 /// frame's prepare dispatch from its depth and motion vectors, then the frame's configuration (generation on or
 /// off) for the back buffer of `size` and `format`. `hudless` is the colour without the interface and its state
-/// (Series S's base plane), if there is one. `keep` holds a texture until `list` has run.
+/// (Series S's base plane), if there is one. `picture` is where in the back buffer the picture lies (left, top,
+/// width, height) when there are bars at its sides (`crate::aspect`). `keep` holds a texture until `list` has run.
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -764,6 +880,7 @@ pub(crate) fn before_present(
     size: [u32; 2],
     format: DXGI_FORMAT,
     hudless: Option<(&ID3D12Resource, u32)>,
+    picture: Option<[u32; 4]>,
     keep: &dyn Fn(&ID3D12Resource),
 ) {
     if !SWAP_CHAIN.load(Acquire) {
@@ -771,6 +888,14 @@ pub(crate) fn before_present(
     }
     let Some(ffx) = FFX.get() else { return };
     let wanted = wanted_now();
+    let framed = match (hudless, picture) {
+        (Some((t, state)), Some(place)) if wanted => framed_hudless(device, list, t, state, size, place, keep),
+        _ => None,
+    };
+    let hudless = match &framed {
+        Some(t) => Some((t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)),
+        None => hudless,
+    };
     // Of the back buffer's size only (FidelityFX compares the two pixel by pixel).
     let hudless = hudless.filter(|(t, _)| {
         // SAFETY: a live texture.
@@ -883,7 +1008,7 @@ pub(crate) fn before_present(
     let on = prepared && wanted;
     // BTA: between the cinematic bars, when there are any.
     let generation_rect = if on {
-        generation_rect(device, swap_chain, list, size)
+        generation_rect(device, swap_chain, list, size, picture)
     } else {
         Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 }
     };

@@ -13518,7 +13518,15 @@ impl Host {
             }
             // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
             // last on the list before `Present`. Series S's base plane is the colour without the interface.
-            let hudless = (composed && whole).then_some((texture, state_u32));
+            // BTA: Series X lays its interface into the one texture it presents: the copy made in front of that
+            // draw stands for it (crate::fg::hudless_for_fsr).
+            let copied = crate::fg::hudless_for_fsr((!composed).then_some(texture));
+            let hudless = match &copied {
+                Some(t) => Some((t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)),
+                None => composed.then_some((texture, state_u32)),
+            };
+            // With bars, where in the buffer the picture is.
+            let picture = (!whole).then_some([placed.left, placed.top, width, height]);
             crate::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
@@ -13526,6 +13534,7 @@ impl Host {
                 [placed.width, placed.height],
                 format,
                 hudless,
+                picture,
                 &|t: &ID3D12Resource| copy.keep(t),
             );
             copy.close();
