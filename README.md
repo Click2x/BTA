@@ -73,6 +73,10 @@ For DLSS and frame generation, double-click these once. Each fetches its maker's
 - `d3d12\Get-AMD-FSR.cmd`: AMD's FSR 3 frame generation files, about 30 MB from AMD's GitHub. With them, frame generation is
   on by default on cards without DLSS frame generation (RTX 20 and 30). `-NoFrameGen` turns it off.
 
+On an NVIDIA card, if the game closes by itself with error `0x887A0005`, double-click
+`d3d12\Set-NVIDIA-ShaderHeap.cmd` once. It raises the driver's shader heap for `leonida.exe` from 512 MB to 2048 MB,
+which other projects found to stop most of these crashes. Add `remove` to undo it.
+
 To update later, choose **Update** in the menu (step by step: **[UPDATING.md](UPDATING.md)**). A copy downloaded as a ZIP
 can't update itself, so clone it with git once, as above. Clones of the old address still update: GitHub forwards it here.
 
@@ -102,7 +106,7 @@ The recompilation work belongs to them, not to this repository's additions.
   on, and its maintainers' continuation of the original Leonida by NotRexed and contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its forks: the Direct3D 12 runtime.
   [d3d12/README.md](d3d12/README.md) lists every project whose work was taken, and each such commit names its source.
-- **larp** by CNF: the graphics heap feed method.
+- **larp** by CNF: the graphics heap feed method, and the NVIDIA shader heap setting (from Darner).
 - **[rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer)** by breadbbbb (git submodule), Mesa, libHttpClient, LLVM
   and SPIRV-Tools.
 - NVIDIA's DLSS/Streamline and AMD's FidelityFX files are fetched from their makers by the `Get-*.cmd` scripts under their

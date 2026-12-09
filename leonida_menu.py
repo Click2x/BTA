@@ -22,6 +22,7 @@ sys.path.insert(0, ROOT)
 import make_game as mg  # noqa: E402  (importing it runs nothing; main() is guarded)
 import bta_update  # noqa: E402  (BTA: Update)
 import bta_buildcheck  # noqa: E402  (BTA: Check my build)
+import bta_nvheap  # noqa: E402  (BTA: NVIDIA's shader heap)
 BUILD_ID = bta_update.build_id(ROOT)   # the same id the runtime shows in its window and log
 
 DATA = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Leonida")
@@ -1603,6 +1604,16 @@ def step_frame_files(st):
             line("warn", label, "left out: d3d12\\%s gets it later" % cmd)
 
 
+def line_shader_heap():
+    """BTA: NVIDIA's shader heap for the game, and what raises it. Says nothing on a PC without an NVIDIA driver."""
+    try:
+        mb = bta_nvheap.current()
+    except Exception:  # only information: it never stops a start
+        return
+    line("ok" if mb else "info", "NVIDIA shader heap", bta_nvheap.describe(mb) + ("" if mb else
+         " (if the game closes by itself with 0x887A0005, d3d12\\Set-NVIDIA-ShaderHeap.cmd raises it)"))
+
+
 def screen_play(st):
     heading("Play (Direct3D 12)")
     for text in ("This runs the game on Leonida's Direct3D 12 runtime (d3d12/), the one that plays: it builds the runtime "
@@ -1647,6 +1658,7 @@ def screen_play(st):
             return
     line("ok", "C++ build tools", "found")
     step_frame_files(st)
+    line_shader_heap()
     series_x = yesno("Use the Series X profile (the console's own settings; Series S is lighter)", st.get("d3d12_series_x", True))
     st["d3d12_series_x"] = series_x
     save(st)
