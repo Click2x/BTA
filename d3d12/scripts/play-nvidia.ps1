@@ -251,6 +251,9 @@ $settings = @{
     # (the hero's house, guard on and off by turns of 3 s in one run, rf2-rab1/rab2, 2026-11-28). It only ran since the
     # guard follows the indirect dispatch the title uses for that program (draw.rs).
     LEONIDA_REFLECT_MOST = '0.5'
+    # The same for see-through surfaces (glasses, badges, plastic): the sky glowed in them in dark rooms. At 1 the
+    # interview matches other ports and the outdoor shots kept their look (films of 2026-12-10).
+    LEONIDA_GLASS_MOST = '1'
     # Leonida: the light of glass, particles and the dust in a room's air no more than 4 times the light around
     # (ambient.rs, after CS_SpatialFilterAlpha; KyleS98/VIctory-Neo a6e85c6). Without rays the title's volume for it
     # holds the open sky everywhere: white specks all over every room. Inside the hero's house, on and off by turns of 3 s
