@@ -3350,10 +3350,47 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     false
 }
 
+/// Whether the memory at `at` is private (a heap's, a thread's stack) and so
+/// never ours to guard. The title can ask about a range that is no longer
+/// all its own: [`is_view`] looks at what is mapped first in it, and what
+/// follows can be anybody's. One such range ran on over the stack of a
+/// thread of ours, which then died writing to it, as no fault there is
+/// taken for the title's (10 Dec 2026: a view of 4 MB, some 3 MB behind
+/// its start). The question is about the allocation, not its pages:
+/// Windows walks no page tables for it. No answer: not private, as before.
+fn private(at: usize) -> bool {
+    /// The start of `MEMORY_REGION_INFORMATION`, which every version answers.
+    #[repr(C)]
+    struct Region {
+        base: usize,
+        protect: u32,
+        kind: u32,
+        size: usize,
+        commit: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryVirtualMemory(process: isize, at: *const u8, class: i32, out: *mut Region, len: usize, got: *mut usize) -> i32;
+    }
+    /// `MemoryRegionInformation`.
+    const REGION: i32 = 3;
+    let mut region = Region { base: 0, protect: 0, kind: 0, size: 0, commit: 0 };
+    // SAFETY: our own process (-1), an out pointer of that size; it reads nothing at `at`.
+    let status = unsafe { NtQueryVirtualMemory(-1, at as *const u8, REGION, &mut region, size_of::<Region>(), std::ptr::null_mut()) };
+    // (Private is bit 0 of the kind by the headers; Windows 11 26200 says
+    // `MEM_PRIVATE`, as `VirtualQuery` does, and `MEM_MAPPED` for a view.)
+    status >= 0 && region.kind & (1 | windows_sys::Win32::System::Memory::MEM_PRIVATE) != 0
+}
+
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
+        // (A change of protection is made within one allocation or not at
+        // all, so the first block speaks for the run.)
+        if private(from * BLOCK) {
+            return false;
+        }
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -4877,6 +4914,49 @@ mod tests {
             VirtualQuery(at as *const _, &mut info, size_of_val(&info));
             info.Protect
         }
+    }
+
+    /// A range the title asks about can run on over memory that is not its
+    /// own any more (a stack, a heap): that stays writable.
+    #[test]
+    fn private_memory_behind_a_view_is_not_guarded() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_READONLY,
+        };
+        // View, hole, private, view.
+        let p = placeholder(4);
+        let mut sections = Vec::new();
+        for block in [0, 3] {
+            // SAFETY: a section of one block mapped over our placeholder.
+            unsafe {
+                let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+                let got = MapViewOfFile3(
+                    section,
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    (p + block * BLOCK) as *const _,
+                    0,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(got.Value as usize, p + block * BLOCK);
+                sections.push(section);
+            }
+        }
+        private_at(p + 2 * BLOCK, PAGE_READWRITE);
+        assert!(private(p + 2 * BLOCK));
+        assert!(!private(p));
+        // Twice: what was left alone is asked about again.
+        for _ in 0..2 {
+            let written = guard(p, p + 4 * BLOCK).expect("it begins in a view");
+            assert!(written.contains(&((p + 2 * BLOCK) / PAGE)) || written.contains(&((p + 2 * BLOCK) / BLOCK)), "not watched, so always written");
+            assert_eq!(protection(p), PAGE_READONLY);
+            assert_eq!(protection(p + 2 * BLOCK), PAGE_READWRITE);
+            assert_eq!(protection(p + 3 * BLOCK), PAGE_READONLY);
+        }
+        title_memory_unmapping(p, 4 * BLOCK);
     }
 
     /// Guarded blocks that follow each other are opened together where they
