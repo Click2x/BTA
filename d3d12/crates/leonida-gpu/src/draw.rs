@@ -2156,6 +2156,29 @@ fn painted_every() -> u64 {
     })
 }
 
+/// Frames after its last change for which a painted texture is looked at in every frame ([`painted_wait`]).
+const PAINTED_BUSY: u64 = 16;
+
+/// Frames to the next look at a painted texture found as it was, `since` frames after its last upload: the next
+/// one while it changed lately, then [`painted_every`] (`every`).
+///
+/// BTA (2026-12-09): the title draws its CPU's occluders into three maps in turn, one a frame, and its depth pyramid
+/// (42683eebec081520) joins them to the card's depth for the culling passes. Looked at every 8 frames, each map was
+/// up to 9 frames old, and near plants went missing for single frames: in 37 of 2,332 frames on the balcony (54 of
+/// 2,335 at a fixed resolution), 21 of 2,417 without the pyramid, none of 2,394 with this.
+fn painted_wait(since: u64, every: u64) -> u64 {
+    if since <= PAINTED_BUSY { 1 } else { every }
+}
+
+#[cfg(test)]
+#[test]
+fn a_texture_painted_lately_is_looked_at_in_every_frame() {
+    // One of three maps in turn: a change every third frame, never missed.
+    assert!((1..=3).all(|since| painted_wait(since, 8) == 1));
+    assert_eq!(painted_wait(PAINTED_BUSY, 8), 1);
+    assert_eq!(painted_wait(PAINTED_BUSY + 1, 8), 8);
+}
+
 /// The memory (start addresses) of textures a look found painted, with
 /// [`painted_every`]: one uploaded there again starts at that pace, under
 /// whatever slot, and not by [`RECHECK_FRAMES`] (the mark was a slot's, and a
@@ -4355,9 +4378,9 @@ impl State {
                 }
                 if now == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    // A texture found painted keeps its pace for good ([`painted_every`]).
+                    // A texture found painted keeps its pace for good ([`painted_wait`]).
                     let next = if looks == PAINTED && painted_every() > 0 {
-                        Some((painted_every(), PAINTED))
+                        Some((painted_wait(frame.saturating_sub(uploaded), painted_every()), PAINTED))
                     } else {
                         RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
                     };
