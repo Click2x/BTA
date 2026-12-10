@@ -7647,6 +7647,12 @@ impl Host {
         if !overlap {
             wait_sent();
         }
+        // Buffer views the title wrote into table slots after draws of the frame had read them (`crate::tablewrite`):
+        // what they view is brought up to date before the first of these lists, as a draw translated after the write
+        // would have had it.
+        if late && let Some(first) = runs.first() {
+            first.refreshes_first(crate::tablewrite::due());
+        }
         // Leonida: the copies of the picture without the interface these lists recorded, in
         // submission order; the next present of their texture tags the first (`crate::fg`).
         if crate::fg::hudless_wanted() {
@@ -8671,6 +8677,22 @@ impl HostList {
         let at = self.deferred().copies.len();
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// Puts `found` in front of the steps of this list, which is closed and not sent yet (`crate::tablewrite`), and
+    /// finds anew what its steps refresh, if that was kept at its close ([`list_fronts`]).
+    fn refreshes_first(&self, found: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
+        if found.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred
+            .copies
+            .splice(0..0, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        if deferred.fronts.is_some() {
+            let fronts = fronts_of(&deferred.copies);
+            deferred.fronts = Some(Box::new(fronts));
+        }
     }
 
     /// The refreshes that were still to come are put among the steps.

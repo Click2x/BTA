@@ -2164,8 +2164,8 @@ const PAINTED_BUSY: u64 = 16;
 ///
 /// BTA (2026-12-09): the title draws its CPU's occluders into three maps in turn, one a frame, and its depth pyramid
 /// (42683eebec081520) joins them to the card's depth for the culling passes. Looked at every 8 frames, each map was
-/// up to 9 frames old, and near plants went missing for single frames: in 37 of 2,332 frames on the balcony (54 of
-/// 2,335 at a fixed resolution), 21 of 2,417 without the pyramid, none of 2,394 with this.
+/// up to 9 frames old. Plants went missing for single frames in fewer frames with this, in single runs on the balcony
+/// (25 of 2,332 before, 7 of 2,394 with it), but not in none: what they were lost by is `crate::tablewrite`'s.
 fn painted_wait(since: u64, every: u64) -> u64 {
     if since <= PAINTED_BUSY { 1 } else { every }
 }
@@ -5463,6 +5463,10 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return false;
         };
+        // (Said before the record is read: `HostHeap::table_reads`.)
+        if crate::tablewrite::on() {
+            host.table_reads(index, crate::frame::current());
+        }
         let mirrored = host.mirror(index, handle, true);
         let went = mirrored.is_some();
         if let Some(view) = mirrored {

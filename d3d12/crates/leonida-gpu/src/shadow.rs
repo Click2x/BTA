@@ -4401,6 +4401,12 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// [`Shadow::refresh`] for a list whose steps are recorded already: the range to put among them
+    /// ([`HostList::refreshes_first`]).
+    pub(crate) fn refresh_range(&self, address: u64, len: u64) -> (u64, u64) {
+        (address, address + len.min(self.start + self.len - address))
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.

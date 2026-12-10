@@ -199,7 +199,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("LEONIDA_KEEP_SHOWN").unwrap_or(false))
+        phase: usize::from(crate::ab::pick("LEONIDA_KEEP_SHOWN").or(crate::ab::pick("LEONIDA_TABLE_WRITES")).unwrap_or(false))
             + 2 * usize::from(crate::ab::pick("LEONIDA_UPLOAD_AHEAD").unwrap_or(false)),
     };
     let _ = to.send(job);
@@ -364,12 +364,13 @@ fn watch(from: &mpsc::Receiver<Job>) {
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}, arm {}",
                     now.frame,
-                    now.ms as f64 / 1e3
+                    now.ms as f64 / 1e3,
+                    now.phase
                 );
             }
-            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
+            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 400 {
                 sets += 1;
                 save(before);
                 save(now);
@@ -380,7 +381,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             told = crate::host::now_ms();
             for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
                 tracing::info!(
-                    "pop watch, since the start, A/B LEONIDA_KEEP_SHOWN {} LEONIDA_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
+                    "pop watch, since the start, A/B LEONIDA_KEEP_SHOWN or LEONIDA_TABLE_WRITES {} LEONIDA_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
                     n & 1,
                     n >> 1,
                     s.frames,
