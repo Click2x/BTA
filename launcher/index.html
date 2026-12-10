@@ -399,7 +399,7 @@ function when(value, time) {   // seconds since 1970, or a local ISO time -> "27
 // The keys are those of the launcher's settings file (tools/leonida_launcher.py). Two controls stand for two keys
 // each: `console` (series_s, series_x) and `upscale` (dlss, off = -NoDlss, and dlss_mode, -Dlss <mode>).
 const DEFAULTS = { game_dir: "", data_dir: "", mods_dir: "", backdrop: "", background: "", series_s: false, series_x: false, dlss: true, dlss_mode: "", resolution: "",
-  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
+  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ray_tracing: false, real_gpu_time: false, quality: false, adapter: "", precompile: true,
   capture: false, log: false };
 const GROUPS = [
   { title: "Folders", fields: [
@@ -418,6 +418,8 @@ const GROUPS = [
       options: [["", "Default"], ["2160", "2160"], ["1440", "1440"], ["1080", "1080"], ["720", "720"], ["540", "540"], ["480", "480"]],
       help: "Holds the game at one height, and its own upscaler does the rest. Not used with a DLSS mode." },
     { key: "ray_tracing", kind: "switch", label: "Ray tracing", windows: true, help: "The game's real ray tracing. Slower, and shaders build for minutes the first time." },
+    { key: "real_gpu_time", kind: "switch", label: "Real graphics card time", windows: true,
+      help: "Tells the game how long your graphics card really takes, as on the console, so it can pick its own height on Series X. Both ran at the same speed in our tests." },
     { key: "quality", kind: "switch", label: "Careful drawing", windows: true, help: "Fewer stretched or jumping bodies, at a lower frame rate (-Quality)." } ] },
   { title: "Frames", fields: [
     { key: "frame_gen", kind: "seg", type: "int", label: "Frame generation", windows: true, options: [[0, "Default"], [-1, "Off"], [2, "2x"], [3, "3x"], [4, "4x"], [5, "5x"], [6, "6x"]],
@@ -456,6 +458,7 @@ function switchArgs(s) {
   if (!s.dlss) a.push("-NoDlss"); else if (s.dlss_mode) a.push("-Dlss", s.dlss_mode);
   if (s.frame_gen < 0) a.push("-NoFrameGen"); else if (s.frame_gen) a.push("-FrameGen", String(s.frame_gen));
   if (s.ray_tracing) a.push("-RayTracing");
+  if (s.real_gpu_time) a.push("-RealGpuTime");
   if (s.smooth_motion) a.push("-SmoothMotion");
   if (!s.precompile) a.push("-NoPrecompile");
   if (s.series_x && !s.series_s) a.push("-SeriesX");

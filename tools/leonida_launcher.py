@@ -55,6 +55,7 @@ DEFAULTS: dict = {
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
     "ray_tracing": False,    # -RayTracing
+    "real_gpu_time": False,  # -RealGpuTime
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
     "series_x": False,       # -SeriesX
@@ -252,6 +253,8 @@ def switch_args(settings: dict) -> list[str]:
         args += ["-FrameGen", str(settings["frame_gen"])]
     if settings["ray_tracing"]:
         args.append("-RayTracing")
+    if settings["real_gpu_time"]:
+        args.append("-RealGpuTime")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
@@ -956,6 +959,7 @@ def run_gui() -> int:
                       ("precompile", "Prepare shaders before starting (off = -NoPrecompile)"),
                       ("series_x", "Series X profile (-SeriesX, much slower)"),
                       ("quality", "Quality (-Quality, slower)"),
+                      ("real_gpu_time", "Real graphics card time (-RealGpuTime)"),
                       ("capture", "Capture: F9 saves a frame (-Capture)"),
                       ("log", "Log to a file (-Log)"))
             for index, (key, text) in enumerate(checks):

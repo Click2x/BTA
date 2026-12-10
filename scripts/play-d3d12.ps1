@@ -31,6 +31,8 @@
 # -Lowest        the lowest height of the title's own dynamic resolution (720 by default on Series X): it renders
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
+# -RealGpuTime   tells the title how long the graphics card really takes, as on the console: its dynamic resolution on
+#                Series X goes by that. Off by default here; on and off measured the same, standing still (2026-12-10).
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -Capture       F9 in the game saves that frame and the pictures it drew
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
@@ -67,6 +69,7 @@ param(
     [switch]$NoSmoothMotion,
     [switch]$NoDlss,
     [switch]$RayTracing,
+    [switch]$RealGpuTime,
     [switch]$Capture,
     [switch]$NoPrecompile,
     [switch]$Log,
@@ -113,10 +116,11 @@ $launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion)
 if (-not $SeriesS) {
     $launch.SeriesX = $true
     # 720 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
-    # (-Resolution) or DLSS makes the output (-Dlss). BTA (2026-12-09): from 720, as the console goes, now that the
-    # title sees its real GPU time; with -FrameGen too, which alone held 1440 lines of a 4K output.
+    # (-Resolution) or DLSS makes the output (-Dlss). BTA (2026-12-09): from 720, as the console goes
+    # (how it picks: -RealGpuTime); with -FrameGen too, which alone held 1440 lines of a 4K output.
     if (-not $Resolution -and -not $Lowest -and -not $Dlss) { $Lowest = '720' }
 }
+if ($RealGpuTime -and -not $More.ContainsKey('LEONIDA_REAL_GPU_TIME')) { $More.LEONIDA_REAL_GPU_TIME = '1' }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }

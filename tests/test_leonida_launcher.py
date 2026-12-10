@@ -69,10 +69,10 @@ class CommandTests(unittest.TestCase):
 
     def test_every_option_maps_to_its_switch(self):
         command = launcher.play_command(
-            settings(data_dir="E:/d", dlss=False, ray_tracing=True, smooth_motion=True, precompile=False,
+            settings(data_dir="E:/d", dlss=False, ray_tracing=True, real_gpu_time=True, smooth_motion=True, precompile=False,
                      series_x=True, quality=True, resolution="1440", capture=True, log=True),
             repo="R", windows=True)
-        self.assertEqual(command[6:], ["-Game", "D:/Games/GTA", "-Data", "E:/d", "-NoDlss", "-RayTracing",
+        self.assertEqual(command[6:], ["-Game", "D:/Games/GTA", "-Data", "E:/d", "-NoDlss", "-RayTracing", "-RealGpuTime",
                                        "-SmoothMotion", "-NoPrecompile", "-SeriesX", "-Quality",
                                        "-Resolution", "1440", "-Capture", "-Log"])
 
@@ -106,7 +106,7 @@ class CommandTests(unittest.TestCase):
 
     def test_switches_exist_in_the_script(self):
         text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
-        every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
+        every = settings(dlss=False, ray_tracing=True, real_gpu_time=True, smooth_motion=True, precompile=False, series_x=True,
                          quality=True, resolution="720", capture=True, log=True, aspect="32:9",
                          present_scale="fit", adapter="#1", frame_gen=2)
         newer = settings(series_s=True, dlss_mode="quality", frame_gen=-1)
