@@ -191,6 +191,7 @@ print("@@stage starting Starting the game")
 """
 
 
+@unittest.skipUnless(os.name == "nt", "starts and stops processes the Windows way (CREATE_NO_WINDOW, taskkill)")
 class StartTests(unittest.TestCase):
     """PLAY with a stand-in for bta_play.py in a temporary checkout: what it is given, and what happens to the saves."""
 
