@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game <folder with game_scarlett_master.exe>
 #
 # By default the game runs as on an Xbox Series X with a 2560x1440 output and its own dynamic resolution and temporal
-# upscaler: it renders between 1080 and 1440 lines by how long its frames take (-Lowest 1080); -SeriesS runs the
+# upscaler: it renders between 720 and 1440 lines by how long its frames take (-Lowest 720); -SeriesS runs the
 # lighter Series S profile instead, where the game renders its own 720p picture and DLSS takes it to 1080p.
 # -Resolution holds one rendered height instead (Series X: 1080 or 1440), -Lowest sets the lowest one. DLSS and DLSS
 # frame generation need a few of NVIDIA's own files that no repository may carry: d3d12\Get-NVIDIA-DLSS.cmd fetches
@@ -18,11 +18,10 @@
 # -NoDlss        the picture is stretched instead of going through DLSS
 # -Dlss          DLSS makes the output, on Series X too: quality (rendered at 1440 lines of the 2160), balanced
 #                (1296), performance (1080) or ultra (720). Leave -Resolution out with it.
-# -FrameGen      DLSS frame generation: 2 shows twice the frames rendered (up to 6 where the card does more). On
-#                Series X it needs the DLSS upscale and turns -Dlss quality on unless a mode is given. Without it, on
-#                RTX 40 and 50 cards with NVIDIA's files there, d3d12\scripts\play-nvidia.ps1 turns 2x on by itself
-#                on the title's own upscaler, held to 28 shown frames a second.
-# -NoFrameGen    no DLSS frame generation at all, the frames the game renders only
+# -FrameGen      DLSS frame generation: 2 shows twice the frames rendered (up to 6 where the card does more). Left
+#                out, d3d12\scripts\play-nvidia.ps1 turns 2x on by itself on either profile: DLSS's on RTX 40 and 50
+#                cards (and 20 and 30 with d3d12\Get-DLSS-FrameGen-RTX20-30.cmd), else FSR 3 if its files are there.
+# -NoFrameGen    no frame generation at all, the frames the game renders only
 # -MotionBlur    the game's own motion blur (left out by default: at this frame rate it smears in blocks on turns)
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
@@ -114,9 +113,9 @@ $launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion)
 if (-not $SeriesS) {
     $launch.SeriesX = $true
     # 720 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
-    # (-Resolution) or DLSS (which -FrameGen brings with it) makes the output. BTA (2026-12-09): from 720, as the
-    # console goes, now that the title sees its real GPU time.
-    if (-not $Resolution -and -not $Lowest -and -not $Dlss -and -not $FrameGen) { $Lowest = '720' }
+    # (-Resolution) or DLSS makes the output (-Dlss). BTA (2026-12-09): from 720, as the console goes, now that the
+    # title sees its real GPU time; with -FrameGen too, which alone held 1440 lines of a 4K output.
+    if (-not $Resolution -and -not $Lowest -and -not $Dlss) { $Lowest = '720' }
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }

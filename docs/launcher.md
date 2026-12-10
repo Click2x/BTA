@@ -34,8 +34,11 @@ Standard library only (`tools/leonida_launcher.py`).
   first), duplicate a container under a new name, delete (the folder is moved to `save-backups\deleted`, not erased),
   export and import a single blob, and a read-only hex and strings viewer. All of them are refused while the game
   is running.
+- **Frame generation** (the page's Settings, Frames): Default leaves it to the start script (2x: DLSS's where the card
+  has it, else FSR 3), Off is `-NoFrameGen`, 2x to 6x are `-FrameGen`.
 - **Tools**: fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
-  GitHub), rebuild the runtime (`d3d12\scripts\build-nvidia.ps1`), open the logs folder
+  GitHub), the RTX 20/30 frame generation mod (`d3d12\Get-DLSS-FrameGen-RTX20-30.cmd`) and AMD's FSR 3 files
+  (`d3d12\Get-AMD-FSR.cmd`), rebuild the runtime (`d3d12\scripts\build-nvidia.ps1`), open the logs folder
   (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The two scripts are Windows only.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
 

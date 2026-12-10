@@ -84,6 +84,13 @@ class CommandTests(unittest.TestCase):
                          ["-NoDlss", "-Resolution", "1080"])
         self.assertEqual(launcher.switch_args(settings(present_scale="stretch")), [])   # only with -Aspect
 
+    def test_frame_generation_default_and_off(self):
+        # 0, what every settings file written before -1 existed holds, is the script's own choice (2x where it runs)
+        self.assertEqual(launcher.switch_args(settings(frame_gen=0)), [])
+        self.assertEqual(launcher.switch_args(settings(frame_gen=-1)), ["-NoFrameGen"])
+        self.assertEqual(launcher.normalise({"frame_gen": -1})["frame_gen"], -1)
+        self.assertEqual(launcher.normalise({"frame_gen": -2})["frame_gen"], 0)
+
     def test_the_newer_settings_are_checked(self):
         got = launcher.normalise({"frame_gen": False, "dlss_mode": "max", "aspect": "21:9; calc", "adapter": 'a"b',
                                   "present_scale": "fill", "series_s": True, "series_x": True})
@@ -99,7 +106,7 @@ class CommandTests(unittest.TestCase):
         every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
                          quality=True, resolution="720", capture=True, log=True, aspect="32:9",
                          present_scale="fit", adapter="#1", frame_gen=2)
-        newer = settings(series_s=True, dlss_mode="quality")
+        newer = settings(series_s=True, dlss_mode="quality", frame_gen=-1)
         for arg in launcher.switch_args(every) + launcher.switch_args(newer):
             if arg.startswith("-") and arg[1:].isalpha():
                 self.assertIn("$" + arg[1:], text, arg)
@@ -117,7 +124,10 @@ class CommandTests(unittest.TestCase):
             launcher.play_command(settings(game_dir="  "), windows=True)
 
     def test_tools(self):
-        self.assertEqual(launcher.tool_command("get_dlss", repo="R", windows=True)[:2], ["cmd", "/c"])
+        for name, script in launcher.FETCH.items():
+            command = launcher.tool_command(name, repo=str(ROOT), windows=True)
+            self.assertEqual(command[:2], ["cmd", "/c"])
+            self.assertTrue((ROOT / "d3d12" / script).is_file(), script)
         self.assertTrue(launcher.tool_command("build", repo="R", windows=True)[-1].endswith("build-nvidia.ps1"))
         with self.assertRaises(ValueError):
             launcher.tool_command("build", windows=False)

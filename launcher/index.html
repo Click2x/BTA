@@ -431,18 +431,18 @@ const GROUPS = [
     { key: "mods_dir", kind: "path", label: "Mods folder", placeholder: "mods, in this repository", help: "Empty uses the repository's own." } ] },
   { title: "Picture", fields: [
     { key: "console", kind: "seg", label: "Console profile", options: [["x", "Series X"], ["s", "Series S"]],
-      help: "Series X renders 2560x1440 for a 3840x2160 output. Series S is lighter: the game's own 720p picture, taken to 1080p." },
+      help: "Series X renders 720 to 1440 lines, by how long its frames take. Series S is lighter: the game's own 720p picture, taken to 1080p." },
     { key: "upscale", kind: "seg", label: "Upscaling", windows: true,
       options: [["default", "Default"], ["quality", "DLSS Quality"], ["balanced", "Balanced"], ["performance", "Performance"], ["ultra", "Ultra"], ["off", "Off"]],
-      help: "Default is the game's own upscaler on Series X. A DLSS mode renders at 1440, 1296, 1080 or 720 lines of the 2160. Off stretches the picture." },
+      help: "Default is the game's own upscaler on Series X and DLSS on Series S. The DLSS modes are for Series S: on Series X the world is not lit with them yet. Off stretches the Series S picture." },
     { key: "resolution", kind: "seg", label: "Render height", windows: true,
       options: [["", "Default"], ["2160", "2160"], ["1440", "1440"], ["1080", "1080"], ["720", "720"], ["540", "540"], ["480", "480"]],
       help: "The older path: the game renders at this height and its own upscaler does the rest. Not used with a DLSS mode." },
     { key: "ray_tracing", kind: "switch", label: "Ray tracing", windows: true, help: "The game's real ray tracing. Slower, and shaders build for minutes the first time." },
     { key: "quality", kind: "switch", label: "Careful drawing", windows: true, help: "Fewer stretched or jumping bodies, at a lower frame rate (-Quality)." } ] },
   { title: "Frames", fields: [
-    { key: "frame_gen", kind: "seg", type: "int", label: "Frame generation", windows: true, options: [[0, "Off"], [2, "2x"], [3, "3x"], [4, "4x"], [5, "5x"], [6, "6x"]],
-      help: "DLSS shows 2 to 6 frames for each one the game renders (RTX 40: 2x). The rate the game itself renders at stays what it is." },
+    { key: "frame_gen", kind: "seg", type: "int", label: "Frame generation", windows: true, options: [[0, "Default"], [-1, "Off"], [2, "2x"], [3, "3x"], [4, "4x"], [5, "5x"], [6, "6x"]],
+      help: "Default shows 2 frames for each one the game renders: with DLSS on RTX cards, else with FSR 3. 3x to 6x need an RTX 50. Tools fetches the files each one needs." },
     { key: "smooth_motion", kind: "switch", label: "NVIDIA Smooth Motion", windows: true,
       help: "The driver shows twice the frames (RTX 40 and 50). One start with it ended after 2.4 s on 27 Nov 2026." } ] },
   { title: "Window", fields: [
@@ -461,10 +461,10 @@ const GROUPS = [
 ];
 // Four ready setups, offered in the menu beside PLAY.
 const PRESETS = [
-  { name: "Console picture", text: "Series X, 1440 lines, the game's upscaler", console: "x", set: { dlss: true, dlss_mode: "", frame_gen: 0, resolution: "" } },
-  { name: "DLSS Quality", text: "1440 lines rendered, DLSS makes the 2160", console: "x", set: { dlss: true, dlss_mode: "quality", frame_gen: 0, resolution: "" } },
-  { name: "Generated frames", text: "DLSS Quality, twice the frames shown", console: "x", set: { dlss: true, dlss_mode: "quality", frame_gen: 2, resolution: "" } },
-  { name: "Lighter", text: "Series S: the game's 720p, taken to 1080p", console: "s", set: { dlss: true, dlss_mode: "", frame_gen: 0, resolution: "" } },
+  { name: "Console picture", text: "Series X, twice the frames shown", console: "x", set: { dlss: true, dlss_mode: "", frame_gen: 0, resolution: "" } },
+  { name: "Console picture, no generated frames", text: "Series X, only the frames the game renders", console: "x", set: { dlss: true, dlss_mode: "", frame_gen: -1, resolution: "" } },
+  { name: "Lighter", text: "Series S: 720p taken to 1080p, twice the frames shown", console: "s", set: { dlss: true, dlss_mode: "", frame_gen: 0, resolution: "" } },
+  { name: "Lighter, no generated frames", text: "Series S, only the frames the game renders", console: "s", set: { dlss: true, dlss_mode: "", frame_gen: -1, resolution: "" } },
 ];
 const MODE_NAMES = { quality: "Quality", balanced: "Balanced", performance: "Performance", ultra: "Ultra" };
 function consoleOf(s) { return s.series_s ? "s" : s.series_x ? "x" : (S && S.platform !== "windows" ? "s" : "x"); }   // each start script's own default
@@ -477,7 +477,7 @@ function switchArgs(s) {
   const a = [];
   if (s.series_s) a.push("-SeriesS");
   if (!s.dlss) a.push("-NoDlss"); else if (s.dlss_mode) a.push("-Dlss", s.dlss_mode);
-  if (s.frame_gen) a.push("-FrameGen", String(s.frame_gen));
+  if (s.frame_gen < 0) a.push("-NoFrameGen"); else if (s.frame_gen) a.push("-FrameGen", String(s.frame_gen));
   if (s.ray_tracing) a.push("-RayTracing");
   if (s.smooth_motion) a.push("-SmoothMotion");
   if (!s.precompile) a.push("-NoPrecompile");
@@ -502,8 +502,8 @@ function facts(s) {
   const picture = !s.dlss ? "Stretched, no DLSS"
     : s.dlss_mode ? "DLSS " + MODE_NAMES[s.dlss_mode]
     : s.resolution ? s.resolution + " lines, game's upscaler"
-    : lighter ? "720p to 1080p" : "1440 lines, game's upscaler";
-  const frames = (s.frame_gen ? "Frame generation " + s.frame_gen + "x" : "No generated frames") + (s.smooth_motion ? ", Smooth Motion" : "");
+    : lighter ? "720p to 1080p" : "720 to 1440 lines, game's upscaler";
+  const frames = (s.frame_gen < 0 || s.ray_tracing ? "No generated frames" : "Frame generation " + (s.frame_gen || 2) + "x") + (s.smooth_motion ? ", Smooth Motion" : "");
   const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", black bars") : "16:9";
   const start = s.precompile ? "Shaders prepared first" : "Starts at once";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
@@ -511,12 +511,12 @@ function facts(s) {
 }
 function notes(s, checks) {
   const n = [];
-  if (s.frame_gen && !s.dlss) n.push("Frame generation needs DLSS, and Upscaling is Off.");
-  else if (s.frame_gen && !s.dlss_mode && consoleOf(s) === "x") n.push("Frame generation turns DLSS Quality on.");
-  if (s.frame_gen && s.ray_tracing) n.push("Frame generation is left off with ray tracing: the two do not work together yet.");
+  if (s.dlss && s.dlss_mode && consoleOf(s) === "x") n.push("On Series X the world is not lit with a DLSS mode yet: pick Default, or Series S.");
+  if (s.smooth_motion && s.frame_gen >= 0 && !s.ray_tracing) n.push("Smooth Motion is left off while Frame generation is on: set that to Off to use it.");
+  if (s.frame_gen > 0 && s.ray_tracing) n.push("Frame generation is left off with ray tracing: the two do not work together yet.");
   if (s.resolution && s.dlss && s.dlss_mode) n.push("Render height is not used with a DLSS mode.");
   const dlss = checks.find(c => c.id === "dlss");
-  if (dlss && dlss.state !== "ok" && s.dlss && (s.dlss_mode || s.frame_gen || consoleOf(s) === "s")) n.push("NVIDIA's DLSS files are missing: Tools fetches them.");
+  if (dlss && dlss.state !== "ok" && s.dlss && (s.dlss_mode || s.frame_gen > 0 || consoleOf(s) === "s")) n.push("NVIDIA's DLSS files are missing: Tools fetches them.");
   return n;
 }
 
@@ -575,7 +575,7 @@ function readiness() {
   if (!game || game.state !== "ok") return { tone: "todo", label: "Choose the game folder", detail: "Settings, Folders: the folder with game_scarlett_master.exe." };
   if (/^Exited with code [^0]/.test(S.job.state)) return { tone: "bad", label: S.job.state, detail: "The log has the script's last lines." };
   const f = facts(S.settings);
-  return { tone: "ok", label: "Ready", detail: f[0][1] + " · " + f[1][1] + (S.settings.frame_gen ? " · " + f[2][1] : "") };
+  return { tone: "ok", label: "Ready", detail: f[0][1] + " · " + f[1][1] + " · " + f[2][1] };
 }
 function renderPlay() {
   const s = S.settings, ready = readiness(), b = $("play");
@@ -741,6 +741,8 @@ let asking = "";   // the tool waiting for a second click
 const TOOLS = [
   { id: "dry_run", name: "Check this start", text: "Runs the start script with -DryRun: it prints the settings this start would run with and stops. Nothing is built or started.", button: "Check" },
   { id: "get_dlss", name: "Fetch NVIDIA's DLSS files", text: "DLSS and frame generation need a few of NVIDIA's own files that no repository may carry. This fetches about 70 MB from NVIDIA's GitHub, once.", button: "Fetch", confirm: "This downloads about 70 MB from NVIDIA's GitHub." },
+  { id: "get_dlssg", name: "Fetch RTX 20/30 frame generation", text: "RTX 40 and 50 cards make DLSS frames by themselves. RTX 20 and 30 cards need sdli1995's dlssg_for_sm86 (a mod, MIT), checked against the release this was tested with. Once, after the first build.", button: "Fetch", confirm: "This downloads about 60 MB from the mod author's GitHub." },
+  { id: "get_fsr", name: "Fetch AMD's FSR 3 files", text: "Frame generation for cards without DLSS: AMD cards, GTX cards, and RTX 20 and 30 without the mod. Two signed files of AMD's, from AMD's GitHub, once.", button: "Fetch", confirm: "This downloads about 30 MB from AMD's GitHub." },
   { id: "build", name: "Rebuild the runtime", text: "Builds d3d12 again (d3d12\\scripts\\build-nvidia.ps1). Minutes; needed after NVIDIA's files arrive or the code changes.", button: "Rebuild" },
   { id: "open_logs", name: "Logs", text: "The runtime's log files, when Write a log file is on: %LOCALAPPDATA%\\Leonida\\logs.", button: "Open the folder", open: "logs" },
 ];

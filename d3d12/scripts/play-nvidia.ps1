@@ -371,27 +371,33 @@ if ($Resolution -or $Lowest) {
 }
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
-# BTA (2026-11-30): AMD's FSR 3 frame generation by default where AMD's two signed DLLs are (amd-sdk\FidelityFX\bin
-# or -FidelityFxDir) and no DLSS frame generation runs: about twice the frames shown on RTX 20 and 30 cards.
-# -NoFrameGen leaves it off.
 # BTA (2026-12-09): DLSS frame generation 2x comes first wherever it runs: built in on RTX 40 and 50, and on RTX 20 and
-# 30 through dlssg_for_sm86 beside the exe (Get-DLSS-FrameGen-RTX20-30.cmd). FSR 3 only where neither is.
+# 30 through dlssg_for_sm86 beside the exe (Get-DLSS-FrameGen-RTX20-30.cmd). FSR 3 only where neither is. On either
+# profile: Series X (the title's own upscaler; depth and motion vectors from the G-buffer pass) and Series S (from the
+# DLSS upscale, or the G-buffer pass with -Resolution), which had FSR 3 whatever the card until now.
 $fgCard = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
 $exeDir = Split-Path -Parent $leonida
 $dlssgMod = (Test-Path (Join-Path $exeDir 'winmm.dll')) -and (Test-Path (Join-Path $exeDir 'dlssg_sm86'))
 $dlssFgCard = ($fgCard -match 'RTX\s*(40|50)\d\d') -or ($dlssgMod -and $fgCard -match 'RTX\s*(20|30)\d\d')
-$dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing -and ($Resolution -or $Lowest)
-if (-not $FsrFrameGen -and -not $NoFrameGen -and -not $FrameGen -and -not $dlssFgHere) {
+$dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing
+# Asked for (-FrameGen) where it cannot run (no RTX card, an RTX 20 or 30 without the mod, or no Streamline files):
+# FSR 3 in its place if its files are here, not nothing. A card not known by its name is taken at the asker's word.
+$dlssFgCannot = -not $StreamlineDir -or ($fgCard -and -not $dlssFgCard -and ($fgCard -notmatch 'RTX' -or $fgCard -match 'RTX\s*(20|30)\d\d'))
+# AMD's FSR 3 frame generation where AMD's two signed DLLs are (amd-sdk\FidelityFX\bin or -FidelityFxDir) and no DLSS
+# frame generation runs. -NoFrameGen leaves both off.
+if (-not $FsrFrameGen -and -not $NoFrameGen -and $(if ($FrameGen) { $dlssFgCannot } else { -not $dlssFgHere })) {
     $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
-    if ((Test-Path (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path (Join-Path $fsrDir 'amd_fidelityfx_framegeneration_dx12.dll'))) { $FsrFrameGen = $true }
+    if ((Test-Path (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path (Join-Path $fsrDir 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+        $FsrFrameGen = $true
+        if ($FrameGen) { Write-Host 'DLSS frame generation does not run on this card, or its files are missing: FSR 3 frame generation 2x instead.' }
+    }
 }
 if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
-# Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
-# Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
-# G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
+# Leonida: DLSS frame generation twice the frames shown by default on cards that make it when its Streamline files are
+# here. Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
-if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
-    if ($dlssFgCard) {
+if (-not $FrameGen -and -not $NoFrameGen -and -not $FsrFrameGen) {
+    if ($dlssFgHere) {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
         # evenly between the rendered ones (fg.rs, limit_us). Same save, 1080 lines, RTX 4060 Ti (2026-11-28): rendered

@@ -1568,6 +1568,8 @@ def step_frame_files(st):
     d3d = os.path.join(ROOT, "d3d12")
     have = {
         "dlss": os.path.isfile(os.path.join(d3d, "nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "x64", "nvsdk_ngx_d.lib")),
+        "dlssg": os.path.isfile(os.path.join(d3d, "target", "diag", "winmm.dll"))
+                 and os.path.isdir(os.path.join(d3d, "target", "diag", "dlssg_sm86")),
         "fsr": all(os.path.isfile(os.path.join(d3d, "amd-sdk", "FidelityFX", "bin", n)) for n in FSR_DLLS),
         "dlssg": os.path.isfile(os.path.join(d3d, "target", "diag", "winmm.dll"))
                  and os.path.isdir(os.path.join(d3d, "target", "diag", "dlssg_sm86")),

@@ -245,6 +245,7 @@ class Launcher:
             absent = {"id": "dlss", "state": "todo", "title": "NVIDIA's DLSS files", "go": "#tools", "action": "Fetch",
                       "detail": "Not fetched: about 70 MB from NVIDIA's GitHub"}
             rows.append(fetched if os.path.isfile(dlss) else absent)
+            rows.append(self.frame_gen_check())
         else:
             runtime = os.path.join(self.repo, "scripts", "leonida.exe")
             rows.append({"id": "runtime", "state": "ok" if os.path.isfile(runtime) else "todo", "title": "Runtime",
@@ -253,6 +254,23 @@ class Launcher:
             rows.append({"id": "wine", "state": "ok" if shutil.which("wine") else "todo", "title": "Wine",
                          "detail": "Found" if shutil.which("wine") else "Not found: your distribution's wine package"})
         return rows
+
+    def frame_gen_check(self) -> dict:
+        """Which frame generation a start can have here, by the files that are there (the card decides in the end:
+        d3d12/scripts/play-nvidia.ps1)."""
+        runtime = os.path.join(self.repo, "d3d12")
+        there = lambda *parts: os.path.exists(os.path.join(runtime, *parts))
+        have = []
+        if there("nvidia-sdk", "Streamline", "bin", "x64", "sl.interposer.dll"):
+            mod = there("target", "diag", "winmm.dll") and there("target", "diag", "dlssg_sm86")
+            have.append("DLSS on RTX 40 and 50" + (", and on RTX 20 and 30" if mod else ""))
+        if there("amd-sdk", "FidelityFX", "bin", "amd_fidelityfx_framegeneration_dx12.dll"):
+            have.append("FSR 3 on other cards")
+        row = {"id": "frame_gen", "title": "Frame generation files"}
+        if have:
+            return {**row, "state": "ok", "detail": "; ".join(have)}
+        return {**row, "state": "todo", "go": "#tools", "action": "Fetch",
+                "detail": "Not fetched: only the frames the game renders are shown"}
 
     def saves(self, settings: dict) -> dict:
         saves = core._saves_module()

@@ -36,8 +36,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
-FRAME_GEN = (0, 2, 3, 4, 5, 6)
+FRAME_GEN = (0, -1, 2, 3, 4, 5, 6)   # 0 = the script's own choice (2x where the card can), -1 = off
 PRESENT_SCALES = ("", "fit", "stretch")
+# The Tools buttons that fetch a maker's own files, and the script in d3d12/ each one runs.
+FETCH = {"get_dlss": "Get-NVIDIA-DLSS.cmd", "get_dlssg": "Get-DLSS-FrameGen-RTX20-30.cmd", "get_fsr": "Get-AMD-FSR.cmd"}
 ASPECT = re.compile(r"^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$")   # the script's own pattern for -Aspect
 ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a card's name, or #<index>
 DEFAULTS: dict = {
@@ -55,7 +57,7 @@ DEFAULTS: dict = {
     "log": False,            # -Log
     "series_s": False,       # -SeriesS (the script's default is Series X)
     "dlss_mode": "",         # -Dlss <mode>, empty = the profile's own path
-    "frame_gen": 0,          # -FrameGen <n>, 0 = off
+    "frame_gen": 0,          # -FrameGen <n>; 0 = the script's own choice (2x), -1 = -NoFrameGen
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
@@ -136,7 +138,9 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-NoDlss")
     elif settings["dlss_mode"]:
         args += ["-Dlss", settings["dlss_mode"]]
-    if settings["frame_gen"]:
+    if settings["frame_gen"] < 0:
+        args.append("-NoFrameGen")
+    elif settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
     if settings["ray_tracing"]:
         args.append("-RayTracing")
@@ -182,12 +186,12 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
 
 
 def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
-    """The command of a Tools button: `get_dlss` or `build`. Both are Windows scripts."""
+    """The command of a Tools button: one of FETCH, or `build`. All are Windows scripts."""
     if not windows:
         raise ValueError("This tool is a Windows script; on Linux see docs/linux.md.")
     runtime = os.path.join(repo, "d3d12")
-    if name == "get_dlss":
-        return ["cmd", "/c", os.path.join(runtime, "Get-NVIDIA-DLSS.cmd")]
+    if name in FETCH:
+        return ["cmd", "/c", os.path.join(runtime, FETCH[name])]
     if name == "build":
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 os.path.join(runtime, "scripts", "build-nvidia.ps1")]
@@ -1159,6 +1163,10 @@ def run_gui() -> int:
                                                                                 sticky="w", pady=(0, 10))
             items = (("Fetch NVIDIA DLSS files", "Downloads about 70 MB from NVIDIA's GitHub, once.",
                       self.fetch_dlss),
+                     ("Fetch RTX 20/30 frame generation", "DLSS frame generation 2x for these cards (a mod, about 60 MB).",
+                      self.fetch_dlssg),
+                     ("Fetch AMD FSR 3 files", "Frame generation 2x for other cards, about 30 MB from AMD's GitHub.",
+                      self.fetch_fsr),
                      ("Rebuild the runtime", "d3d12\\scripts\\build-nvidia.ps1 (a few minutes).", self.rebuild),
                      ("Open the logs folder", logs_dir(), lambda: self.open(logs_dir())),
                      ("Open the screenshots folder", "The F4 menu's screenshots, else the F9 captures.",
@@ -1174,6 +1182,20 @@ def run_gui() -> int:
                                           "(DLSS and Streamline, under NVIDIA's own licences).\n\nContinue?"):
                 return
             self.run_tool("get_dlss", "the DLSS download")
+
+        def fetch_dlssg(self):
+            if not messagebox.askokcancel("Fetch RTX 20/30 frame generation",
+                                          "This downloads about 60 MB from GitHub: sdli1995's dlssg_for_sm86 (MIT), "
+                                          "for RTX 20 and 30 cards only.\n\nContinue?"):
+                return
+            self.run_tool("get_dlssg", "the RTX 20/30 frame generation download")
+
+        def fetch_fsr(self):
+            if not messagebox.askokcancel("Fetch AMD FSR 3 files",
+                                          "This downloads about 30 MB from AMD's GitHub (FidelityFX, under AMD's own "
+                                          "licence).\n\nContinue?"):
+                return
+            self.run_tool("get_fsr", "the FSR 3 download")
 
         def rebuild(self):
             self.run_tool("build", "the runtime build")
