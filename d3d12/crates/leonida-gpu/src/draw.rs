@@ -2255,6 +2255,26 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+/// Whether a texture's looks compare with its memory as it was before the upload read it.
+fn print_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_PRINT_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Looks that read all of an uploaded texture's memory, not the three windows of the usual look
+/// (`LEONIDA_HEAP_LOOK_WHOLE`): `1`, the look about 56 frames after an upload; `2`, every look from that one on; unset
+/// or 0: none, as before. The usual look compares with what memory held when the upload was recorded, read after the
+/// upload's own read: what the title wrote between the two, or beside the windows, was never found, and the surface
+/// stayed black for as long as it was shown (one part of a boat, a wall, a bottle: 3 of 12 films of 10 Dec 2026).
+fn look_whole() -> u8 {
+    static WHOLE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var("LEONIDA_HEAP_LOOK_WHOLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Textures such looks asked for, those they found filled from other bytes although the usual look saw no change, and
+/// those it is not known of what they were filled from.
+pub(crate) static HEAP_TEXTURES_WHOLE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -4376,7 +4396,52 @@ impl State {
                         );
                     }
                 }
-                if now == print {
+                // All of it, where the usual look sees no change ([`look_whole`]).
+                let missed = now == print
+                    && looks != PAINTED
+                    && (looks == 2 || look_whole() >= 2 && looks > 2)
+                    && look_whole() > 0
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                        let first = match &view {
+                            View::Placed(false, _, desc) => crate::resource::first_mip(desc),
+                            _ => 0,
+                        };
+                        let Some(View::Shader(resource, _)) = crate::descriptor::host::placed_texture(&view).or(Some(view)) else {
+                            return false;
+                        };
+                        let read = HEAP_TEXTURES_WHOLE[0].fetch_add(1, Ordering::Relaxed) + 1;
+                        let filled = crate::texture::filled_from_other(resource as This, first);
+                        let unknown = match filled {
+                            None => HEAP_TEXTURES_WHOLE[2].fetch_add(1, Ordering::Relaxed) + 1,
+                            _ => HEAP_TEXTURES_WHOLE[2].load(Ordering::Relaxed),
+                        };
+                        if read.is_multiple_of(2000) {
+                            tracing::info!(
+                                read,
+                                unknown,
+                                missed = HEAP_TEXTURES_WHOLE[1].load(Ordering::Relaxed),
+                                "textures picked by index read whole after their upload (LEONIDA_HEAP_LOOK_WHOLE)"
+                            );
+                        }
+                        let other = filled == Some(true);
+                        if other {
+                            let n = HEAP_TEXTURES_WHOLE[1].fetch_add(1, Ordering::Relaxed) + 1;
+                            if n <= 300 || n.is_multiple_of(100) {
+                                tracing::warn!(
+                                    slot = index,
+                                    address = format_args!("{at:#x}"),
+                                    bytes = len,
+                                    frames_after_upload = frame.saturating_sub(uploaded),
+                                    looks,
+                                    missed = n,
+                                    read,
+                                    "a texture picked by index is not what its memory holds, and the usual looks saw no change (LEONIDA_HEAP_LOOK_WHOLE): uploaded again"
+                                );
+                            }
+                        }
+                        other
+                    });
+                if now == print && !missed {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     // A texture found painted keeps its pace for good ([`painted_wait`]).
                     let next = if looks == PAINTED && painted_every() > 0 {
@@ -4609,6 +4674,17 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // What the memory looks like, read before the upload reads it (`LEONIDA_HEAP_PRINT_FIRST=0`: after it, as
+            // before): what the title writes meanwhile is then a change to the next look.
+            let before = if heap_recheck() && print_first() {
+                crate::texture::title_span(resource, first).map(|(at, len)| ((at, len), crate::texture::fingerprint(at, len)))
+            } else {
+                None
+            };
+            let print_of = |at: u64, len: u64| match before {
+                Some((span, print)) if span == (at, len) => print,
+                _ => crate::texture::fingerprint(at, len),
+            };
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -4634,7 +4710,7 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
+                        let print = print_of(at, len);
                         let (wait, looks) = first_look(at, again_in, looks_next);
                         host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                     }
@@ -4766,7 +4842,7 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let print = print_of(at, len);
                     let (wait, looks) = first_look(at, again_in, looks_next);
                     host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                 }

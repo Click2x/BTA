@@ -2409,6 +2409,24 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// Whether the host copy of `resource` was filled from other bytes than title memory holds now, all of them read
+/// (`None`: not known what it was filled from, or its memory is not there).
+pub(crate) fn filled_from_other(resource: This, first: u32) -> Option<bool> {
+    let copy = crate::resource::made_copy(resource)?;
+    let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    if from > crate::resource::read_from(layout, first).max(copy.base) {
+        return None;
+    }
+    let size = layout.bytes_from(from) as usize;
+    if !committed(memory, size) {
+        return None;
+    }
+    with_read(size, |read| (crate::host::read_there(memory, read) != 0).then(|| digest(read) != held))
+}
+
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
