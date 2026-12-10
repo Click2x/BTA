@@ -7,6 +7,17 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 10 Dec 2026: a 2 hour 25 minute play session
+
+- ✅ Played **2 hours 25 minutes** straight, live on stream: the boat, the roads and the town. **0 crashes and 0 graphics faults**
+- ✅ Speed (RTX 3090, 720p upscaled, 2x frame generation): about **21 fps rendered** in the middle of the session, at or above 15 for 90% of it, so roughly twice that on screen. The boat and quiet roads ran 24 to 28 rendered; the busiest town street dipped to 14 to 18 rendered (26 to 36 shown), where the graphics card and the processor both hold it back
+- ✅ **Black parts repaired**: about one scene in three, single parts (bottles, a diner wall, a vent) drew solid black. Fixed in 8693bcafd
+- ✅ **The glow in the interview scene is fixed** (10a01e672)
+- ℹ️ One PC, one build, one session. If you have a spot that runs badly on yours, tell us
+- 🔧 Working on now: dips in a couple of shots of the opening, and speed in busy streets
+
+---
+
 ## 9 Dec 2026: the new launcher
 
 - ✅ **New launcher**: double-click `Launcher.bat`, pick **Low**, **Medium** or **High**, and press **Play**. It suggests a level
