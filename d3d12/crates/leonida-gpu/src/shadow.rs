@@ -938,7 +938,13 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`LEONIDA_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`LEONIDA_CARD_WINDOWS_MB`; 0: none). Unset: [`WINDOWS_MOST`] on a card with [`WINDOWS_FROM`] of memory to
+/// use, none on a smaller one.
+///
+/// BTA (2026-12-09): on by itself on a 24 GB RTX 3090, where it is the largest gain measured: the balcony 22.1 to
+/// 24.4 fps and a boat drive 23.3 to 27.4 (8 Dec), and 30.7 to 38.3 shown at 720p with frame generation (9 Dec), for
+/// 3 to 4 GB more of the card's memory. On an RTX 4060 Ti 1,024 MB of it had cost 9 ms a frame (docs/findings.md),
+/// so smaller cards stay without it unless asked.
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -959,9 +965,41 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// alone; what moves is what shaders read.
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(most) = MOST.get() {
+        return *most;
+    }
+    let asked = std::env::var("LEONIDA_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let most = match asked {
+        Some(mb) => mb << 20,
+        // (Not settled before the card's memory is known.)
+        None => match host().and_then(|h| h.video_memory()) {
+            Some([budget, ..]) => windows_by_card(budget),
+            None => return 0,
+        },
+    };
     *MOST.get_or_init(|| {
-        std::env::var("LEONIDA_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        if asked.is_none() && most != 0 {
+            tracing::info!("title windows go to the card's memory, {} MB at most (LEONIDA_CARD_WINDOWS_MB=0: none)", most >> 20);
+        }
+        most
     })
+}
+
+/// The memory a card lets us use from which windows go to it by themselves, and how much of them then.
+const WINDOWS_FROM: u64 = 20 << 30;
+const WINDOWS_MOST: u64 = 4096 << 20;
+
+fn windows_by_card(budget: u64) -> u64 {
+    if budget >= WINDOWS_FROM { WINDOWS_MOST } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_go_to_large_cards_by_themselves() {
+    // What Windows lets one program use of an 8, 12, 16 and 24 GB card.
+    for (gb, most) in [(7u64, 0), (11, 0), (15, 0), (23, WINDOWS_MOST)] {
+        assert_eq!(windows_by_card(gb << 30), most);
+    }
 }
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).

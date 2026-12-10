@@ -52,6 +52,10 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static DEFERS: AtomicU64 = AtomicU64::new(0);
 
 /// `LEONIDA_FED_DEFER=<KiB>` in bytes; 0 (the default) defers none.
+///
+/// BTA (2026-12-09): 64 takes ~98 pieces a frame (27 of 28 MB, 6.7 ms) off the title's threads, and the sender copies
+/// them in ~0.4 ms a take, with no stall. The frame is no shorter for it: +0.35 ms median over 14 pairs on the
+/// balcony (95% -0.05..+1.40). Off: those threads are not what the frame waits for.
 fn defer_from() -> usize {
     static FROM: OnceLock<usize> = OnceLock::new();
     *FROM.get_or_init(|| {
@@ -59,9 +63,12 @@ fn defer_from() -> usize {
     })
 }
 
-/// Diagnostics: one deferred piece in 8 is also read at its announcement, and what the take copied is compared
-/// with it: a difference is title memory changed between the two (the deferral sent newer bytes than the
-/// statement's). Counted: checked, differing, bytes differing.
+/// Diagnostics, `LEONIDA_FED_DEFER_CHECK=1`: one deferred piece in 8 is also read at its announcement, and title
+/// memory as the take copied it is compared with that: a difference is title memory changed between the two (the
+/// deferral sent newer bytes than the statement's). Counted: checked, differing, bytes differing.
+///
+/// Never compare with the copy itself: it is write-combined memory, and reading it back byte by byte took ~27 ms a
+/// take (the 6 Dec run that "broke pacing"; BTA, 2026-12-09).
 mod check {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -70,8 +77,14 @@ mod check {
     static N: AtomicU64 = AtomicU64::new(0);
     pub(super) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        cfg!(feature = "diagnostics")
+            && *ON.get_or_init(|| std::env::var_os("LEONIDA_FED_DEFER_CHECK").is_some_and(|v| v == "1"))
+    }
+
     pub(super) fn announced(seg: usize, key: u64, src: usize, len: usize) {
-        if !cfg!(feature = "diagnostics") || N.fetch_add(1, Relaxed) % 8 != 0 {
+        if !on() || N.fetch_add(1, Relaxed) % 8 != 0 {
             return;
         }
         let mut bytes = vec![0u8; len];
@@ -80,8 +93,8 @@ mod check {
     }
 
     /// `key`: the piece's heap offset and length as `put` stored them.
-    pub(super) fn taken(seg: usize, key: u64, copied: *const u8, len: usize) {
-        if !cfg!(feature = "diagnostics") {
+    pub(super) fn taken(seg: usize, key: u64, src: usize, len: usize) {
+        if !on() {
             return;
         }
         let found = {
@@ -92,9 +105,9 @@ mod check {
         if bytes.len() != len {
             return;
         }
-        // SAFETY: the piece's bytes in its chunk, just copied.
-        let now = unsafe { std::slice::from_raw_parts(copied, len) };
-        let differ = bytes.iter().zip(now).filter(|(a, b)| a != b).count();
+        let mut now = vec![0u8; len];
+        crate::host::copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
+        let differ = bytes.iter().zip(&now).filter(|(a, b)| a != b).count();
         COUNTS[0].fetch_add(1, Relaxed);
         if differ > 0 {
             COUNTS[1].fetch_add(1, Relaxed);
@@ -232,7 +245,8 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
     // BTA (2026-12-06): `LEONIDA_FED_DEFER=<KiB>`: a piece this big or bigger is not copied here, on the title's
     // thread, but by whoever takes the segment (the sender), from title memory as it is then; its place is marked
     // [`DEFERRED`]. The ~93 pieces a frame past 64 KiB were 26 MB, 10 ms of title threads, read cold.
-    let defer = defer_from() != 0 && len >= defer_from();
+    // (`LEONIDA_AB=<s>,LEONIDA_FED_DEFER_ON`: on and off in one run.)
+    let defer = defer_from() != 0 && len >= defer_from() && crate::toggled!("LEONIDA_FED_DEFER_ON");
     let key = ((at as u64) << 32) | len as u64;
     if defer {
         BASE.store(src - at, Ordering::Relaxed);
@@ -378,7 +392,7 @@ fn runs(seg: &Segment) -> Vec<(usize, usize, usize, usize)> {
             let (k, from) = ((p.1 >> 40) as usize, (p.1 & ((1 << 40) - 1)) as usize);
             let data = if k == 0 { seg.main.data } else { extra.chunks[k - 1].0.data };
             fed_move((data + from) as *mut u8, (base + at) as *const u8, len);
-            check::taken(seg as *const Segment as usize, p.0, (data + from) as *const u8, len);
+            check::taken(seg as *const Segment as usize, p.0, base + at, len);
         }
     }
     // As (heap offset, length, chunk, offset in it), in the order they were put.
