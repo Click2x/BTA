@@ -236,7 +236,7 @@ $settings = @{
     # Device-removed data: the faulting address only. The breadcrumbs of 'light' kept the card 89% busy against 83%
     # for 'faults' at the same frame time (runs d35, two pairs standing, frame generation on); 'light' is for a
     # removed device that needs the command it stopped at.
-    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '8'; LEONIDA_D3D12_DRED = 'faults'
+    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '32'; LEONIDA_D3D12_DRED = 'faults'
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
