@@ -2,6 +2,7 @@
 
     python -I tests/test_leonida_saves.py -v
 """
+import json
 import os
 from pathlib import Path
 import struct
@@ -25,12 +26,12 @@ def make_container(root, name, blobs, version=1, display=None, user="00090000000
     return vdir.parent
 
 
-def asav(kind, mode, body):
+def asav(kind, mode, body, title="Hello", when=1700000000):
     head = bytearray(0x170)
     head[0:4] = b"ASAV"
     struct.pack_into("<7I", head, 4, 2, kind, mode, 0, 0x170, 0, 0x170 + len(body))
-    struct.pack_into("<Q", head, 0x20, 1700000000)
-    head[0x28:0x28 + 10] = "Hello".encode("utf-16-le")
+    struct.pack_into("<Q", head, 0x20, when)
+    head[0x28:0x28 + 2 * len(title)] = title.encode("utf-16-le")
     head[0x128:0x12C] = b"slot"
     return bytes(head) + body
 
@@ -161,6 +162,82 @@ class TreeTests(unittest.TestCase):
         a, b = S.backup(self.root, self.backups), S.backup(self.root, self.backups)
         self.assertNotEqual(a, b)
         self.assertEqual(len(S.list_backups(self.backups)), 2)
+
+
+class PlayerViewTests(unittest.TestCase):
+    """What the Saves page shows: titles, times and kinds out of the plain headers, and nothing written."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = S.saves_root(self.tmp.name)
+
+    def put(self, root, name, kind, mode, title, when, version=1):
+        return make_container(root, name, [("Save Game Data", asav(kind, mode, bytes(5000), title, when)),
+                                           ("Save Game Header", bytes(296))], version=version)
+
+    def files(self):
+        return {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in Path(self.tmp.name).rglob("*")}
+
+    def test_rows(self):
+        self.put(self.root, "SLOT15", 1, 3, "(Autosave) Older", 1_790_000_000, version=2)
+        self.put(self.root, "SLOT15", 1, 3, "(Autosave) A Mission", 1_796_000_000, version=5)
+        self.put(self.root, "SLOT02", 1, 3, "By Hand", 1_795_000_000)
+        self.put(self.root, "Player", 3, 1, "Player", 1_797_000_000)
+        self.put(self.root, "SettingsProfileSettings", 2, 1, "Profile Settings", 1_797_000_000)
+        before = self.files()
+        rows = S.player_rows(self.root)
+        self.assertEqual(self.files(), before)
+        self.assertEqual([(r["name"], r["kind"], r["point"], r["autosave"]) for r in rows[:2]],
+                         [("SLOT15", "story", "A Mission", True), ("SLOT02", "story", "By Hand", False)])
+        self.assertEqual((rows[0]["saved"], rows[0]["older"], rows[0]["packed"]), (1_796_000_000, 1, True))
+        self.assertEqual({(r["kind"], r["point"]) for r in rows[2:]}, {("profile", ""), ("settings", "")})
+        self.assertEqual(S.player_rows(os.path.join(self.tmp.name, "nothing")), [])
+
+    def test_odd_saves_do_not_break_it(self):
+        make_container(self.root, "Short", [("Save Game Data", b"ASAV")])
+        self.put(self.root, "NoTime", 1, 3, "", 0)
+        Path(self.root, "u", "c", "Empty~0").mkdir(parents=True)
+        rows = {r["name"]: r for r in S.player_rows(self.root)}
+        self.assertEqual((rows["Short"]["kind"], rows["Short"]["point"]), ("other", ""))
+        self.assertGreater(rows["NoTime"]["saved"], 1_600_000_000)       # the file's own time
+        self.assertTrue(rows["Empty~0"]["problem"])
+
+    def test_checkpoints(self):
+        library = Path(self.tmp.name, "checkpoints")
+
+        def make(folder, **info):
+            (library / folder).mkdir(parents=True)
+            (library / folder / "checkpoint.json").write_text(json.dumps(info), encoding="utf-8")
+            return str(library / folder / "saves")
+        self.put(make("a-1", name="safe house", created="2026-12-01T10:00:00"), "SLOT15", 1, 3, "A Mission", 1_796_000_000)
+        make("auto-b-2", name="before play", created="2026-12-02T10:00:00", auto=True)
+        (library / "junk").mkdir()
+        (library / "bad").mkdir()
+        (library / "bad" / "checkpoint.json").write_text("[1]", encoding="utf-8")
+        found = S.list_checkpoints(str(library))
+        self.assertEqual([(c["id"], c["name"], c["auto"], c["point"]) for c in found],
+                         [("auto-b-2", "before play", True, ""), ("a-1", "safe house", False, "A Mission")])
+        self.assertEqual(S.list_checkpoints(os.path.join(self.tmp.name, "none")), [])
+
+    def test_the_library_of_bta_saves_with_another_data_folder(self):
+        sys.path.insert(0, str(ROOT))
+        self.addCleanup(sys.path.remove, str(ROOT))
+        import bta_saves
+        kept = bta_saves.BASE, bta_saves.DATA, bta_saves.LIBRARY, bta_saves.game_running
+        self.addCleanup(lambda: [setattr(bta_saves, n, v) for n, v in zip(("BASE", "DATA", "LIBRARY", "game_running"), kept)])
+        bta_saves.game_running = lambda: False
+        bta_saves.use(self.tmp.name)
+        self.assertTrue(bta_saves.saves_dir().startswith(self.tmp.name))
+        self.put(self.root, "SLOT15", 1, 3, "First", 1_795_000_000)
+        self.put(self.root, "Player", 3, 1, "Player", 1_795_000_000)
+        name = bta_saves.snapshot("one")
+        bta_saves.new_game()
+        self.assertEqual([r["kind"] for r in S.player_rows(self.root)], ["profile"])
+        bta_saves.restore(name)
+        self.assertEqual(S.player_rows(self.root)[0]["point"], "First")
+        library = S.list_checkpoints(os.path.join(self.tmp.name, "checkpoints"))
+        self.assertEqual({c["name"] for c in library}, {"one", "before new game", "before restore"})
 
 
 class BytesTests(unittest.TestCase):

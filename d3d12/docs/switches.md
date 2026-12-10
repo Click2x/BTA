@@ -3,8 +3,7 @@
 Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not
 edit it by hand. No CI job keeps it up to date: run the command again, or `--check`, when you need it current.
 It says which names exist and what the code's own comments say of them. It is **not** a list of recommended
-settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
-and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
+settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first.
 
 654 names; 614 have a sentence of a comment below, the others no comment or only a bare list.
 

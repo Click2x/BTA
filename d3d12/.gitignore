@@ -83,4 +83,4 @@ Thumbs.db
 # AMD's own files (scripts/get-amd-fsr.ps1 fetches them from AMD; never part of this repository)
 /amd-sdk/
 # What the F1 menu saved
-/leonida-settings.txt
+/leonida-settings.txt*

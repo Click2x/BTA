@@ -7,6 +7,21 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 9 Dec 2026: the new launcher
+
+- ✅ **New launcher**: double-click `Launcher.bat`, pick **Low**, **Medium** or **High**, and press **Play**. It suggests a level
+  for your PC and shows what each one does
+- ✅ **Save viewer**: your saves and checkpoints with their story point, time and size. Looking never changes a save, and one
+  button backs them up to a ZIP
+- ✅ Choose where to start: your last save, a new game or a checkpoint
+- ✅ Measured on an RTX 3090, standing still, with 2x frame generation: about **40 to 44 fps** on all three. Low uses
+  the least memory, High gives the sharpest picture
+- ℹ️ The guided menu (`Leonida.bat`) is still there and works as before
+- ℹ️ We've only measured on one PC. If you have an RTX 40 or 50, an AMD card, or 12 GB of card memory or less, tell us how it runs
+- 🔧 Updating: **U**, then **Y**, then close the menu and open `Launcher.bat`: see [UPDATING.md](UPDATING.md)
+
+---
+
 ## 9 Dec 2026: BTA, 4K tests and the console's own dynamic resolution
 
 - 🏷️ **The project is now BTA**, at https://github.com/Click2x/BTA. The old address forwards here, so **Update** keeps working

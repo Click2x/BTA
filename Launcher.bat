@@ -1,6 +1,7 @@
 @echo off
-title Leonida - Launcher
-rem Double-click to open the launcher window: play, settings, mods, tools. It never touches the game package.
+title BTA - Launcher
+rem Double-click to open the launcher: play, presets, saves, mods, tools, settings. It never touches the game package.
+rem --window opens the older window instead.
 setlocal
 cd /d "%~dp0"
 set "PY="

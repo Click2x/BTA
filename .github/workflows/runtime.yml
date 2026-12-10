@@ -134,7 +134,7 @@ jobs:
     runs-on: windows-latest
     # A build with a cold sccache took 18.3 min (main, 24 Nov), which left a 20-minute job under 2 min for the
     # whole ctest run. The ctest step bounds each test on its own, so a hung test no longer needs this to stop it.
-    timeout-minutes: 35
+    timeout-minutes: 60
     outputs:
       wine-artifact: ${{ steps.upload-wine-artifact.outcome }}
     env:
@@ -597,8 +597,9 @@ jobs:
         shell: bash
         env:
           # ps_ssharp: #1845 (the S#'s LOD bias, which a Metal sampler can't take).
+          # ps_exp_f32_denorm_rt: 2^24 comes out as 2^24 - 2 on the runner's Metal.
           EXPECTED_FAILURES: >-
-            ps_ssharp
+            ps_ssharp ps_exp_f32_denorm_rt
         run: |
           set +e
           python3 -I scripts/run_gpu_tests.py --build runtime/build --llvm-mc "$LLVM_MC" --work "$RUNNER_TEMP/gpu" 2>&1 |

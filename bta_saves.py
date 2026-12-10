@@ -31,8 +31,15 @@ AUTO_KEEP = 10
 PROFILE = ("Player~", "SettingsProfileSettings~")
 
 
-def saves_dir(data=DATA):
-    return os.path.join(data, TITLE, "saves")
+def use(folder):
+    """Another data folder than the default (play-d3d12.ps1 -Data): its saves are in <folder>\\data, its library in
+    <folder>\\checkpoints."""
+    global BASE, DATA, LIBRARY
+    BASE, DATA, LIBRARY = folder, os.path.join(folder, "data"), os.path.join(folder, "checkpoints")
+
+
+def saves_dir(data=None):
+    return os.path.join(data or DATA, TITLE, "saves")
 
 
 def game_running():

@@ -169,7 +169,7 @@ with "no translated compute shader" for the ones that were refused.
 
 `tools/shader_library.py` now decodes such a program again with the project's own decoder (`tools/rdna2_decode.py`) when
 `llvm-mc` reports invalid words and the Python decoder finds fewer, and says so in the listing (a second line
-`; decoded with tools/rdna2_decode.py: llvm-mc reported N invalid words`). `--llvm-only` turns it off. Two tests in
+`; decoded with tools/rdna2_decode.py: llvm-mc reported N invalid words`). `--backend llvm-mc` turns it off. Two tests in
 `tests/test_shader_library.py` cover both modes (all 23 tests in that file pass).
 
 **On a real build (one Windows PC, 2026-11-25):** 957 programs were decoded this way (15 of them still had some invalid

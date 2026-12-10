@@ -5,9 +5,12 @@
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -142,8 +145,128 @@ class CommandTests(unittest.TestCase):
                            ("log: x.log\n", "Running")):
             state = launcher.state_for_line(state, line)
             self.assertEqual(state, want, line)
+        self.assertEqual(launcher.state_for_line("Starting", "  @@stage pipelines Preparing the shaders\n"), "Preparing the shaders")
+        self.assertEqual(launcher.state_for_line("x", "@@stage starting Starting the game\n"), "Running")
         self.assertEqual(launcher.state_for_line("Starting", "Building the layer (a few minutes) ...\n"),
                          "Building the runtime")
+
+
+class PresetTests(unittest.TestCase):
+    def with_preset(self, name):
+        return dict(settings(), **next(p["set"] for p in launcher.PRESETS if p["id"] == name))
+
+    def test_what_each_preset_runs(self):
+        self.assertEqual(launcher.switch_args(self.with_preset("low")), ["-SeriesS"])
+        self.assertEqual(launcher.switch_args(self.with_preset("medium")), ["-SeriesX"])   # the script's own default
+        self.assertEqual(launcher.switch_args(self.with_preset("high")), ["-SeriesX", "-Resolution", "1440"])
+        for preset in launcher.PRESETS:
+            chosen = self.with_preset(preset["id"])
+            self.assertEqual(launcher.normalise(chosen), chosen)        # every value is one the settings file takes
+            self.assertEqual((chosen["dlss_mode"], chosen["frame_gen"]), ("", 0))   # no -Dlss mode; the script's own 2x
+
+    def test_the_default_start_is_unchanged(self):
+        self.assertEqual(launcher.switch_args(dict(launcher.DEFAULTS)), [])
+
+    def test_suggested_by_card_and_memory(self):
+        def pick(name, gb, ram):
+            return launcher.suggest_preset([{"name": name, "memory_gb": gb}], ram)
+        self.assertEqual(pick("NVIDIA GeForce RTX 3090", 24.0, 63.7)["id"], "medium")
+        self.assertEqual(pick("NVIDIA GeForce RTX 4060 Ti", 15.99, 31.2)["id"], "medium")
+        self.assertEqual(pick("NVIDIA GeForce RTX 4070", 11.99, 31.2)["id"], "medium")
+        self.assertEqual(pick("NVIDIA GeForce RTX 3090", 24.0, 23.5)["id"], "medium")
+        small = pick("AMD Radeon RX 7600", 7.98, 31.2)
+        self.assertEqual(small["id"], "low")
+        self.assertTrue(small["warn"])
+        self.assertFalse(pick("NVIDIA GeForce RTX 3090", 24.0, 63.7)["warn"])
+        self.assertEqual(launcher.suggest_preset([], 64.0)["id"], "low")
+        self.assertEqual(launcher.suggest_preset([{"name": "x", "memory_gb": None}], None)["id"], "low")
+        two = [{"name": "Intel UHD", "memory_gb": 0.1}, {"name": "RTX 4090", "memory_gb": 24.0}]
+        self.assertEqual(launcher.suggest_preset(two, 64.0)["id"], "medium")
+        self.assertEqual(launcher.suggest_preset(two, 64.0, adapter="uhd")["id"], "low")
+
+    def test_whose_files(self):
+        kind = lambda name: launcher.card_kind([{"name": name, "memory_gb": 8}])
+        self.assertEqual([kind(n) for n in ("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce RTX 5070",
+                                            "NVIDIA GeForce GTX 1080", "AMD Radeon RX 7900 XTX")],
+                         ["rtx-old", "rtx-old", "rtx", "other", "other"])
+        self.assertEqual(launcher.card_kind([]), "")
+
+    def test_this_pc_can_be_read(self):
+        self.assertIsInstance(launcher.graphics_cards(), list)
+        if launcher.WINDOWS:
+            self.assertGreater(launcher.memory_gb(), 1)
+
+
+class F1Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_f1_choices(self):
+        self.assertEqual(launcher.f1_choices(self.tmp.name), [])
+        path = Path(launcher.f1_file(self.tmp.name))
+        path.parent.mkdir()
+        path.write_text("# Saved by the F1 menu = here\nLEONIDA_UPSCALE=\nLEONIDA_FPS_CAP=0\nLEONIDA_FRAME_GEN=2\n"
+                        "LEONIDA_FSR_FRAMEGEN=0\n", encoding="utf-8")
+        self.assertEqual(launcher.f1_choices(self.tmp.name), ["upscaling", "frame generation"])
+
+
+class StartTests(unittest.TestCase):
+    def command(self, *args, **changes):
+        return launcher.start_command(settings(**changes), *args, repo="R", windows=True)
+
+    def test_the_three_starts(self):
+        plain = self.command()
+        self.assertEqual(plain[:7], [sys.executable, "-I", "-X", "utf8", "-u", os.path.join("R", "bta_play.py"), "--game"])
+        self.assertEqual(plain[7:], ["D:/Games/GTA", "--series-x"])
+        self.assertEqual(self.command("new")[-1], "--new-game")
+        self.assertEqual(self.command("checkpoint", "safe house-2026")[-1], "--checkpoint=safe house-2026")
+        for bad in (("elsewhere",), ("checkpoint",), ("new", "a name")):
+            with self.assertRaises(ValueError):
+                self.command(*bad)
+        with self.assertRaises(ValueError):
+            self.command(game_dir="")
+
+    def test_options_reach_the_script_once(self):
+        got = self.command(series_s=True, log=True, data_dir="E:/d", resolution="1440", frame_gen=-1, adapter="RTX 3090")
+        self.assertEqual(got[8:], ["--log", "--data", "E:/d",
+                                   "--play-args=-NoFrameGen -Resolution '1440' -Adapter 'RTX 3090'"])
+        self.assertEqual(launcher.ps_text(["-Adapter", "a'b", "-Log"]), "-Adapter 'a''b' -Log")
+
+    def test_the_options_bta_play_takes(self):
+        text = (ROOT / "bta_play.py").read_text(encoding="utf-8")
+        for option in ("--game", "--series-x", "--log", "--data", "--no-build", "--play-args", "--new-game", "--checkpoint"):
+            self.assertIn(f'"{option}"', text)
+
+    def test_linux_continues_only(self):
+        self.assertEqual(launcher.start_command(settings(game_dir="/g"), repo="/r", windows=False)[0], "sh")
+        with self.assertRaises(ValueError):
+            launcher.start_command(settings(game_dir="/g"), "new", repo="/r", windows=False)
+
+
+class FolderTests(unittest.TestCase):
+    def test_the_games_own_folder_is_bananas(self):
+        with mock.patch.object(launcher, "local_data_dir", lambda: "L"):
+            own = settings(data_dir="")
+            self.assertEqual(launcher.game_data_dir(own, windows=True), os.path.join("L", "BananaTheftAuto", "data"))
+            self.assertEqual(launcher.data_root(own, windows=True), os.path.join("L", "Leonida", "d3d12"))
+            self.assertEqual(launcher.logs_dir(), os.path.join("L", "BananaTheftAuto", "logs"))
+            self.assertEqual(launcher.game_data_dir(own, windows=False), os.path.join("L", "leonida", "data"))
+        self.assertEqual(launcher.game_data_dir(settings(data_dir="E:/d"), windows=True), os.path.join("E:/d", "data"))
+
+    def test_they_are_the_start_scripts(self):
+        text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        self.assertIn('Join-Path $env:LOCALAPPDATA "BananaTheftAuto\\data"', text)
+        self.assertIn('Join-Path $env:LOCALAPPDATA "Leonida\\d3d12"', text)
+
+    def test_the_menus_game_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            self.assertEqual(launcher.menu_game_dir(path), "")
+            Path(path).write_text(json.dumps({"game": tmp}), encoding="utf-8")
+            self.assertEqual(launcher.menu_game_dir(path), "")       # no game in it
+            Path(tmp, launcher.EXPECTED_EXE).write_bytes(b"")
+            self.assertEqual(launcher.menu_game_dir(path), tmp)
 
 
 class ModsAndPicturesTests(unittest.TestCase):

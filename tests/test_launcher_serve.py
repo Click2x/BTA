@@ -9,9 +9,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("leonida_launcher_serve", ROOT / "launcher" / "serve.py")
@@ -154,6 +157,135 @@ class ServerTests(unittest.TestCase):
         finally:
             serve.fetch_art = original
         self.assertEqual(calls, [])
+
+    def test_the_state_has_what_the_page_needs(self):
+        state = json.loads(self.ask("GET", "/api/state", {"X-Leonida-Token": self.token})[1])
+        self.assertEqual([p["id"] for p in state["presets"]], ["low", "medium", "high"])
+        self.assertIn(state["pc"]["suggest"]["id"], ("low", "medium", "high"))
+        self.assertTrue(state["saves"]["root"].startswith(self.tmp.name))
+        self.assertEqual((state["saves"]["containers"], state["saves"]["checkpoints"]), ([], []))
+
+    def test_the_logo_is_served(self):
+        status, data = self.ask("GET", "/docs/banana/logo.svg")
+        self.assertEqual(status, 200)
+        self.assertIn(b"BTA", data)
+
+
+class PageTests(unittest.TestCase):
+    def test_the_pages_sample_presets_are_the_launchers(self):
+        page = (ROOT / "launcher" / "index.html").read_text(encoding="utf-8")
+        sample = page.split("/*PRESETS*/", 1)[1].split("/*END*/", 1)[0]
+        self.assertEqual(json.loads(sample), json.loads(json.dumps(serve.core.PRESETS)))
+
+    def test_nothing_is_loaded_from_elsewhere(self):
+        page = (ROOT / "launcher" / "index.html").read_text(encoding="utf-8")
+        self.assertNotRegex(page, r"(src|href)=\"https?:|url\((?!#)|@import")
+
+
+FAKE_PLAY = """import sys
+print("@@stage shaders Checking the shaders")
+print("@@shaders 1200")
+print("@@pipelines 5 4000")
+print("args " + "|".join(sys.argv[1:]))
+print("@@stage starting Starting the game")
+"""
+
+
+class StartTests(unittest.TestCase):
+    """PLAY with a stand-in for bta_play.py in a temporary checkout: what it is given, and what happens to the saves."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = os.path.join(self.tmp.name, "data")
+        Path(self.tmp.name, "bta_play.py").write_text(FAKE_PLAY, encoding="utf-8")
+        Path(self.tmp.name, serve.core.EXPECTED_EXE).write_bytes(b"")
+        saves = serve.core._saves_module()
+        vdir = Path(saves.saves_root(self.data), "user", "config", saves.container_dir_name("SLOT"), "v1")
+        vdir.mkdir(parents=True)
+        (vdir / "0").write_bytes(b"made up")
+        (vdir / "manifest").write_bytes(saves.build_manifest("SLOT", "SLOT", ["Save Game Data"]))
+        self.settings = os.path.join(self.tmp.name, "launcher.json")
+        Path(self.settings).write_text(json.dumps({"game_dir": self.tmp.name, "data_dir": self.data, "resolution": "1440"}),
+                                       encoding="utf-8")
+        for patch in (mock.patch.object(serve.core, "WINDOWS", True), mock.patch.object(serve.core, "game_running", lambda: False)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def launcher(self, can_run=True):
+        return serve.Launcher(settings_path=self.settings, can_run=can_run, repo=self.tmp.name)
+
+    def run_to_the_end(self, launcher):
+        launcher.process.wait(timeout=30)
+        for _ in range(100):
+            if launcher.kind == "" and launcher.log[-1].startswith("Exited"):
+                return "\n".join(launcher.log)
+            time.sleep(0.05)
+        self.fail("the job did not end: " + "\n".join(launcher.log))
+
+    def backups(self):
+        folder = os.path.join(self.data, "save-backups")
+        return os.listdir(folder) if os.path.isdir(folder) else []
+
+    @unittest.skipUnless(os.name == "nt", "PLAY's Windows path")
+    def test_continue(self):
+        launcher = self.launcher()
+        self.assertEqual(launcher.play(), "")
+        log = self.run_to_the_end(launcher)
+        self.assertIn("|--play-args=-Resolution '1440'", log)
+        self.assertNotIn("@@", log)
+        self.assertEqual(self.backups(), [])
+
+    def test_the_runtimes_colours_are_left_out_and_a_fault_shows(self):
+        launcher = self.launcher()
+        code = r"import sys; print('\x1b[33m WARN\x1b[0m here'); sys.exit(3)"
+        self.assertEqual(launcher.start("build", [sys.executable, "-c", code]), "")
+        self.assertIn("\n WARN here\n", self.run_to_the_end(launcher))
+        self.assertEqual(launcher.job_state, "Exited with code 3")
+
+    def test_a_stop_is_not_shown_as_a_fault(self):
+        launcher = self.launcher()
+        self.assertEqual(launcher.start("build", [sys.executable, "-c", "import time; time.sleep(60)"]), "")
+        self.assertEqual(launcher.stop(), "")
+        launcher.process.wait(timeout=30)
+        for _ in range(100):
+            if launcher.job_state == "Ready":
+                break
+            time.sleep(0.05)
+        self.assertEqual((launcher.job_state, launcher.log[-1]), ("Ready", "Stopped."))
+
+    @unittest.skipUnless(os.name == "nt", "PLAY's Windows path")
+    def test_a_new_game_keeps_the_old_story_as_a_zip(self):
+        launcher = self.launcher()
+        self.assertEqual(launcher.play("new"), "")
+        self.assertIn("--new-game", self.run_to_the_end(launcher))
+        self.assertEqual([n.split("-", 2)[2] for n in self.backups()], ["before-new.zip"])
+
+    def test_not_started(self):
+        launcher = self.launcher()
+        self.assertIn("not in the library", launcher.play("checkpoint", "../../elsewhere"))
+        self.assertIn("not a place", launcher.play("nowhere"))
+        self.assertIsNone(launcher.process)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_preview_touches_nothing(self):
+        launcher = self.launcher(can_run=False)
+        before = {str(p): p.stat().st_mtime_ns for p in Path(self.tmp.name).rglob("*")}
+        for message in (launcher.play("new"), launcher.save_action("backup-all", None), launcher.tool("f1_aside"),
+                        launcher.open_folder("saves")):
+            self.assertTrue(message)
+        self.assertEqual({str(p): p.stat().st_mtime_ns for p in Path(self.tmp.name).rglob("*")}, before)
+
+    def test_f1_choices_are_set_aside_not_deleted(self):
+        path = Path(serve.core.f1_file(self.tmp.name))
+        path.parent.mkdir()
+        path.write_text("LEONIDA_FRAME_GEN=4\n", encoding="utf-8")
+        launcher = self.launcher()
+        self.assertEqual(launcher.state()["f1"], ["frame generation"])
+        launcher.tool("f1_aside")
+        self.assertEqual(launcher.state()["f1"], [])
+        kept = list(path.parent.glob("leonida-settings.txt.aside-*"))
+        self.assertEqual([k.read_text(encoding="utf-8") for k in kept], ["LEONIDA_FRAME_GEN=4\n"])
 
 
 if __name__ == "__main__":

@@ -14,9 +14,9 @@ by the game's developer or publisher. Never share your game files or anything bu
 > [!TIP]
 > **Watch the build live: join the Part Time Heroes on Discord → https://discord.gg/ppNRZDSda**
 
-## Where it stands (9 Dec 2026)
+## Where it stands
 
-Measured on the author's PC (Core i7-12700K, 64 GB DDR4-3200, RTX 3090 24 GB, Resizable BAR off), on a controlled boat
+9 Dec 2026. Measured on the author's PC (Core i7-12700K, 64 GB DDR4-3200, RTX 3090 24 GB, Resizable BAR off), on a controlled boat
 drive, with PresentMon counting the frames that reach the screen:
 
 | Setting | Rendered fps | Shown fps |
@@ -92,6 +92,8 @@ can't update itself, so clone it with git once, as above. Clones of the old addr
 ## What this repository adds
 
 - `Leonida.bat` and `leonida_menu.py`: the guided menu (**[README_MENU.md](README_MENU.md)**).
+- `Launcher.bat`: the launcher. Pick Low, Medium or High, start the title, and look through your saves
+  (**[docs/launcher.md](docs/launcher.md)**).
 - **Play**: builds the Direct3D 12 runtime from this folder (seconds when nothing changed) and starts the title.
 - **Shaders prepared ahead**: the opening is prepared before the window opens, and the rest in the background while you play.
 - **Update** (`bta_update.py`): checks your copy against this repository, lists what's new, updates it safely (your own

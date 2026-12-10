@@ -1,57 +1,93 @@
-# The Leonida Launcher
+# The launcher
 
-A desktop window for the port, in the usual shape of a game launcher: a narrow navigation column on the left, a hero
-area with a big PLAY button, a status line and pages. It is Leonida's own design: no other company's name, logo, font
-or artwork, and no game assets in the repository. The hero shows the newest screenshot you have taken (read at run
-time from the runtime's `screenshots` folder next to `leonida.exe`, else `%LOCALAPPDATA%\Leonida\captures`), or a
-generated gradient. It is not an official product.
+`Launcher.bat` opens BTA's launcher: PLAY, the presets, a viewer for saves and checkpoints, mods,
+captures, tools and settings. It needs Python 3.12 or newer and nothing else (standard library only). On Linux:
+`python3 tools/leonida_launcher.py`.
 
-## Starting it
+It is a page (`launcher/index.html`) with a small server behind it (`launcher/serve.py`, on 127.0.0.1 only), opened in a
+window of its own (Edge or Chrome in app mode, else the default browser). The settings, the command lines and the
+lists are functions of `tools/leonida_launcher.py`. `Launcher.bat --window` opens the older Tkinter window instead.
 
-- Windows: double-click `Launcher.bat` at the repository root (it finds Python 3.12 or newer, like `Mods.bat`).
-- Linux: `python3 tools/leonida_launcher.py` (needs Tkinter: the `python3-tk` package).
+## Play
 
-Standard library only (`tools/leonida_launcher.py`).
+- **Where to start**: Continue (the latest save), New game, or a checkpoint of the library: the same three as the
+  guided menu (`Leonida.bat`). PLAY runs `bta_play.py` like the menu does, which brings the build up to date, shows
+  the progress window and runs `scripts\play-d3d12.ps1` with the options of Settings. Before a new game or a
+  checkpoint the saves are also copied to a ZIP (`save-backups`): the checkpoint library keeps only its last ten
+  automatic copies, the ZIPs stay.
+- **First run**: until the game folder is chosen and the runtime is built, the page lists the steps. If the guided menu
+  knows the game folder already, one click takes it over. The files offered are those of this PC's card: NVIDIA's DLSS
+  files (RTX), the frame generation mod (RTX 20 and 30), AMD's FSR 3 files (the others). Nothing is downloaded without
+  a second click.
+- Stop ends the game and everything it started, after a question.
 
-## Pages
+## Presets
 
-- **Play**: PLAY runs `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game <folder>
-  -Data <folder>` plus the switches chosen in Settings (on Linux `scripts/play-linux.sh <folder>/game_scarlett_master.exe`,
-  with `--series-x` if chosen). The script's output goes into the log box. The state line reads a few of the script's
-  own messages: Starting, Building the runtime, Preparing shaders, Running, Exited with code N (a guess from the text;
-  the log is the truth). Only one thing runs at a time: while it runs PLAY is replaced by Stop, which, after a
-  confirmation, ends the process and everything it started (`taskkill /T /F`; on Linux the process group).
-- **Settings**: the game folder (a picker, and a check that `game_scarlett_master.exe` is in it), the data folder
-  (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
-  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), `-SeriesX`, `-Quality`, `-Resolution`
-  (default = none), `-Capture`, `-Log`. On Linux only the game folder and Series X are used.
-- **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
-  written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
-- **Saves**: the D3D12 runtime's saves under the data folder, `<data>\data\7952987A\saves\<user id>\<configuration>\<Name>~<FNV-1a 64
-  hex>\v<N>\{0, 1, manifest}` (`d3d12/crates/leonida-hle/src/modules/xgamesave.rs`; `tools/leonida_saves.py`). Containers and
-  their blobs are listed with size, modified time and the newest readable version. Actions: back up one container or
-  all (a ZIP in `<data>\save-backups`), restore from a backup (confirmation, and the current saves are backed up
-  first), duplicate a container under a new name, delete (the folder is moved to `save-backups\deleted`, not erased),
-  export and import a single blob, and a read-only hex and strings viewer. All of them are refused while the game
-  is running.
-- **Frame generation** (the page's Settings, Frames): Default leaves it to the start script (2x: DLSS's where the card
-  has it, else FSR 3), Off is `-NoFrameGen`, 2x to 6x are `-FrameGen`.
-- **Tools**: fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
-  GitHub), the RTX 20/30 frame generation mod (`d3d12\Get-DLSS-FrameGen-RTX20-30.cmd`) and AMD's FSR 3 files
-  (`d3d12\Get-AMD-FSR.cmd`), rebuild the runtime (`d3d12\scripts\build-nvidia.ps1`), open the logs folder
-  (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The two scripts are Windows only.
-- **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
+| | Low | Medium | High |
+|---|---|---|---|
+| Picture | Series S: 720 lines, to 1080 by DLSS (RTX) or stretched | Series X: 720 to 1440 lines, the game picks | Series X, always 1440 lines |
+| Switches | `-SeriesS` | `-SeriesX` (the default start) | `-SeriesX -Resolution 1440` |
+| Frame generation | 2x | 2x | 2x |
+| Frames shown a second | 44 | 40 | 42 |
+| Slowest 1% (ms) | 49 | 50 | 44 |
+| RAM of the game | 21.4 GB | 22.9 GB | 24.2 GB |
+| Card memory of the game | 8.5 GB | 9.4 GB | 11.5 GB |
+| Card load | 84% | 81% | 91% |
 
-## Settings file
+- **The numbers** are one run of 40 seconds each after a first one that still prepared shaders, standing still at one spot, on
+  one PC (RTX 3090 24 GB, 64 GB of RAM, 9 Dec 2026). The three speeds are too close to rank: what differed for certain is the
+  memory and, for High, the card's load. A card with less memory holds less of the game and may use less than these.
+- No preset uses a `-Dlss` mode: on Series X the world is not lit with one.
+- **The title's own detail settings are left alone.** Grass, draw distance and surface detail in its settings file changed neither
+  the picture nor the speed in our tests (9 Dec 2026), so no preset touches them.
+- **The in-game F1 menu wins**: what it saved (`d3d12\leonida-settings.txt`) is laid over the launcher's options. The
+  page says when it holds something a preset decides, and can set that file aside (renamed, not deleted).
+- **The suggestion** is a rule of thumb, not a measurement: Medium from 10 GB on the card and 24 GB of RAM, Low below. High is
+  never suggested: it needs the most memory and works the card hardest.
+- **Credit**: named levels picked by PC are the idea of Leila (dev.tshado.leila v2.0.0, GPL-3.0-or-later).
 
-`%APPDATA%\Leonida\launcher.json` (Linux: `~/.config/leonida/launcher.json`), written when you press Save or close the
-window. Unknown or mistyped keys are ignored.
+## Saves
 
-## Tests
+A viewer: nothing on the page changes a save. The only button that writes is Back up, which makes a ZIP beside the
+saves.
 
-`python -I tests/test_leonida_saves.py` does the same for the Saves page on fake save trees. `python -I tests/test_leonida_launcher.py` covers the parts without a window: reading and writing the settings, the
-command line each option produces (checked against the switch names in `scripts/play-d3d12.ps1`), the mod list and
-the newest-picture search.
+- **Read**: from the plain header of each save its title, which names the story point, whether it is an autosave, and the
+  time the game saved it; the size and slot from the files. The same for every checkpoint of the library.
+- **Not decoded**, and so not shown: play time, money and progress in percent. They are in the packed part of a story save
+  (below).
+- **Where**: the game's saves and its own settings are in `%LOCALAPPDATA%\BananaTheftAuto\data` (`-Saves` of
+  `play-d3d12.ps1`), backups in `%LOCALAPPDATA%\BananaTheftAuto\save-backups`, the checkpoint library in
+  `%LOCALAPPDATA%\Leonida\d3d12\checkpoints` (`bta_saves.py`), logs in `%LOCALAPPDATA%\BananaTheftAuto\logs`. With a data
+  folder chosen in Settings: `<folder>\data`, `<folder>\save-backups`, `<folder>\checkpoints`. (Until 9 Dec 2026 the
+  launcher looked for saves and logs under `Leonida`, where they were before 1 Dec.)
+- The older window (`--window`) can also restore, duplicate, delete, export and import.
+
+## Settings, Tools, Mods, Captures
+
+- **Settings**: the folders and the switches of `play-d3d12.ps1`, saved as you change them in
+  `%APPDATA%\Leonida\launcher.json` (Linux: `~/.config/leonida/launcher.json`). Unknown or mistyped keys are ignored. On
+  Linux only the game folder and the console profile count.
+- **Tools**: the dry run, the three downloads (`d3d12\Get-NVIDIA-DLSS.cmd`, `Get-DLSS-FrameGen-RTX20-30.cmd`,
+  `Get-AMD-FSR.cmd`), rebuilding the runtime, the logs folder. One runs at a time.
+- **Mods**: the `mods\*\mod.json` of the mods folder; a switch writes the enabled flag as `tools/leonida_mods.py` does.
+- **Captures**: the F9 captures and the F4 menu's screenshots, read at run time.
+
+## Looking at it without the game, and the tests
+
+`python -I launcher/serve.py --no-run --no-window --stay --no-art --port 8771 --settings <a settings file>` serves the page
+and starts nothing: PLAY and the tools print the command they would run. With a `data_dir` in that settings file, saves
+and checkpoints are looked for there.
+
+`python -I tests/test_leonida_launcher.py`, `tests/test_launcher_serve.py` and `tests/test_leonida_saves.py` cover the
+settings, the presets, the command lines, the server and the save viewer, on made-up
+files in temporary folders.
+
+- Who may ask: a request must name this machine in Host and carry the token written into the page for that run (a
+  header for `/api`, a cookie for pictures and the event stream). Mods, saves, checkpoints and captures are named by
+  folder, name or index, never by path.
+- Behind the pages is a sunset the page draws, unless Settings has a picture of your own or asks for the game's key art.
+  That is fetched from rockstargames.com once, when asked for, and kept in `%APPDATA%\Leonida`; the request names a plain
+  browser and nothing about you. It is never part of the repository.
 
 ## Saves: what the bytes are, and what is not edited
 
@@ -69,25 +105,7 @@ the newest-picture search.
 - **Editing.** The launcher shows a packed save as "this save is packed (compressed or encrypted); editing is not
   supported" and does not try to decode, decompress or work around it. For the plain ones the ASAV header carries a
   checksum at 0x160 whose algorithm is open (docs/saves.md), and the header blob repeats the size, so the launcher
-  does not edit values: that would write saves the title may reject, on the strength of a guess. What is offered is
+  does not edit values: that would write saves the title may reject, on the strength of a guess. What the older window offers is
   replacing a whole blob with a file you changed yourself (export, change, import), with the backup and the new
   version described above; a changed size no longer matches the header blob, which the page warns about.
 - Nothing from a real save is in the repository: `tests/test_leonida_saves.py` builds its own fake trees.
-
-## The HTML launcher (`launcher/`, in progress)
-
-`launcher/index.html` is a second front end in the layout of a publisher's game launcher (a slim rail with the
-game's tile, a picture over the whole window, the sections top right, the logo with a large PLAY button), and
-`launcher/serve.py` the small server behind it. `python -I launcher/serve.py` serves it on 127.0.0.1 only and opens
-it in a window of its own (Edge or Chrome in app mode, else the default browser). `--no-run` only looks: PLAY and the
-tools print the command they would run. `Launcher.bat` still opens the Tkinter window above.
-
-- Who may ask: a request must name this machine in Host and carry the token written into the page for that run (a
-  header for `/api`, a cookie for pictures and the event stream). Mods, saves and captures are named by folder, name
-  or index, never by path.
-- The picture behind PLAY: the one chosen in Settings, else the newest `background.webp`, `.png` or `.jpg` in the
-  launcher's settings folder (`%APPDATA%\Leonida`), else the newest capture, else art the page draws. When there is
-  none, the server fetches the game's key art from rockstargames.com once and keeps it there as `background.jpg` (or
-  `.webp`, by what comes back); `--no-art` leaves it. The request names a plain browser and nothing about you or the
-  project. The picture is never part of the repository. That download is the launcher's only internet access.
-- `python -I tests/test_launcher_serve.py` covers the above without a browser or the internet.

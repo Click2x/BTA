@@ -217,6 +217,7 @@ def main():
     ap.add_argument("--series-x", action="store_true", help="the Series X profile (sharper, much slower)")
     ap.add_argument("--log", action="store_true", help="the game writes its log too (play-d3d12.ps1 -Log)")
     ap.add_argument("--no-build", action="store_true", help="skip the runtime build step")
+    ap.add_argument("--data", default="", help="another data folder (play-d3d12.ps1 -Data); its saves and checkpoints are used")
     ap.add_argument("--play-args", default="", help="more arguments for scripts/play-d3d12.ps1, as PowerShell text")
     start = ap.add_mutually_exclusive_group()
     start.add_argument("--checkpoint", help="start from this checkpoint of the save library (bta_saves.py list)")
@@ -225,6 +226,8 @@ def main():
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)  # `python -I` leaves the script's own folder out
     import bta_saves
+    if a.data:
+        bta_saves.use(a.data)
     # The saves as they are now go into the library first (the last 10 are kept), then the start point is set.
     try:
         if os.path.isdir(bta_saves.saves_dir()) and not (a.checkpoint or a.new_game):  # those two copy them first themselves
@@ -263,8 +266,9 @@ def main():
         cmds.append(ps + ["-Command", "Write-Host '@@stage build Building the runtime'; & '%s'" %
                           os.path.join(ROOT, "d3d12", "scripts", "build-nvidia.ps1")])
     game = a.game.replace("'", "''")
-    play = "& '%s' -Game '%s' %s %s %s" % (os.path.join(ROOT, "scripts", "play-d3d12.ps1"), game,
-                                            "-SeriesX" if a.series_x else "-SeriesS", "-Log" if a.log else "", a.play_args)
+    data = "-Data '%s'" % a.data.replace("'", "''") if a.data else ""
+    play = "& '%s' -Game '%s' %s %s %s %s" % (os.path.join(ROOT, "scripts", "play-d3d12.ps1"), game, data,
+                                               "-SeriesX" if a.series_x else "-SeriesS", "-Log" if a.log else "", a.play_args)
     cmds.append(ps + ["-Command", play])
 
     q = queue.Queue()

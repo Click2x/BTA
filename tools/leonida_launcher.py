@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Leonida Launcher: a desktop window to start the port, set its options and look after it.
+"""The launcher of BTA: the settings, the command lines and the lists behind it, and an older window.
 
-Pages: Play (the PLAY button, the launcher's output and the state), Settings (game and data folders, the switches of
+Launcher.bat runs this file, which opens the launcher's page (launcher/serve.py, launcher/index.html). `--window` opens
+the older Tkinter window instead. Both use the functions here.
+
+The window's pages: Play (the PLAY button, the launcher's output and the state), Settings (game and data folders, the switches of
 scripts/play-d3d12.ps1), Mods (the enabled switches of mods/*/mod.json), Tools (fetch NVIDIA's DLSS files, rebuild the
 runtime, open folders) and About. Settings are kept in a JSON file under the user's config folder
 (%APPDATA%\\Leonida\\launcher.json, ~/.config/leonida/launcher.json).
@@ -9,7 +12,8 @@ runtime, open folders) and About. Settings are kept in a JSON file under the use
 Standard library only (Tkinter for the window). It is Leonida's own design: no artwork of the game, no company logos;
 the hero picture is the newest screenshot the user has made, read at run time, else a generated gradient.
 
-    python -I tools/leonida_launcher.py           (Windows: Launcher.bat)
+    python -I tools/leonida_launcher.py           (Windows: Launcher.bat; switches of launcher/serve.py pass through)
+    python -I tools/leonida_launcher.py --window  (the older window)
     python3 tools/leonida_launcher.py             (Linux)
 
 The pure parts (settings, the command line, the mod list) have no Tkinter in them and are tested without a display
@@ -17,11 +21,13 @@ The pure parts (settings, the command line, the mod list) have no Tkinter in the
 """
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import json
 import os
 import queue
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -38,6 +44,7 @@ RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
 FRAME_GEN = (0, -1, 2, 3, 4, 5, 6)   # 0 = the script's own choice (2x where the card can), -1 = off
 PRESENT_SCALES = ("", "fit", "stretch")
+BACKDROPS = ("", "picture")
 # The Tools buttons that fetch a maker's own files, and the script in d3d12/ each one runs.
 FETCH = {"get_dlss": "Get-NVIDIA-DLSS.cmd", "get_dlssg": "Get-DLSS-FrameGen-RTX20-30.cmd", "get_fsr": "Get-AMD-FSR.cmd"}
 ASPECT = re.compile(r"^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$")   # the script's own pattern for -Aspect
@@ -61,12 +68,113 @@ DEFAULTS: dict = {
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
-    "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
+    "backdrop": "",          # behind the page: "" = the drawn sunset, "picture" = the game's key art, fetched once
+    "background": "",        # a picture of the player's own behind the page, before either of those
 }
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES}
+                 "present_scale": PRESENT_SCALES, "backdrop": BACKDROPS}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
+
+
+# ---------------------------------------------------------------- presets
+
+# The ready choices of the Play page. `set` is laid over the settings; every other option stays as the player has it.
+# Named levels picked by PC are the idea of Leila (dev.tshado.leila v2.0.0, GPL-3.0-or-later). What differs is the console
+# profile and the height, which were seen to count. The game's own settings.xml is left alone: with grass 0, draw distance
+# 0.2 and the softest surfaces in it the game drew the same picture at the same speed (9 Dec 2026, docs/launcher.md).
+# No preset uses a -Dlss mode: on Series X the world is not lit with one.
+_SAME = {"dlss": True, "dlss_mode": "", "frame_gen": 0, "ray_tracing": False, "quality": False, "smooth_motion": False}
+_TWICE = "Two frames shown for each one the game draws"
+PRESETS = (
+    {"id": "low", "name": "Low", "gives": "Uses the least memory.", "changes": [
+        "Series S picture: 720 lines, taken to 1080 (by DLSS on RTX cards, stretched on others)",
+        "Needs about 2 GB less RAM and 1 GB less on the graphics card than Medium", _TWICE],
+     "set": {"series_s": True, "series_x": False, "resolution": "", **_SAME}},
+    {"id": "medium", "name": "Medium", "gives": "Series X, as the console plays it.", "changes": [
+        "Series X picture: 720 to 1440 lines, the game picks by how busy the card is",
+        "Sharper than Low", _TWICE],
+     "set": {"series_s": False, "series_x": True, "resolution": "", **_SAME}},
+    {"id": "high", "name": "High", "gives": "Series X at its sharpest.", "changes": [
+        "Series X picture, always 1440 lines",
+        "Sharper than Medium when a lot is going on, and more work for the card",
+        "Needs about 2 GB more on the graphics card than Medium", _TWICE],
+     "set": {"series_s": False, "series_x": True, "resolution": "1440", **_SAME}},
+)
+
+
+def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "") -> dict:
+    """{id, why, warn} for this PC: cards as graphics_cards() gives them. A rule of thumb after README.md's table of what
+    to expect (the game wants about 14 GB of card memory, and more further in), not a measurement."""
+    chosen = [c for c in cards if adapter and adapter.lower() in c["name"].lower()] or cards
+    if not chosen or not max(c["memory_gb"] or 0 for c in chosen):
+        return {"id": "low", "why": "The graphics card could not be read, so this is the careful choice.", "warn": ""}
+    card = max(chosen, key=lambda c: c["memory_gb"] or 0)
+    memory = card["memory_gb"]
+    pc = f"{card['name']}, {memory:.0f} GB" + (f", and {ram_gb:.0f} GB of RAM" if ram_gb else "")
+    ram = ram_gb or 0
+    # A card or a PC reports a little under its nominal size. High is never suggested: it needs the most memory.
+    pick = "medium" if memory >= 9.5 and ram >= 22 else "low"
+    warn = ""
+    if memory < 9.5 or (ram_gb and ram_gb < 17):
+        warn = ("This PC is under what the game needs to run well: 10 GB or more on the graphics card and more than "
+                "16 GB of RAM. It may start, but expect it to be slow.")
+    return {"id": pick, "why": pc, "warn": warn}
+
+
+def memory_gb() -> float | None:
+    """This PC's RAM in GB; None where it is not read (not Windows)."""
+    if not WINDOWS:
+        return None
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(f"f{i}", ctypes.c_ulonglong) for i in range(7)]
+    status = Status()
+    status.length = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status.f0 / 2**30
+
+
+def graphics_cards() -> list[dict]:
+    """[{name, memory_gb}] of the cards Windows has in use, from the display list and the driver's registry key (WMI's
+    number stops at 4 GB). memory_gb is None when the driver does not say."""
+    if not WINDOWS:
+        return []
+    import winreg
+
+    class Device(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_ulong), ("device", ctypes.c_wchar * 32), ("name", ctypes.c_wchar * 128),
+                    ("flags", ctypes.c_ulong), ("id", ctypes.c_wchar * 128), ("key", ctypes.c_wchar * 128)]
+    cards: dict = {}
+    for index in range(64):
+        device = Device()
+        device.cb = ctypes.sizeof(Device)
+        if not ctypes.windll.user32.EnumDisplayDevicesW(None, index, ctypes.byref(device), 0):
+            break
+        if device.name in cards or not device.id.startswith("PCI"):    # one entry per output; virtual screens are not PCI
+            continue
+        memory = None
+        path = re.sub(r"^\\Registry\\Machine\\", "", device.key, flags=re.I)
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                value = winreg.QueryValueEx(key, "HardwareInformation.qwMemorySize")[0]
+                memory = (int.from_bytes(value, "little") if isinstance(value, bytes) else int(value)) / 2**30
+        except (OSError, TypeError, ValueError):
+            pass
+        cards[device.name] = {"name": device.name, "memory_gb": memory}
+    return list(cards.values())
+
+
+def card_kind(cards: list[dict]) -> str:
+    """Which maker's files frame generation needs here: "rtx" (40 and 50: built in), "rtx-old" (20 and 30: a mod),
+    "other", or "" when no card could be read."""
+    names = " ".join(c["name"].upper() for c in cards)
+    if re.search(r"RTX\s*[2-3]0\d\d", names):
+        return "rtx-old"
+    if "RTX" in names:
+        return "rtx"
+    return "other" if cards else ""
 
 
 # ---------------------------------------------------------------- settings
@@ -185,6 +293,44 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
     return command
 
 
+def ps_text(args: list[str]) -> str:
+    """Switches and their values as PowerShell text: the values in single quotes."""
+    return " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else "'" + a.replace("'", "''") + "'" for a in args)
+
+
+def start_command(settings: dict, start: str = "continue", checkpoint: str = "", repo: str = REPO,
+                  windows: bool = WINDOWS, build: bool = True) -> list[str]:
+    """What PLAY runs: on Windows bta_play.py, as the guided menu does (it copies the saves into the checkpoint
+    library, sets where the story starts, brings the build up to date, shows the progress window and starts
+    play-d3d12.ps1 with the same options play_command gives). `start` is continue, new or checkpoint."""
+    if start not in ("continue", "new", "checkpoint") or (start == "checkpoint") != bool(checkpoint):
+        raise ValueError("That is not a place to start from.")
+    if not windows:
+        if start != "continue":
+            raise ValueError("On Linux the launcher can only continue from the latest save.")
+        return play_command(settings, repo=repo, windows=False)
+    play_command(settings, repo=repo, windows=True)   # the same refusals
+    # -X utf8: what the scripts print is passed on as UTF-8 (python -I ignores PYTHONIOENCODING)
+    command = [sys.executable, "-I", "-X", "utf8", "-u", os.path.join(repo, "bta_play.py"),
+               "--game", settings["game_dir"].strip()]
+    if not settings["series_s"]:
+        command.append("--series-x")
+    if settings["log"]:
+        command.append("--log")
+    if settings["data_dir"].strip():
+        command += ["--data", settings["data_dir"].strip()]
+    if not build:
+        command.append("--no-build")
+    rest = [a for a in switch_args(settings) if a not in ("-SeriesS", "-SeriesX", "-Log")]   # bta_play.py writes these
+    if rest:
+        command.append("--play-args=" + ps_text(rest))   # with "=": the text starts with a dash
+    if start == "new":
+        command.append("--new-game")
+    elif start == "checkpoint":
+        command.append("--checkpoint=" + checkpoint)
+    return command
+
+
 def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
     """The command of a Tools button: one of FETCH, or `build`. All are Windows scripts."""
     if not windows:
@@ -201,6 +347,9 @@ def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[s
 def state_for_line(state: str, line: str) -> str:
     """The state shown after a line of output (a heuristic over the scripts' own messages)."""
     text = line.strip()
+    stage = re.match(r"@@stage (\S+) (.+)", text)   # the scripts' own marks, which bta_play.py reads too
+    if stage:
+        return "Running" if stage.group(1) == "starting" else stage.group(2)
     if "Building the layer" in text or text.startswith("Compiling "):
         return "Building the runtime"
     if "Precompiling" in text:
@@ -270,7 +419,7 @@ def write_keys(bindings: dict, path: str | None = None) -> None:
             lines.append(f"{name} = {keys.strip()}")
     target = path or keys_ini_path()
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "w", encoding="utf-8") as handle:
+    with open(target, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
 
 
@@ -283,7 +432,8 @@ def local_data_dir() -> str:
 
 
 def logs_dir() -> str:
-    return os.path.join(local_data_dir(), "Leonida", "logs")
+    """Where bta_play.py and play-nvidia.ps1 -Log write (until 1 Dec 2026 it was Leonida\\logs)."""
+    return os.path.join(local_data_dir(), "BananaTheftAuto", "logs")
 
 
 def captures_dir() -> str:
@@ -354,9 +504,64 @@ def _saves_module():
     return module
 
 
-def data_root(settings: dict) -> str:
-    """The data folder in use: the setting, else the default of scripts/play-d3d12.ps1 (<local>/Leonida/d3d12)."""
-    return settings.get("data_dir", "").strip() or os.path.join(local_data_dir(), "Leonida", "d3d12")
+def data_root(settings: dict, windows: bool = WINDOWS) -> str:
+    """The folder of the shader caches and the checkpoint library: the setting, else the default of
+    scripts/play-d3d12.ps1 (-Data: <local>/Leonida/d3d12; play-linux.sh: <local>/leonida)."""
+    default = os.path.join(local_data_dir(), "Leonida", "d3d12") if windows else os.path.join(local_data_dir(), "leonida")
+    return settings.get("data_dir", "").strip() or default
+
+
+def game_data_dir(settings: dict, windows: bool = WINDOWS) -> str:
+    """Where the game keeps its saves and its own settings (LEONIDA_DATA_DIR, play-d3d12.ps1 -Saves): since 1 Dec 2026
+    BTA's own folder, and not under the shader caches' one, unless a data folder is chosen."""
+    if windows and not settings.get("data_dir", "").strip():
+        return os.path.join(local_data_dir(), "BananaTheftAuto", "data")
+    return os.path.join(data_root(settings, windows), "data")
+
+
+def saves_dir(settings: dict) -> str:
+    return os.path.join(game_data_dir(settings), _saves_module().TITLE_DIR, "saves")
+
+
+def backups_dir(settings: dict) -> str:
+    """The ZIP copies, beside the saves' folder."""
+    return _saves_module().backups_dir(os.path.dirname(game_data_dir(settings)))
+
+
+def checkpoints_dir(settings: dict) -> str:
+    """The checkpoint library of bta_saves.py."""
+    return os.path.join(data_root(settings), "checkpoints")
+
+
+# What the in-game F1 menu can save that a preset also decides (d3d12/crates/leonida-gpu/src/host/menu.rs).
+F1_CHOICES = {"LEONIDA_MENU_CONSOLE": "console profile", "LEONIDA_UPSCALE": "upscaling", "LEONIDA_RENDER_SCALE": "render height",
+              "LEONIDA_FRAME_GEN": "frame generation", "LEONIDA_FSR_FRAMEGEN": "frame generation",
+              "LEONIDA_BVH_BUILDER": "ray tracing"}
+
+
+def f1_file(repo: str = REPO) -> str:
+    return os.path.join(repo, "d3d12", "leonida-settings.txt")
+
+
+def f1_choices(repo: str = REPO) -> list[str]:
+    """The names of the F1 menu's saved choices that play-nvidia.ps1 lays over the launcher's (an empty value there
+    unsets one, which counts too)."""
+    try:
+        with open(f1_file(repo), encoding="utf-8", errors="replace") as f:
+            keys = [line.split("=", 1)[0].strip() for line in f if "=" in line and not line.startswith("#")]
+    except OSError:
+        return []
+    return list(dict.fromkeys(F1_CHOICES[k] for k in keys if k in F1_CHOICES))
+
+
+def menu_game_dir(path: str | None = None) -> str:
+    """The game folder the guided menu (Leonida.bat) was told, when it still has the game in it; else ""."""
+    try:
+        with open(path or os.path.join(local_data_dir(), "Leonida", "settings.json"), encoding="utf-8") as f:
+            game = json.load(f).get("game") or ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return game if isinstance(game, str) and game_exe_present(game) else ""
 
 
 def game_running(windows: bool = WINDOWS) -> bool:
@@ -738,7 +943,8 @@ def run_gui() -> int:
             ttk.Label(inner, textvariable=self.game_check).grid(row=3, column=1, sticky="w", padx=8)
             self.vars["game_dir"].trace_add("write", lambda *_: self.check_game())
             self.folder_row(inner, 4, "Data folder", "data_dir",
-                            "Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12).")
+                            "Shader caches and saves. Empty: the defaults (%LOCALAPPDATA%\\Leonida\\d3d12, and the saves "
+                            "in %LOCALAPPDATA%\\BananaTheftAuto).")
             self.folder_row(inner, 6, "Mods folder", "mods_dir", "Empty: the mods folder of this repository.")
             options = ttk.LabelFrame(inner, text="Options (the switches of scripts\\play-d3d12.ps1)", padding=12)
             options.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(20, 0))
@@ -984,8 +1190,7 @@ def run_gui() -> int:
             self.save_items: dict = {}
 
         def saves_paths(self):
-            data = data_root(self.settings)
-            return data, self.saves.saves_root(data), self.saves.backups_dir(data)
+            return data_root(self.settings), saves_dir(self.settings), backups_dir(self.settings)
 
         def refresh_saves(self):
             _data, root, _backups = self.saves_paths()
@@ -1234,7 +1439,12 @@ def run_gui() -> int:
 
 
 def main() -> int:
-    return run_gui()
+    page = os.path.join(REPO, "launcher", "serve.py")
+    if "--window" in sys.argv[1:] or not os.path.isfile(page):
+        return run_gui()
+    sys.argv[0] = page
+    runpy.run_path(page, run_name="__main__")   # ends with SystemExit
+    return 0
 
 
 if __name__ == "__main__":

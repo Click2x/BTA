@@ -15,6 +15,7 @@ bytes look random is reported as packed or encrypted and left alone (docs/saves.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -187,6 +188,75 @@ def scan(root: str) -> list[Container]:
                 path = os.path.join(cpath, folder)
                 if os.path.isdir(path) and "~" in folder and not folder.endswith((".gone", ".new")):
                     found.append(read_container(user, config, path))
+    return found
+
+
+# ---------------------------------------------------------------- what a player wants to know
+
+HEAD_SIZE = 0x170        # the plain header in front of every ASAV payload (docs/saves.md)
+KINDS = {1: "story", 2: "settings", 3: "profile"}
+AUTOSAVE = re.compile(r"^\(Autosave\)\s*", re.I)
+
+
+def save_head(path: str) -> dict | None:
+    """The plain header of a save's data blob: {kind, title, time, packed}; None when it is not one. Only these first
+    0x170 bytes are read. What is behind them in a story save (play time, money, progress) is packed and not decoded."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(HEAD_SIZE)
+    except OSError:
+        return None
+    if len(data) < HEAD_SIZE or data[:4] != b"ASAV":
+        return None
+    _version, kind, mode = struct.unpack_from("<3I", data, 4)
+    (when,) = struct.unpack_from("<Q", data, 0x20)
+    title = data[0x28:0x128].decode("utf-16-le", errors="replace").split("\0")[0].strip()
+    title = "".join(c for c in title if c.isprintable())
+    return {"kind": KINDS.get(kind, "other"), "title": title, "packed": mode == 3,
+            "time": when if 1_500_000_000 < when < 5_000_000_000 else 0}
+
+
+def player_row(c: Container) -> dict:
+    """One container in a player's terms. `point` is the story point as the game names it in the save's title ("" when
+    there is none), `saved` the game's own time of the save, else the file's."""
+    data = next((b for b in c.blobs if b.name == "Save Game Data"), c.blobs[0] if c.blobs else None)
+    head = (save_head(data.path) if data else None) or {"kind": "other", "title": "", "time": 0, "packed": False}
+    older = 0
+    if c.version:
+        older = sum(1 for e in os.listdir(c.path) if (version_number(e) or c.version) < c.version)
+    return {"name": c.name or c.folder, "kind": head["kind"], "autosave": bool(AUTOSAVE.match(head["title"])),
+            "point": AUTOSAVE.sub("", head["title"]) if head["kind"] == "story" else "",
+            "saved": head["time"] or c.modified, "size": c.size, "version": c.version, "older": older,
+            "packed": head["packed"], "problem": c.problem}
+
+
+def player_rows(root: str) -> list[dict]:
+    """Every save under `root`, story saves first, newest first."""
+    rows = [player_row(c) for c in scan(root)]
+    rows.sort(key=lambda r: (r["kind"] != "story", -r["saved"]))
+    return rows
+
+
+def list_checkpoints(library: str) -> list[dict]:
+    """The checkpoints of bta_saves.py's library, newest first: {id, name, auto, created, point, saved, size}; read only.
+    `point` and `saved` are the newest story save's in it ("" and 0 when there is none: the start of the story)."""
+    found = []
+    if not os.path.isdir(library):
+        return found
+    for folder in os.listdir(library):
+        try:
+            with open(os.path.join(library, folder, "checkpoint.json"), encoding="utf-8") as f:
+                info = json.load(f)
+            rows = player_rows(os.path.join(library, folder, "saves"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        story = next((r for r in rows if r["kind"] == "story"), None)
+        found.append({"id": folder, "name": str(info.get("name") or folder), "auto": bool(info.get("auto")),
+                      "created": str(info.get("created", "")), "point": story["point"] if story else "",
+                      "saved": story["saved"] if story else 0, "size": sum(r["size"] for r in rows)})
+    found.sort(key=lambda r: r["created"], reverse=True)
     return found
 
 

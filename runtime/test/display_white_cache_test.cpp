@@ -38,7 +38,9 @@ int main() {
         leonida::DisplayWhiteCache cache([&] { return windows.load(); }, std::chrono::hours(1));
         std::this_thread::sleep_for(20ms);  // the worker is in its wait by now
         ok &= check(cache.reads() == 0, "nothing is read before the first HDR10 present asks");
-        ok &= check(cache.get() == 0.0f, "the first get() has no value yet (the caller falls back to 203)");
+        // It asks, then returns what there is: nothing yet, or already the value when the worker was quick.
+        const float first = cache.get();
+        ok &= check(first == 0.0f || first == 240.0f, "the first get() has no value yet (the caller falls back to 203)");
         ok &= check(within(2s, [&] { return cache.reads() == 1; }), "the first get() wakes the worker to read now");
         ok &= check(within(2s, [&] { return cache.get() == 240.0f; }), "and the value it read is cached");
         windows = 300.0f;

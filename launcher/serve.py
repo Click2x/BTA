@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The Leonida Launcher's page and the small local server behind it.
+"""The page of BTA's launcher and the small local server behind it.
 
     python -I launcher/serve.py                (Windows: Launcher.bat)
     python -I launcher/serve.py --no-window --no-run --port 8770     (look at the page; nothing is ever started)
 
 Serves launcher/index.html on http://127.0.0.1:<port> (this machine only), opens it in a window of its own and does
 what the page asks: read and save the settings, switch mods, list saves and captures, back saves up, and start and
-stop the game through scripts/play-d3d12.ps1 (Linux: scripts/play-linux.sh). The settings, the command line and the
+stop the game through bta_play.py, as the guided menu does (Linux: scripts/play-linux.sh). The settings, the command line and the
 lists are the functions of tools/leonida_launcher.py, so this page and the Tkinter window agree.
 
 Who may ask: only a page this server handed out. Requests must name the loopback address in Host (as the map
@@ -15,8 +15,8 @@ and event streams carry it as a cookie. A page on another site can therefore nei
 anything. Paths never come from the page: mods, captures and saves are named by folder, index or container name
 and looked up in the server's own lists.
 
-Standard library only. The one thing fetched from the internet is the game's key art for the background, once, when
-there is no background picture yet (fetch_art; --no-art leaves it). It is kept in the launcher's settings folder,
+Standard library only. The page shows a sunset of its own. Nothing is fetched from the internet unless the player asks
+for the game's key art behind the page (Settings, Launcher): then once (fetch_art; --no-art leaves it). It is kept in the launcher's settings folder,
 never in the repository.
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -48,6 +49,8 @@ PICTURE_NAMES = ("background.webp", "background.png", "background.jpg", "backgro
 EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
 ART_URL = ("https://www.rockstargames.com/VI/_next/static/media/Jason_and_Lucia_Robbery_landscape.09c8a~do21h4p.jpg"
            "?akim=1&imdensity=1&imwidth=2560")
+PROGRESS = re.compile(r"@@(shaders|pipelines) (\d+)(?: (\d+))?")   # the scripts' marks, as bta_play.py reads them
+COLOURS = re.compile(r"\x1b\[[0-9;]*m")     # the runtime colours its lines for a console
 QUIET_SECONDS = 12.0     # with no page connected for this long, and nothing running, the server ends
 
 
@@ -82,6 +85,12 @@ def package_version(repo: str = REPO) -> str:
     """The package the repository's manifest is for: game/xbox-<version>.json."""
     names = sorted(glob.glob(os.path.join(repo, "game", "xbox-*.json")))
     return os.path.basename(names[-1])[len("xbox-"):-len(".json")] if names else "?"
+
+
+def find_cargo() -> str:
+    """cargo.exe, also where rustup puts it before a new window has it on PATH (as bta_play.py looks); "" without it."""
+    home = os.path.join(os.path.expanduser("~"), ".cargo", "bin", "cargo.exe" if core.WINDOWS else "cargo")
+    return shutil.which("cargo") or (home if os.path.isfile(home) else "")
 
 
 def pictures(folders: list[str], limit: int = MAX_CAPTURES) -> list[tuple[float, str]]:
@@ -175,6 +184,7 @@ class Launcher:
         self.repo = repo
         self.lock = threading.RLock()
         self.process: subprocess.Popen | None = None
+        self.stopped: subprocess.Popen | None = None     # the job the player stopped
         self.kind = ""
         self.job_state = "Ready"
         self.log: collections.deque = collections.deque(["The launcher is ready."], maxlen=2000)
@@ -183,6 +193,10 @@ class Launcher:
         self.version = repo_version(repo)
         self.package = package_version(repo)
         self.last_seen = time.monotonic()
+        self.progress = ""
+        self.may_fetch = False      # the key art, when Settings asks for it (main: not with --no-art or --no-run)
+        self.cards = core.graphics_cards()
+        self.ram_gb = core.memory_gb()
 
     # ---- what the page shows
 
@@ -196,7 +210,10 @@ class Launcher:
         return background_picture(settings)
 
     def hero(self, settings: dict, captures: list[dict]) -> dict | None:
-        """The picture behind PLAY: the background picture, else the newest capture, else None (the page draws one)."""
+        """The picture behind the page: the player's own; with the key art asked for, that, else the newest capture; else
+        None (the page draws its sunset)."""
+        if settings["backdrop"] != "picture" and not settings["background"].strip():
+            return None
         path = self.background(settings)
         if path:
             try:
@@ -209,10 +226,10 @@ class Launcher:
         return None
 
     def ensure_art(self) -> None:
-        """Fetches the key art once when no background picture is chosen or kept yet, so the window opens on it from
-        then on. A failure leaves the newest capture or the drawn art in its place, and is tried again next start."""
+        """Fetches the key art once when it was asked for and no background picture is chosen or kept yet. A failure
+        leaves the newest capture or the drawn art in its place, and is tried again next start."""
         settings = self.settings()
-        if str(settings.get("background", "")).strip() or self.background(settings):
+        if not self.may_fetch or settings["backdrop"] != "picture" or str(settings.get("background", "")).strip() or self.background(settings):
             return
         try:
             path = fetch_art(core.config_dir())
@@ -230,22 +247,17 @@ class Launcher:
         else:
             rows.append({"id": "game", "state": "todo", "title": "Game folder", "go": "#settings", "action": "Choose",
                          "detail": f"No {core.EXPECTED_EXE} in this folder" if game else "Not chosen yet"})
-        data = core.data_root(settings)
-        rows.append({"id": "data", "state": "ok", "title": "Data folder",
-                     "detail": data if os.path.isdir(data) else data + " (made at the first start)"})
         if core.WINDOWS:
             runtime = os.path.join(self.repo, "d3d12", "target", "diag", "leonida.exe")
+            if not os.path.isfile(runtime) and not find_cargo():
+                rows.append({"id": "rust", "state": "todo", "title": "Rust", "detail":
+                             "Not installed, and the first start builds with it. Leonida.bat, Play, installs it and "
+                             "the C++ build tools for you"})
             built = {"id": "runtime", "state": "ok", "title": "Runtime", "detail": "leonida.exe is built"}
             missing = {"id": "runtime", "state": "todo", "title": "Runtime", "go": "#tools", "action": "Build",
                        "detail": "Not built yet: the first start builds it (minutes)"}
             rows.append(built if os.path.isfile(runtime) else missing)
-            dlss = os.path.join(self.repo, "d3d12", "nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "rel",
-                                "nvngx_dlss.dll")
-            fetched = {"id": "dlss", "state": "ok", "title": "NVIDIA's DLSS files", "detail": "Fetched"}
-            absent = {"id": "dlss", "state": "todo", "title": "NVIDIA's DLSS files", "go": "#tools", "action": "Fetch",
-                      "detail": "Not fetched: about 70 MB from NVIDIA's GitHub"}
-            rows.append(fetched if os.path.isfile(dlss) else absent)
-            rows.append(self.frame_gen_check())
+            rows += self.file_checks()
         else:
             runtime = os.path.join(self.repo, "scripts", "leonida.exe")
             rows.append({"id": "runtime", "state": "ok" if os.path.isfile(runtime) else "todo", "title": "Runtime",
@@ -253,35 +265,56 @@ class Launcher:
                          else "No scripts/leonida.exe: see docs/linux.md"})
             rows.append({"id": "wine", "state": "ok" if shutil.which("wine") else "todo", "title": "Wine",
                          "detail": "Found" if shutil.which("wine") else "Not found: your distribution's wine package"})
+        data = core.data_root(settings)
+        rows.append({"id": "data", "state": "ok", "title": "Data folder",
+                     "detail": data if os.path.isdir(data) else data + " (made at the first start)"})
         return rows
 
-    def frame_gen_check(self) -> dict:
-        """Which frame generation a start can have here, by the files that are there (the card decides in the end:
-        d3d12/scripts/play-nvidia.ps1)."""
+    def file_checks(self) -> list[dict]:
+        """The makers' files this PC's graphics card can use, each with the tool that fetches it. Which frame
+        generation runs is decided at the start (d3d12/scripts/play-nvidia.ps1)."""
         runtime = os.path.join(self.repo, "d3d12")
         there = lambda *parts: os.path.exists(os.path.join(runtime, *parts))
-        have = []
-        if there("nvidia-sdk", "Streamline", "bin", "x64", "sl.interposer.dll"):
-            mod = there("target", "diag", "winmm.dll") and there("target", "diag", "dlssg_sm86")
-            have.append("DLSS on RTX 40 and 50" + (", and on RTX 20 and 30" if mod else ""))
-        if there("amd-sdk", "FidelityFX", "bin", "amd_fidelityfx_framegeneration_dx12.dll"):
-            have.append("FSR 3 on other cards")
-        row = {"id": "frame_gen", "title": "Frame generation files"}
-        if have:
-            return {**row, "state": "ok", "detail": "; ".join(have)}
-        return {**row, "state": "todo", "go": "#tools", "action": "Fetch",
-                "detail": "Not fetched: only the frames the game renders are shown"}
+        kind = core.card_kind(self.cards)
+        dlss = there("nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "rel", "nvngx_dlss.dll")
+        mod = there("target", "diag", "winmm.dll") and there("target", "diag", "dlssg_sm86")
+        fsr = there("amd-sdk", "FidelityFX", "bin", "amd_fidelityfx_framegeneration_dx12.dll")
+        rows = []
+
+        def row(name: str, title: str, have: bool, tool: str, use: str) -> None:
+            rows.append({"id": name, "title": title, "state": "ok", "detail": "Fetched"} if have else
+                        {"id": name, "title": title, "state": "todo", "tool": tool, "go": "#tools", "action": "Fetch",
+                         "detail": use})
+        if kind != "other":     # an unreadable card is offered everything
+            row("dlss", "NVIDIA's DLSS files", dlss, "get_dlss",
+                "About 70 MB from NVIDIA's GitHub: the sharp picture on Series S, and frame generation")
+        if kind == "rtx-old":
+            row("dlssg", "Frame generation for RTX 20 and 30", mod, "get_dlssg",
+                "About 60 MB from the mod author's GitHub. After the first build")
+        if kind in ("other", "") or (kind == "rtx-old" and not mod):
+            row("fsr", "AMD's FSR 3 files", fsr, "get_fsr",
+                "About 30 MB from AMD's GitHub: frame generation on cards without NVIDIA's")
+            if kind == "rtx-old" and not fsr:
+                rows[-1]["optional"] = True      # the mod is the better of the two
+        return rows
 
     def saves(self, settings: dict) -> dict:
         saves = core._saves_module()
-        root = saves.saves_root(core.data_root(settings))
+        root, library = core.saves_dir(settings), core.checkpoints_dir(settings)
+        found = {"root": root, "library": library, "containers": [], "checkpoints": [], "backups": []}
         try:
-            found = saves.scan(root)
+            found["containers"] = saves.player_rows(root)
+            found["checkpoints"] = saves.list_checkpoints(library)
+            for path in saves.list_backups(core.backups_dir(settings)):
+                found["backups"].append({"name": os.path.basename(path), "size": os.path.getsize(path),
+                                         "time": os.path.getmtime(path)})
         except OSError as err:
-            return {"root": root, "containers": [], "error": f"The saves folder could not be read: {err}"}
-        rows = [{"name": c.name or c.folder, "version": c.version, "size": c.size, "modified": c.modified,
-                 "blobs": len(c.blobs), "problem": c.problem} for c in found]
-        return {"root": root, "containers": rows}
+            found["error"] = f"The saves folder could not be read: {err}"
+        return found
+
+    def pc(self, settings: dict) -> dict:
+        return {"cards": self.cards, "ram_gb": self.ram_gb, "kind": core.card_kind(self.cards),
+                "suggest": core.suggest_preset(self.cards, self.ram_gb, settings["adapter"])}
 
     def state(self, with_log: bool = True) -> dict:
         settings = self.settings()
@@ -294,14 +327,16 @@ class Launcher:
         shots = pictures(core.screenshot_dirs(self.repo))
         with self.lock:
             self.capture_paths = [path for _stamp, path in shots]
-            job = {"running": self.running(), "state": self.job_state, "kind": self.kind}
+            job = {"running": self.running(), "state": self.job_state, "kind": self.kind, "progress": self.progress}
             log = list(self.log) if with_log else []
         captures = [{"name": os.path.basename(path), "time": stamp, "url": f"/media/capture/{i}?v={int(stamp)}"}
                     for i, (stamp, path) in enumerate(shots)]
         return {
             "sample": False, "can_run": self.can_run, "platform": "windows" if core.WINDOWS else "linux",
             "version": self.version, "package": self.package, "settings": settings, "checks": self.checks(settings),
-            "command": command,
+            "command": command, "presets": core.PRESETS, "pc": self.pc(settings),
+            "f1": core.f1_choices(self.repo),
+            "found_game": core.menu_game_dir() if self.settings_path is None and not settings["game_dir"].strip() else "",
             "mods": [{"folder": m["folder"], "name": m["name"], "enabled": m["enabled"], "swaps": m["swaps"]}
                      for m in mods],
             "mod_errors": errors, "mods_dir": mods_dir, "saves": self.saves(settings), "captures": captures,
@@ -364,6 +399,7 @@ class Launcher:
                 self.say(f"Could not start: {err}")
                 return f"Could not start: {err}"
             self.kind = kind
+            self.progress = ""
             self.job_state = "Starting"
         self.say("> " + shown)
         self._send("state", None)
@@ -371,27 +407,61 @@ class Launcher:
         return ""
 
     def _follow(self, process: subprocess.Popen, kind: str) -> None:
-        state = "Starting"
+        state, shown = "Starting", 0.0
         for raw in process.stdout:
-            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            self.say(line)
+            line = COLOURS.sub("", raw.decode("utf-8", errors="replace")).rstrip("\r\n")
+            count = PROGRESS.match(line.strip())
+            if count:       # many a second: shown beside the state, not in the log
+                done, total = int(count.group(2)), count.group(3)
+                self.progress = f"{done:,}" + (f" of {int(total):,}" if total else " done")
+                if time.monotonic() - shown > 1.0:
+                    shown = time.monotonic()
+                    self._send("state", None)
+                continue
+            if not line.lstrip().startswith("@@"):
+                self.say(line)
             if kind == "play":
                 new = core.state_for_line(state, line + "\n")
                 if new != state:
-                    state = new
+                    state, self.progress = new, ""
                     self.set_state(state)
+        process.stdout.close()
         code = process.wait()
-        self.say(f"Exited with code {code}.")
+        stopped = self.stopped is process
+        self.say("Stopped." if stopped else f"Exited with code {code}.")
         with self.lock:
             self.kind = ""
-        self.set_state("Ready" if code == 0 else f"Exited with code {code}")
+            self.progress = ""
+        self.set_state("Ready" if code == 0 or stopped else f"Exited with code {code}")
         self._send("state", None)
 
-    def play(self) -> str:
+    def play(self, start: object = "continue", checkpoint: object = "") -> str:
+        """PLAY, from the latest save, from the beginning or from a checkpoint of the library."""
         settings = self.settings()
         if not core.game_exe_present(settings["game_dir"].strip()):
             return f"Choose the game folder in Settings first: the folder with {core.EXPECTED_EXE}."
-        return self.start("play", core.play_command(settings, repo=self.repo))
+        saves = core._saves_module()
+        if start == "checkpoint" and checkpoint not in [c["id"] for c in saves.list_checkpoints(core.checkpoints_dir(settings))]:
+            return "That checkpoint is not in the library any more."
+        built = os.path.isfile(os.path.join(self.repo, "d3d12", "target", "diag", "leonida.exe"))
+        try:
+            command = core.start_command(settings, str(start), str(checkpoint or ""), repo=self.repo,
+                                         build=not built or bool(find_cargo()))
+        except ValueError as err:
+            return str(err)
+        if start != "continue" and self.can_run and not self.running():
+            # bta_saves.py copies the saves into the library first, but keeps only the last ten of those copies: the
+            # story this start sets aside is kept as a ZIP too.
+            if core.game_running():
+                return "The game is running already: close it first."
+            root = core.saves_dir(settings)
+            try:
+                if saves.scan(root):
+                    path = saves.backup(root, core.backups_dir(settings), label="before-" + str(start))
+                    self.say(f"Your saves as they were are kept: {path}")
+            except (OSError, saves.SaveError) as err:
+                return f"Your saves could not be backed up, so nothing was started: {err}"
+        return self.start("play", command)
 
     def stop(self) -> str:
         with self.lock:
@@ -399,6 +469,7 @@ class Launcher:
         if process is None:
             return "Nothing is running."
         self.say("Stopping ...")
+        self.stopped = process     # its exit code is the stop's, not a fault
         core.stop_tree(process)
         return ""
 
@@ -409,24 +480,44 @@ class Launcher:
                 if not core.WINDOWS:
                     raise ValueError("The dry run is a switch of the Windows start script.")
                 command = core.play_command(settings, repo=self.repo) + ["-DryRun"]
+            elif name == "f1_aside":
+                return self.f1_aside()
             else:
                 command = core.tool_command(name, repo=self.repo)
         except ValueError as err:
             return str(err)
         return self.start(name, command)
 
+    def f1_aside(self) -> str:
+        """Renames the F1 menu's saved choices out of the way, so the launcher's count; nothing is deleted."""
+        path = core.f1_file(self.repo)
+        if not core.f1_choices(self.repo):
+            return "The F1 menu has no saved choices."
+        if not self.can_run:
+            return "Preview: nothing was changed."
+        if self.running() or core.game_running():
+            return "The game is running: close it first."
+        try:
+            aside = path + time.strftime(".aside-%Y%m%d-%H%M%S")
+            os.replace(path, aside)
+        except OSError as err:
+            return f"Could not set the F1 menu's choices aside: {err}"
+        self.say(f"The F1 menu's saved choices are set aside: {aside}")
+        return "The launcher's choices count again."
+
     # ---- the smaller requests
 
     def folder_of(self, what: str) -> str | None:
         settings = self.settings()
-        data = core.data_root(settings)
         return {"logs": core.logs_dir(), "captures": core.captures_dir(), "mods": self.mods_dir(settings),
-                "backups": core._saves_module().backups_dir(data)}.get(what)
+                "backups": core.backups_dir(settings), "saves": core.saves_dir(settings)}.get(what)
 
     def open_folder(self, what: str) -> str:
         path = self.folder_of(what)
         if path is None:
             return "No such folder."
+        if what == "saves" and not os.path.isdir(path):     # made empty here, play-d3d12.ps1 would take it for a used one
+            return "There are no saves yet."
         if not self.can_run:
             return f"Preview: this would open {path}"
         try:
@@ -454,15 +545,17 @@ class Launcher:
             return "That is not something the Saves page does."
         if core.game_running():
             return "The game is running: close it first, so a save is not copied half written."
-        data = core.data_root(self.settings())
-        root = saves.saves_root(data)
+        if not self.can_run:
+            return "Preview: nothing was copied."
+        settings = self.settings()
+        root = core.saves_dir(settings)
         try:
             chosen = None
             if action == "backup":
                 chosen = [c for c in saves.scan(root) if (c.name or c.folder) == name]
                 if not chosen:
                     return "That save is not there any more."
-            path = saves.backup(root, saves.backups_dir(data), chosen)
+            path = saves.backup(root, core.backups_dir(settings), chosen)
         except (OSError, saves.SaveError) as err:
             return str(err)
         return f"Backed up to {path}"
@@ -563,12 +656,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _logo(self) -> None:
-        """The repository's own logo (assets/logo.svg), which the page shows in the rail and over PLAY."""
+        """BTA's logo (docs/banana/logo.svg), which the page shows at the top left."""
         try:
-            with open(os.path.join(REPO, "assets", "logo.svg"), "rb") as f:
+            with open(os.path.join(REPO, "docs", "banana", "logo.svg"), "rb") as f:
                 body = f.read()
         except OSError:
-            self._refuse(404, "No assets/logo.svg here.")
+            self._refuse(404, "No docs/banana/logo.svg here.")
             return
         self._head(200, "image/svg+xml", len(body), {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         self.wfile.write(body)
@@ -634,7 +727,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._page()
-        elif path == "/assets/logo.svg":
+        elif path == "/docs/banana/logo.svg":
             self._logo()
         elif path == "/api/state":
             if self._has_token():
@@ -680,8 +773,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         message = ""
         if path == "/api/settings":
             core.save_settings(body, launcher.settings_path)
+            if body.get("backdrop") == "picture":
+                threading.Thread(target=launcher.ensure_art, daemon=True).start()
         elif path == "/api/play":
-            message = launcher.play()
+            message = launcher.play(body.get("start", "continue"), body.get("checkpoint", ""))
         elif path == "/api/stop":
             message = launcher.stop()
         elif path == "/api/tool":
@@ -721,7 +816,7 @@ def open_window(url: str) -> None:
     for exe in found:
         if exe and os.path.isfile(exe):
             try:
-                subprocess.Popen([exe, f"--app={url}", "--window-size=1360,860"], stdin=subprocess.DEVNULL,
+                subprocess.Popen([exe, f"--app={url}", "--window-size=1180,800"], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             except OSError:
@@ -747,7 +842,7 @@ def main() -> int:
     ap.add_argument("--repo", default=REPO,
                     help="the checkout whose start scripts and builds are meant (default: the one this file is in)")
     ap.add_argument("--no-art", action="store_true",
-                    help="do not fetch the key art when there is no background picture yet")
+                    help="never fetch the key art, even when Settings asks for it")
     a = ap.parse_args()
 
     launcher = Launcher(settings_path=a.settings, can_run=not a.no_run, repo=os.path.abspath(a.repo))
@@ -760,7 +855,8 @@ def main() -> int:
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"launcher: {url}" + ("  (preview: nothing is started)" if a.no_run else ""), flush=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    if not a.no_art:
+    launcher.may_fetch = not (a.no_art or a.no_run)
+    if launcher.may_fetch:
         threading.Thread(target=launcher.ensure_art, daemon=True).start()
     if not a.no_window:
         open_window(url)
