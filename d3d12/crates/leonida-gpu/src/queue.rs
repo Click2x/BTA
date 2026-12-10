@@ -1365,6 +1365,9 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
+            if crate::capture::last_listed(frame) {
+                crate::draw::audit_textures(frame);
+            }
         }
     }
     #[cfg(windows)]

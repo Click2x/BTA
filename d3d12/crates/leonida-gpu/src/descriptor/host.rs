@@ -280,6 +280,8 @@ pub(crate) struct HostHeap {
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
+    /// Where [`HostHeap::texture_slots_lost`] looks next, and the slots found lost once: record and frame.
+    lost: Mutex<(u32, std::collections::HashMap<u32, (u64, u64)>)>,
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
@@ -487,6 +489,9 @@ fn begun_before(view: &View) -> Option<u64> {
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
     crate::pool::begun_before(texture)
 }
+
+/// Lost texture slots put back ([`HostHeap::texture_slots_lost`]), the microseconds the looks took, and the looks.
+static LOST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
@@ -2330,6 +2335,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            lost: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3400,6 +3406,85 @@ impl HostHeap {
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
+    }
+
+    /// Puts back into the queue the slots that show nothing although the texture their record views is in memory, and
+    /// that nothing is going to make (`LEONIDA_LOST_SLOTS=0`: left empty, as before). A newer view near the start of an
+    /// older one's memory makes that one stale: its slot is made null, taken out of the queue and forgotten
+    /// ([`HostHeap::note_buffer`]), so neither a mapping nor a write there finds it again. A title that goes on using
+    /// the older view, or puts its texture back without writing the record anew, drew with it black from then on (a
+    /// boat's vent and latch, bottles, a wall: 10 Dec 2026). A few thousand slots a pass; one is put back when it is
+    /// found so twice, [`LOST_FRAMES`] frames or more apart, with the same record. Returns how many were put back.
+    pub(crate) fn texture_slots_lost(&self, frame: u64, handle: impl Fn(u32) -> Option<u64>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        const A_PASS: u32 = 8192;
+        const LOST_FRAMES: u64 = 30;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.sampler
+            || self.count == 0
+            || !*ON.get_or_init(|| std::env::var_os("LEONIDA_LOST_SLOTS").is_none_or(|v| v != "0"))
+        {
+            return 0;
+        }
+        let began = std::time::Instant::now();
+        // The record of slot `index` if it is lost now.
+        let lost = |index: u32| -> Option<u64> {
+            if self.made.get(index) != Some(0) || self.marks.get(index) != Some(0) || self.tabled_lately(index, frame) {
+                return None;
+            }
+            let key = record_key(handle(index)?);
+            if key == 0 {
+                return None;
+            }
+            let Some(View::Placed(false, resource, desc)) = view_at(key as u32, (key >> 32) as u32) else {
+                return None;
+            };
+            if resource[0] == 1 {
+                return None;
+            }
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let len = crate::resource::placed_bytes(&resource)?;
+            (crate::texture::mapped_bytes(address as *const u8, len as usize) != 0).then_some(key)
+        };
+        let mut found = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, suspects) = &mut *found;
+        let mut back = Vec::new();
+        suspects.retain(|&index, &mut (key, since)| {
+            if frame.saturating_sub(since) < LOST_FRAMES {
+                return true;
+            }
+            if lost(index) == Some(key) {
+                back.push(index);
+            }
+            false
+        });
+        for _ in 0..A_PASS.min(self.count) {
+            let index = *next;
+            *next = if index + 1 >= self.count { 0 } else { index + 1 };
+            if !suspects.contains_key(&index)
+                && let Some(key) = lost(index)
+            {
+                suspects.insert(index, (key, frame));
+            }
+        }
+        drop(found);
+        if !back.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in &back {
+                textures.written(index, frame, frame, true);
+            }
+            drop(textures);
+            let n = LOST[0].fetch_add(back.len() as u64, Relaxed) + back.len() as u64;
+            if n <= 400 || n % 1000 < back.len() as u64 {
+                tracing::info!(so_far = n, slots = ?&back[..back.len().min(24)], "texture slots left empty with their texture in memory: queued again (LEONIDA_LOST_SLOTS)");
+            }
+        }
+        let us = LOST[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let passes = LOST[2].fetch_add(1, Relaxed) + 1;
+        if passes.is_multiple_of(2000) {
+            tracing::info!(passes, us_a_pass = us / passes, put_back = LOST[0].load(Relaxed), "looks for lost texture slots (LEONIDA_LOST_SLOTS)");
+        }
+        back.len()
     }
 
     /// The memory of the texture title slot `index` views is there (again):

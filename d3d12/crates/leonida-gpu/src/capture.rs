@@ -326,6 +326,71 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
+/// Whether `frame` is the last of the frames a `dump` file asked for.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn last_listed(frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    KEY_FRAME.load(Relaxed) != u64::MAX && KEY_LAST.load(Relaxed) == frame
+}
+
+/// Of each texture, with the state it is in: the first level of at most 1 MiB, its bytes, and how many of them are
+/// zero on the card. Every submission has run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn zeros_on_card(textures: &[(&ID3D12Resource, u32)]) -> Vec<Option<(u32, u64, u64)>> {
+    let none = || vec![None; textures.len()];
+    let Some(host) = crate::host::host() else { return none() };
+    let Ok(list) = host.new_list() else { return none() };
+    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let reads: Vec<_> = textures
+        .iter()
+        .map(|&(texture, state)| {
+            // SAFETY: an open list of ours and a live texture.
+            unsafe {
+                let d = texture.GetDesc();
+                if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                    return None;
+                }
+                let mut level = 0;
+                loop {
+                    let mut total = 0;
+                    host.device.GetCopyableFootprints(&d, level, 1, 0, None, None, None, Some(&mut total));
+                    if total <= 1 << 20 || level + 1 >= u32::from(d.MipLevels) {
+                        break;
+                    }
+                    level += 1;
+                }
+                let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+                if state != copy {
+                    list.list.ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+                }
+                let read = read_back_of(&host.device, &list.list, texture, level);
+                if state != copy {
+                    list.list.ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+                }
+                read.map(|r| (level, r))
+            }
+        })
+        .collect();
+    list.close();
+    host.execute(&[&list]);
+    reads
+        .into_iter()
+        .map(|read| {
+            let (level, (buffer, _)) = read?;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the copy finished; the mapping spans the buffer.
+            unsafe {
+                let bytes = buffer.GetDesc().Width;
+                buffer.Map(0, None, Some(&mut data)).ok()?;
+                let all = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
+                let zeros = all.iter().filter(|&&b| b == 0).count() as u64;
+                buffer.Unmap(0, None);
+                Some((level, bytes, zeros))
+            }
+        })
+        .collect()
+}
+
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(

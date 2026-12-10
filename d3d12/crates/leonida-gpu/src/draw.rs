@@ -2255,6 +2255,122 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+/// The view heap the last texture pass was for ([`audit_textures`]).
+#[cfg(feature = "diagnostics")]
+static AUDIT_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// For a captured frame, at its present: every texture the title's view heap names, as `audit-<frame>.txt` in the
+/// capture folder. A line for each slot that shows nothing or was made from another record, for each texture whose host
+/// copy was filled from other bytes than its memory holds now, and for each whose copy on the card is all zeros where
+/// its memory is not. The last line counts them all.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn audit_textures(frame: u64) {
+    use std::fmt::Write as _;
+    let Some(folder) = crate::capture::folder() else { return };
+    let heap = AUDIT_HEAP.load(Ordering::Relaxed);
+    if heap == 0 {
+        return;
+    }
+    // SAFETY: the heap the last texture pass was given; the title keeps its one view heap for the run.
+    let heap = unsafe { &*(heap as *const crate::descriptor::Heap) };
+    let Some(host) = heap.host() else { return };
+    let began = std::time::Instant::now();
+    let mut text = String::new();
+    let mut seen = std::collections::HashMap::<usize, u32>::new();
+    let [mut slots, mut empty, mut other, mut missing] = [0u32; 4];
+    for index in 0..500_000u32 {
+        let Some(handle) = heap.handle(index) else { break };
+        let Some(view) = crate::descriptor::view(handle) else { continue };
+        let resource = match &view {
+            View::Placed(false, r, d) if r[0] != 1 => {
+                crate::resource::texture_at_made(u64::from(d[10]) | u64::from(d[11]) << 32, r)
+            }
+            View::Shader(r, _) if crate::resource::texture_memory(*r as This).is_some() => Some(*r as This),
+            _ => continue,
+        };
+        slots += 1;
+        if !host.texture_slot_made_from(index, handle) {
+            let shown = host.describe_slot(index).unwrap_or_else(|| "none".into());
+            let null = shown == "null" || shown == "none";
+            if null { empty += 1 } else { other += 1 }
+            let _ = writeln!(
+                text,
+                "{} slot={index} title=[{}] host=[{}] queue=[{}]",
+                if null { "EMPTY" } else { "OTHER" },
+                view_state(Some(&view)),
+                shown.chars().take(160).collect::<String>(),
+                host.texture_slot_state(index, frame)
+            );
+        }
+        match resource {
+            Some(r) => {
+                seen.entry(r as usize).or_insert(index);
+            }
+            None => missing += 1,
+        }
+    }
+    let mut stale = 0;
+    let mut unknown = 0;
+    let mut title = Vec::new();
+    let mut all = Vec::new();
+    for (&resource, &slot) in &seen {
+        let resource = resource as This;
+        let Some(copy) = crate::resource::host_copy(resource) else { continue };
+        if !crate::texture::title_written(&copy.texture) {
+            continue;
+        }
+        match crate::texture::filled_from_other(resource, copy.base) {
+            Some(true) => {
+                stale += 1;
+                let _ = writeln!(text, "STALE slot={slot} base={} title=[{}]", copy.base, texture_state(resource));
+            }
+            Some(false) => {}
+            None => unknown += 1,
+        }
+        all.push((slot, resource, copy));
+    }
+    // What the card holds: a level of at most 1 MiB of each.
+    let looked = all.len();
+    let mut zero = 0;
+    for part in all.chunks(512) {
+        let textures: Vec<_> =
+            part.iter().map(|(_, _, c)| (&c.texture, c.state.load(Ordering::Relaxed))).collect();
+        for ((slot, resource, copy), card) in part.iter().zip(crate::capture::zeros_on_card(&textures)) {
+            let Some((level, bytes, zeros)) = card else { continue };
+            if zeros * 2 < bytes {
+                continue;
+            }
+            let Some((at, len)) = crate::texture::title_span(*resource, copy.base) else { continue };
+            title.clear();
+            title.resize(len.min(64 << 20) as usize, 0u8);
+            crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, title.len(), false);
+            let there = title.iter().filter(|&&b| b == 0).count();
+            if there * 2 < title.len() {
+                zero += 1;
+                let _ = writeln!(
+                    text,
+                    "ZERO slot={slot} level={level} zeros on the card {zeros}/{bytes} in memory {there}/{} base={} serial={} grown={} ahead={} held={:?} title=[{}] queue=[{}]",
+                    title.len(),
+                    copy.base,
+                    copy.serial,
+                    copy.grown.load(Ordering::Relaxed),
+                    copy.ahead.load(Ordering::Relaxed),
+                    crate::resource::texture_held(*resource).map(|h| h.0),
+                    texture_state(*resource),
+                    host.texture_slot_state(*slot, frame)
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        text,
+        "total: slots {slots} empty {empty} other {other} without a texture {missing}; textures {} filled {looked} stale {stale} unknown {unknown} zero on the card {zero}; {} ms",
+        seen.len(),
+        began.elapsed().as_millis()
+    );
+    let _ = std::fs::write(folder.join(format!("audit-{frame}.txt")), text);
+}
+
 /// Whether a texture's looks compare with its memory as it was before the upload read it.
 fn print_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4242,6 +4358,9 @@ impl State {
             host.texture_slots_bake_written(frame);
         }
         host.texture_slots_short(frame);
+        host.texture_slots_lost(frame, |index| heap.handle(index));
+        #[cfg(feature = "diagnostics")]
+        AUDIT_HEAP.store(std::ptr::from_ref(heap) as usize, Ordering::Relaxed);
         // The slots of textures whose first level with memory (levels on
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
