@@ -413,10 +413,6 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not $FsrFrameGen) {
         $settings.LEONIDA_FG_LIMIT_FPS = '0'
     }
 }
-# BTA (2026-12-09): the title's memory windows kept on the graphics card, up to 4 GB a window (+18% fps while driving
-# on the Series X profile, RTX 3090, 8 Dec). The layer keeps them in the PC's memory past 80% of the card's budget, so
-# smaller cards use what fits. -More @{LEONIDA_CARD_WINDOWS_MB='0'} or the F1 file turns it off.
-if (-not $settings.ContainsKey('LEONIDA_CARD_WINDOWS_MB')) { $settings.LEONIDA_CARD_WINDOWS_MB = '4096' }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }

@@ -35,9 +35,9 @@ frame generation.
 - **The title's own dynamic resolution works the way it does on the console (default).** The title sees how long the
   graphics card really takes (its own in-game performance reader), so it picks its rendered height frame by frame, from 720
   lines up to 1440. Before this, it was told the card took no time.
-- **More of the title's memory lives on the graphics card (default)**: +18% while driving. It uses a lot of video memory
-  (about 20 GB of 24 on the Series X profile); past 80% of the card's budget the rest stays in the PC's memory, so smaller
-  cards get part of the gain. Tell us what you get on a 12 or 16 GB card.
+- **More of the title's memory lives on the graphics card (default on cards with 20 GB or more to use)**: +18% while driving
+  on an RTX 3090. It uses a lot of video memory (about 20 GB of 24 on the Series X profile). Smaller cards stay without it:
+  on an RTX 4060 Ti even 1 GB of it made frames slower.
 - **Frame generation is cleaner.** Smearing around moving people and objects on the Series X picture path is fixed.
 - Earlier this week: the title's graphics heap is fed from its own write notices (+4.6% rendered), and its draw arguments
   are trusted where safe.
@@ -71,7 +71,8 @@ runtime and translates the shaders, which takes about 10 minutes. Later starts t
 For DLSS and frame generation, double-click these once. Each fetches its maker's own files, and the game runs without them:
 - `d3d12\Get-NVIDIA-DLSS.cmd`: NVIDIA's DLSS files, about 70 MB from NVIDIA's GitHub. For NVIDIA RTX cards.
 - `d3d12\Get-AMD-FSR.cmd`: AMD's FSR 3 frame generation files, about 30 MB from AMD's GitHub. With them, frame generation is
-  on by default on cards without DLSS frame generation (RTX 20 and 30). `-NoFrameGen` turns it off.
+  on by default on cards that can't run DLSS's (AMD and GTX cards, and RTX 20 and 30 without the mod above). `-NoFrameGen`
+  turns it off.
 
 On an NVIDIA card, if the game closes by itself with error `0x887A0005`, double-click
 `d3d12\Set-NVIDIA-ShaderHeap.cmd` once. It raises the driver's shader heap for `leonida.exe` from 512 MB to 2048 MB,
