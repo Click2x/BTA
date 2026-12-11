@@ -1204,9 +1204,75 @@ pub(crate) fn present_begins() {
 /// A frame was presented.
 pub(crate) fn presented() {
     add(C::Frames, 1);
-    PRESENTED_AT.store(now_us(), Relaxed);
+    let now = now_us();
+    let before = PRESENTED_AT.swap(now, Relaxed);
+    long_frame(before, now);
     RECORDED_SINCE.store(false, Relaxed);
     SUBMITTED_SINCE.store(false, Relaxed);
+}
+
+
+/// The counters' names, in their order.
+const NAMES: [&str; COUNTERS] = ["Submissions", "Copies", "CopyBytes", "Refreshes", "RefreshBytes", "Skipped", "SkippedBytes", "Runs", "RunUs", "Queries", "QueryUs", "MoveUs", "Unmapped", "Watches", "WatchUs", "Checked", "Unchanged", "Fallbacks", "GuardFaults", "TexWatched", "TexHashed", "TexChanged", "TexHot", "Frames", "RecordCalls", "RecordNs", "PipelineWaitUs", "DynamicAsked", "DynamicRefused", "DynamicNs", "NoteNs", "GpuWrites", "SnapshotUs", "BackCompared", "SparseUs", "GuardUs", "WholeBytes", "BackSubmissions", "PaceWaits", "PaceUs", "UntilRecordUs", "UntilSubmitUs", "TailUs", "ResetNs", "BackScanUs", "BackDiffer", "BackSyncUs", "TexUploads", "TexSkipped", "Forced", "GpuWritesLeftOut", "GpuWritesLeftOutBytes", "WaitChecks", "WaitCheckNs", "HostLists", "HostListNs", "PartsTogether", "WholeUs", "CardUnder2", "Card2To8", "Card8To32", "CardOver32", "CardUnder2Us", "Card2To8Us", "Card8To32Us", "CardOver32Us", "NothingBack", "NothingBackUs", "WaitsForGroups", "WaitsForBuffers", "IndirectBounded", "Moves", "MoveBytes", "SmallMoves", "FedMoves", "FedMoveUs", "TitleLists", "UntouchedLists", "FixedCalls", "FixedRepeats"];
+
+/// BTA (2026-12-11): what a long frame was made of (`LEONIDA_LONG_FRAME_MS=<ms>`; unset or 0: nothing). At every present
+/// more than that after the one before, a line with how much each counter rose since the last present, the page faults
+/// and the process's own processor time: the 5-second lines are means, and the hitches of driving (about 280 in 48
+/// minutes of the owner's play beside the report's) went with more memory moves and texture uploads, but not which.
+fn long_frame(before: u64, now: u64) {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("LEONIDA_LONG_FRAME_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if ms == 0 {
+        return;
+    }
+    static LAST: [AtomicU64; COUNTERS + 7] = [const { AtomicU64::new(0) }; COUNTERS + 7];
+    let mut now_v = [0u64; COUNTERS + 7];
+    for (i, v) in now_v.iter_mut().enumerate().take(COUNTERS) {
+        *v = COUNT.iter().map(|b| b.0[i].load(Relaxed)).sum();
+    }
+    now_v[COUNTERS] = page_faults();
+    let (user, kernel) = process_times_us();
+    now_v[COUNTERS + 1] = user;
+    now_v[COUNTERS + 2] = kernel;
+    for k in 0..4 {
+        now_v[COUNTERS + 3 + k] = crate::host::PREPARING[k].load(Relaxed);
+    }
+    let mut rose = Vec::new();
+    for (i, v) in now_v.iter().enumerate() {
+        let was = LAST[i].swap(*v, Relaxed);
+        // (The 5-second line sets the counters back to 0.)
+        let d = if *v >= was { *v - was } else { *v };
+        if before > 0 && d > 0 {
+            rose.push((i, d));
+        }
+    }
+    let gap = now.saturating_sub(before) / 1000;
+    if before == 0 || gap < ms {
+        return;
+    }
+    let text: Vec<String> = rose
+        .iter()
+        .map(|&(i, d)| match i {
+            i if i < COUNTERS => format!("{} {d}", NAMES[i]),
+            i if i == COUNTERS => format!("PageFaults {d}"),
+            i if i == COUNTERS + 1 => format!("UserUs {d}"),
+            i if i == COUNTERS + 2 => format!("KernelUs {d}"),
+            i => format!("{} {d}", ["CopyUs", "CopyBytesAll", "TextureUs", "TextureBytes"][i - COUNTERS - 3]),
+        })
+        .collect();
+    tracing::info!("a long frame: {gap} ms since the last present; risen since: {}", text.join(", "));
+}
+
+/// The process's processor time so far, user and kernel, in microseconds.
+fn process_times_us() -> (u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+    // SAFETY: our own process and four FILETIMEs.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    let us = |f: FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) / 10;
+    (us(u), us(k))
 }
 
 fn page_faults() -> u64 {
