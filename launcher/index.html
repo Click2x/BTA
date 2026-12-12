@@ -456,7 +456,7 @@ const GROUPS = [
     { key: "quality", kind: "switch", label: "Careful drawing", windows: true, help: "Fewer stretched or jumping bodies, at a lower frame rate (-Quality)." } ] },
   { title: "Frames", fields: [
     { key: "frame_gen", kind: "seg", type: "int", label: "Frame generation", windows: true, options: [[0, "Default"], [-1, "Off"], [2, "2x"], [3, "3x"], [4, "4x"], [5, "5x"], [6, "6x"]],
-      help: "Default shows 2 frames for each one the game renders: with DLSS on RTX cards (RTX 20 and 30 with the mod in Tools). 3x to 6x need an RTX 50. Tools fetches the files each one needs." },
+      help: "Default shows 2 frames for each one the game renders: with DLSS on RTX cards (RTX 20 and 30 with the mod in Tools). 3x to 6x need an RTX 50. Tools fetches the files each one needs. On a TV, use its Game mode and turn its motion smoothing off (Sony: Motionflow; LG: TruMotion; Samsung: Auto Motion Plus): it smooths the made frames again and thin edges like railings wobble." },
     { key: "smooth_motion", kind: "switch", label: "NVIDIA Smooth Motion", windows: true,
       help: "The driver shows twice the frames (RTX 40 and 50). One start with it ended after 2.4 s on 27 Nov 2026." } ] },
   { title: "Window", fields: [
