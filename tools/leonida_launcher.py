@@ -88,8 +88,9 @@ PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 _SAME = {"dlss": True, "dlss_mode": "", "frame_gen": 0, "ray_tracing": False, "quality": False, "smooth_motion": False}
 _TWICE = "Two frames shown for each one the game draws"
 PRESETS = (
-    {"id": "low", "name": "Low", "gives": "Uses the least memory.", "changes": [
+    {"id": "low", "name": "Low", "gives": "The fastest, and uses the least memory.", "changes": [
         "Series S picture: 720 lines, taken to 1080 (by DLSS on RTX cards, stretched on others)",
+        "About 2 more frames a second than Medium while moving",
         "Needs about 2 GB less RAM and 1 GB less on the graphics card than Medium", _TWICE],
      "set": {"series_s": True, "series_x": False, "resolution": "", **_SAME}},
     {"id": "medium", "name": "Medium", "gives": "Series X, as the console plays it.", "changes": [
