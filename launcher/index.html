@@ -75,6 +75,8 @@ main:not([data-page="play"]) .veil { background: rgba(20, 10, 46, .9); }
 .tag.on { color: var(--ink); background: var(--accent); border-color: var(--accent); }
 .tag.ok { color: var(--ok); border-color: currentColor; }
 .tag.warn { color: var(--warn); border-color: currentColor; }
+.starter img { width: 168px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; flex: none; }
+@media (max-width: 560px) { .starter { flex-wrap: wrap; } .starter img { width: 100%; } }
 .foundsaves { padding: 12px 16px; margin-top: 12px; }
 .foundsaves .mono { display: block; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .keyrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 14px; padding: 9px 0; border-top: 1px solid var(--line); }
@@ -454,7 +456,7 @@ const GROUPS = [
     { key: "quality", kind: "switch", label: "Careful drawing", windows: true, help: "Fewer stretched or jumping bodies, at a lower frame rate (-Quality)." } ] },
   { title: "Frames", fields: [
     { key: "frame_gen", kind: "seg", type: "int", label: "Frame generation", windows: true, options: [[0, "Default"], [-1, "Off"], [2, "2x"], [3, "3x"], [4, "4x"], [5, "5x"], [6, "6x"]],
-      help: "Default shows 2 frames for each one the game renders: with DLSS on RTX cards, else with FSR 3. 3x to 6x need an RTX 50. Tools fetches the files each one needs." },
+      help: "Default shows 2 frames for each one the game renders: with DLSS on RTX cards (RTX 20 and 30 with the mod in Tools). 3x to 6x need an RTX 50. Tools fetches the files each one needs." },
     { key: "smooth_motion", kind: "switch", label: "NVIDIA Smooth Motion", windows: true,
       help: "The driver shows twice the frames (RTX 40 and 50). One start with it ended after 2.4 s on 27 Nov 2026." } ] },
   { title: "Window", fields: [
@@ -522,6 +524,7 @@ function facts(s) {
 }
 function notes(s, checks) {
   const n = [];
+  if (s.dlss && ["balanced", "performance", "ultra"].includes(s.dlss_mode) && consoleOf(s) === "s") n.push("On Series S only Default and Quality work: " + MODE_NAMES[s.dlss_mode] + " crashed the game about a minute in, so the game renders its own 720 instead.");
   if (s.dlss && s.dlss_mode && consoleOf(s) === "x") n.push("On Series X the world is not lit with a DLSS mode yet: pick Default, or Series S.");
   if (s.smooth_motion && s.frame_gen >= 0 && !s.ray_tracing) n.push("Smooth Motion is left off while Frame generation is on: set that to Off to use it.");
   if (s.frame_gen > 0 && s.ray_tracing) n.push("Frame generation is left off with ray tracing: the two do not work together yet.");
@@ -829,7 +832,8 @@ const found = () => S.found || { keys: null, saves: null, where: { keys: "", sav
 let starting = "";   // the ready-made save waiting for a second click
 function renderStarters() {
   const list = S.starters || [];
-  fill($("starters"), list.length ? list.map(st => h("li", null,
+  fill($("starters"), list.length ? list.map(st => h("li", { class: "starter" },
+      st.picture ? h("img", { src: "/media/starter/" + st.id, alt: "Where " + st.label + " starts", loading: "lazy" }) : null,
       h("div", { class: "grow" }, h("b", null, st.label), h("small", null, [st.note, (st.point ? st.point + ", saved " : "Saved ") + when(st.saved)].filter(Boolean).join(" "))),
       starting === st.id ? h("div", { class: "row" }, "Replaces your story save; yours is backed up first.",
           h("button", { class: "btn go", type: "button", onclick: () => { starting = ""; act("import", { what: "starter", id: st.id }); } }, "Use it"),
@@ -978,7 +982,6 @@ const TOOLS = [
   { id: "dry_run", name: "Check this start", text: "Prints the settings Play would run with, and stops. Nothing is built or started.", button: "Check" },
   { id: "get_dlss", name: "NVIDIA's DLSS files", text: "The sharp picture on Series S, and frame generation on RTX cards. About 70 MB from NVIDIA's GitHub, once.", button: "Fetch", confirm: "This downloads about 70 MB from NVIDIA's GitHub." },
   { id: "get_dlssg", name: "Frame generation for RTX 20 and 30", built: true, text: "RTX 40 and 50 have it built in. These cards need sdli1995's dlssg_for_sm86 (a mod, MIT), checked against the release this was tested with. After the first build.", button: "Fetch", confirm: "This downloads about 60 MB from the mod author's GitHub." },
-  { id: "get_fsr", name: "AMD's FSR 3 files", text: "Frame generation for cards without NVIDIA's: AMD, GTX, and RTX 20 and 30 without the mod. Two signed files from AMD's GitHub, once.", button: "Fetch", confirm: "This downloads about 30 MB from AMD's GitHub." },
   { id: "build", name: "Rebuild the runtime", text: "Takes minutes. Play does it by itself when the code changed.", button: "Rebuild" },
   { id: "open_logs", name: "Logs", text: "What each start printed: %LOCALAPPDATA%\\BananaTheftAuto\\logs.", button: "Open the folder", open: "logs" },
 ];

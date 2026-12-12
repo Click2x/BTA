@@ -278,7 +278,6 @@ class Launcher:
         kind = core.card_kind(self.cards)
         dlss = there("nvidia-sdk", "DLSS", "lib", "Windows_x86_64", "rel", "nvngx_dlss.dll")
         mod = there("target", "diag", "winmm.dll") and there("target", "diag", "dlssg_sm86")
-        fsr = there("amd-sdk", "FidelityFX", "bin", "amd_fidelityfx_framegeneration_dx12.dll")
         rows = []
 
         def row(name: str, title: str, have: bool, tool: str, use: str) -> None:
@@ -291,11 +290,7 @@ class Launcher:
         if kind == "rtx-old":
             row("dlssg", "Frame generation for RTX 20 and 30", mod, "get_dlssg",
                 "About 60 MB from the mod author's GitHub. After the first build")
-        if kind in ("other", "") or (kind == "rtx-old" and not mod):
-            row("fsr", "AMD's FSR 3 files", fsr, "get_fsr",
-                "About 30 MB from AMD's GitHub: frame generation on cards without NVIDIA's")
-            if kind == "rtx-old" and not fsr:
-                rows[-1]["optional"] = True      # the mod is the better of the two
+        # 12 Dec 2026: AMD's FSR 3 frame generation is retired (its frames lagged): its files are no longer offered.
         return rows
 
     def saves(self, settings: dict) -> dict:
@@ -768,6 +763,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._head(200, kind, len(body))
         self.wfile.write(body)
 
+    def _starter_picture(self, sid: str) -> None:
+        """The picture of where a ready-made save starts (launcher/starter-saves/<id>/picture.jpg)."""
+        body = b""
+        if re.fullmatch(r"[a-z0-9-]+", sid):
+            try:
+                with open(os.path.join(core.STARTERS, sid, "picture.jpg"), "rb") as f:
+                    body = f.read()
+            except OSError:
+                pass
+        if not body:
+            self._refuse(404, "That picture is not there.")
+            return
+        self._head(200, "image/jpeg", len(body))
+        self.wfile.write(body)
+
     def _capture(self, index_text: str) -> None:
         try:
             with self.launcher.lock:
@@ -830,6 +840,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/media/background":
             if self._has_cookie():
                 self._background()
+            else:
+                self._refuse(403, "Reload the launcher's page.")
+        elif path.startswith("/media/starter/"):
+            if self._has_cookie():
+                self._starter_picture(path[len("/media/starter/"):])
             else:
                 self._refuse(403, "Reload the launcher's page.")
         elif path.startswith("/media/capture/"):

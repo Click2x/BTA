@@ -386,16 +386,9 @@ $dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing
 # Asked for (-FrameGen) where it cannot run (no RTX card, an RTX 20 or 30 without the mod, or no Streamline files):
 # FSR 3 in its place if its files are here, not nothing. A card not known by its name is taken at the asker's word.
 $dlssFgCannot = -not $StreamlineDir -or ($fgCard -and -not $dlssFgCard -and ($fgCard -notmatch 'RTX' -or $fgCard -match 'RTX\s*(20|30)\d\d'))
-# AMD's FSR 3 frame generation where AMD's two signed DLLs are (amd-sdk\FidelityFX\bin or -FidelityFxDir) and no DLSS
-# frame generation runs. -NoFrameGen leaves both off.
-if (-not $FsrFrameGen -and -not $NoFrameGen -and $(if ($FrameGen) { $dlssFgCannot } else { -not $dlssFgHere })) {
-    $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
-    if ((Test-Path (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path (Join-Path $fsrDir 'amd_fidelityfx_framegeneration_dx12.dll'))) {
-        $FsrFrameGen = $true
-        if ($FrameGen) { Write-Host 'DLSS frame generation does not run on this card, or its files are missing: FSR 3 frame generation 2x instead.' }
-    }
-}
-if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
+# BTA (12 Dec 2026, owner): AMD's FSR 3 frame generation is no longer offered: its generated frames lagged, and it
+# gave nothing DLSS frame generation does not. -FsrFrameGen and the F1 menu's old setting are taken as off.
+if ($FsrFrameGen) { Write-Host 'AMD FSR 3 frame generation is no longer offered (its frames lagged behind): left off. DLSS frame generation stays.'; $FsrFrameGen = $false }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it when its Streamline files are
 # here. Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
@@ -510,6 +503,20 @@ if (Test-Path $menuFile) {
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+if ($settings.LEONIDA_FSR_FRAMEGEN) { $settings.Remove('LEONIDA_FSR_FRAMEGEN') }   # BTA 12 Dec: FSR 3 frame generation retired (above)
+# BTA (12 Dec 2026, a tester's crash): on Series S the title's FidelityFX setup takes only 720 or 1080 rendered lines
+# ("maxRenderSize must be 1280x720 ... or 1920x1080"). DLSS or the stretch in its place at any other height (render
+# scale 0.5 = 540 from -Dlss performance or the F1 menu; 0.6, 0.3333) ends in a division by zero in the title about a
+# minute in (0xc0000094 at image+0x28f03e8), with frame generation or without. Such a scale is left out: the title
+# renders its own 720. -More @{LEONIDA_ANY_RENDER_SCALE='1'} keeps it (to test).
+if ($console -ne 'series-x' -and $settings.LEONIDA_RENDER_SCALE -and -not ($settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0') -and $settings.LEONIDA_ANY_RENDER_SCALE -ne '1') {
+    $rs = 0.0
+    if ([double]::TryParse($settings.LEONIDA_RENDER_SCALE, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$rs) -and
+        [math]::Abs($rs - 0.6667) -gt 0.01 -and [math]::Abs($rs - 1.0) -gt 0.01) {
+        Write-Host "Render scale $($settings.LEONIDA_RENDER_SCALE) on Series S crashes the game about a minute in (it takes only 720 or 1080 lines): left out, so it renders 720."
+        $settings.Remove('LEONIDA_RENDER_SCALE')
+    }
+}
 # BTA (2026-12-01): the F4 trainer menu is off in this build (the title's clock is then the host's, unhooked).
 # -More @{LEONIDA_MENU='1'} brings it back.
 if (-not $settings.ContainsKey('LEONIDA_MENU')) { $settings.LEONIDA_MENU = '0' }

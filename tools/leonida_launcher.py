@@ -851,7 +851,8 @@ def starter_saves(folder: str = STARTERS) -> list[dict]:
         rows = [r for r in saves.player_rows(os.path.join(folder, sid, saves.TITLE_DIR, "saves")) if r["kind"] == "story"]
         if rows:
             out.append({"id": sid, "label": str(entry.get("label", sid)), "note": str(entry.get("note", "")),
-                        "point": rows[0]["point"], "saved": rows[0]["saved"]})
+                        "point": rows[0]["point"], "saved": rows[0]["saved"],
+                        "picture": os.path.isfile(os.path.join(folder, sid, "picture.jpg"))})
     return out
 
 
@@ -1705,8 +1706,6 @@ def run_gui() -> int:
                       self.fetch_dlss),
                      ("Fetch RTX 20/30 frame generation", "DLSS frame generation 2x for these cards (a mod, about 60 MB).",
                       self.fetch_dlssg),
-                     ("Fetch AMD FSR 3 files", "Frame generation 2x for other cards, about 30 MB from AMD's GitHub.",
-                      self.fetch_fsr),
                      ("Rebuild the runtime", "d3d12\\scripts\\build-nvidia.ps1 (a few minutes).", self.rebuild),
                      ("Open the logs folder", logs_dir(), lambda: self.open(logs_dir())),
                      ("Open the screenshots folder", "The F4 menu's screenshots, else the F9 captures.",
