@@ -400,6 +400,34 @@ class BringOverTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     launcher.import_save_folder(settings, str(dest.parent.parent), None)
 
+class StarterSaveTests(unittest.TestCase):
+    """The ready-made saves that ship in launcher/starter-saves (12 Dec 2026)."""
+
+    def test_every_shipped_save_is_listed_and_readable(self):
+        listed = json.loads((ROOT / "launcher" / "starter-saves" / "index.json").read_text(encoding="utf-8"))
+        found = launcher.starter_saves()
+        self.assertEqual([s["id"] for s in found], [e["id"] for e in listed])
+        self.assertTrue(all(s["point"] for s in found))
+        for d in (ROOT / "launcher" / "starter-saves").iterdir():
+            if d.is_dir():
+                self.assertIn(d.name, [e["id"] for e in listed])
+                kinds = {p.name.split("~")[0] for p in d.glob("7952987A/saves/*/*/*")}
+                self.assertEqual(kinds, {"SARC0015"})   # story saves only: no player profile, no settings
+
+    def test_using_one_backs_up_and_replaces_the_story_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            new = Path(d, "data")
+            settings = {"data_dir": d}
+            with mock.patch.object(launcher, "game_data_dir", return_value=str(new)):
+                sid = launcher.starter_saves()[0]["id"]
+                message = launcher.use_starter(settings, sid)
+                self.assertIn("Continue starts from it", message)
+                self.assertTrue(list(new.glob("7952987A/saves/*/*/SARC0015~*/v1/manifest")))
+                message = launcher.use_starter(settings, sid)
+                self.assertIn("backed up to", message)
+                with self.assertRaises(ValueError):
+                    launcher.use_starter(settings, "../x")
+
 
 
 if __name__ == "__main__":

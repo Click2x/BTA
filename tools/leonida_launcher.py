@@ -829,6 +829,39 @@ def import_save_folder(settings: dict, root: str, folders: list | None = None) -
     return (f"{n} save{'s' if n != 1 else ''} brought over." + (f" Your saves before were backed up to {before}." if before else ""))
 
 
+# ---------------------------------------------------------------- ready-made saves shipped with the launcher (12 Dec 2026)
+# launcher/starter-saves/<id>/7952987A/saves/...: story saves the owner played to, listed in index.json. Using one
+# copies it in like a save of an older build (this build's saves backed up first, the same slot replaced).
+STARTERS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "launcher", "starter-saves")
+
+
+def starter_saves(folder: str = STARTERS) -> list[dict]:
+    """The ready-made saves: {id, label, note, point, saved} for each in index.json whose save can be read."""
+    try:
+        with open(os.path.join(folder, "index.json"), encoding="utf-8") as f:
+            listed = json.load(f)
+    except (OSError, ValueError):
+        return []
+    saves = _saves_module()
+    out = []
+    for entry in listed if isinstance(listed, list) else []:
+        sid = str(entry.get("id", ""))
+        if not re.fullmatch(r"[a-z0-9-]+", sid):
+            continue
+        rows = [r for r in saves.player_rows(os.path.join(folder, sid, saves.TITLE_DIR, "saves")) if r["kind"] == "story"]
+        if rows:
+            out.append({"id": sid, "label": str(entry.get("label", sid)), "note": str(entry.get("note", "")),
+                        "point": rows[0]["point"], "saved": rows[0]["saved"]})
+    return out
+
+
+def use_starter(settings: dict, sid: str, folder: str = STARTERS) -> str:
+    if sid not in [s["id"] for s in starter_saves(folder)]:
+        raise ValueError("That ready-made save is not there.")
+    message = import_save_folder(settings, os.path.join(folder, sid, _saves_module().TITLE_DIR, "saves"))
+    return message.replace("1 save brought over.", "The save is in place: Continue starts from it.")
+
+
 def checkpoints_dir(settings: dict) -> str:
     """The checkpoint library of bta_saves.py."""
     return os.path.join(data_root(settings), "checkpoints")

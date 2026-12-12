@@ -287,6 +287,9 @@ input::placeholder { color: #a78cc6; }
       <div class="block"><h2>Your saves</h2><div class="savecards" id="saves"></div><p class="quietnote" id="saves-also"></p></div>
       <div class="block"><h2>Checkpoints</h2><p class="quietnote">Copies of your saves at a point in the story. Make one in Leonida.bat, Saves.</p><ul class="rows" id="checkpoints"></ul><div id="checkpoints-auto"></div></div>
       <div class="block" id="backups"></div>
+      <div class="block"><h2>Ready-made saves</h2>
+        <p class="quietnote">Saves the owner played to, to start from a later point. Using one replaces your story save; yours is backed up first.</p>
+        <ul class="rows" id="starters"></ul></div>
       <div class="block"><h2>From an older build</h2>
         <p class="quietnote">Saves of a build you played before, or of another copy of the runtime. They are copied here; the folder they are in is not changed.</p>
         <div class="row"><button class="btn" type="button" data-find="saves">Look for saves</button><button class="btn quiet" type="button" data-find="saves" data-pick="1">Search a folder…</button></div>
@@ -823,6 +826,17 @@ function renderSaves() {
 // ---------------------------------------------------------------- bringing keys and saves over from older builds
 let bringing = "";   // the saves folder (or folder|container) waiting for a second click
 const found = () => S.found || { keys: null, saves: null, where: { keys: "", saves: "" } };
+let starting = "";   // the ready-made save waiting for a second click
+function renderStarters() {
+  const list = S.starters || [];
+  fill($("starters"), list.length ? list.map(st => h("li", null,
+      h("div", { class: "grow" }, h("b", null, st.label), h("small", null, [st.note, (st.point ? st.point + ", saved " : "Saved ") + when(st.saved)].filter(Boolean).join(" "))),
+      starting === st.id ? h("div", { class: "row" }, "Replaces your story save; yours is backed up first.",
+          h("button", { class: "btn go", type: "button", onclick: () => { starting = ""; act("import", { what: "starter", id: st.id }); } }, "Use it"),
+          h("button", { class: "btn quiet", type: "button", onclick: () => { starting = ""; renderStarters(); } }, "Cancel"))
+        : h("button", { class: "btn quiet", type: "button", onclick: () => { starting = st.id; renderStarters(); } }, "Use this save")))
+    : h("li", null, "None came with this copy of the launcher."));
+}
 function renderFound() {
   const F = found();
   fill($("found-keys"), F.keys === null ? null : F.keys.length ? h("ul", { class: "rows" }, F.keys.map(k => h("li", null,
@@ -991,7 +1005,7 @@ function route() {
 }
 function render() {
   $("build").textContent = "Version " + S.version + ", for game package " + S.package + (S.can_run ? "." : S.sample ? ". Sample data." : ". Preview: nothing is started.");
-  renderPlay(); renderSettings(); renderMods(); renderKeys(); renderFound(); renderSaves(); renderCaptures(); renderTools();
+  renderPlay(); renderSettings(); renderMods(); renderKeys(); renderFound(); renderStarters(); renderSaves(); renderCaptures(); renderTools();
   $("log").textContent = S.log.join("\n");
 }
 function listen() {   // the script's output and the state, as the server sends them
@@ -1000,7 +1014,7 @@ function listen() {   // the script's output and the state, as the server sends 
   es.addEventListener("state", e => {
     const was = S; S = JSON.parse(e.data); S.log = was.log;
     if (unsaved) S.settings = was.settings;   // a change of the last moment, still on its way to the server
-    renderPlay(); renderSummary(); renderMods(); if (!listening) renderKeys(); renderFound(); renderSaves(); renderCaptures(); renderTools();
+    renderPlay(); renderSummary(); renderMods(); if (!listening) renderKeys(); renderFound(); renderStarters(); renderSaves(); renderCaptures(); renderTools();
   });
 }
 document.addEventListener("click", e => {

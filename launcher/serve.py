@@ -346,6 +346,12 @@ class Launcher:
                 if path not in [f["path"] for f in self.found.get("keys") or []]:
                     return "Search again: that file was not among those found."
                 return core.import_keys(settings, path)
+            if body.get("what") == "starter":
+                if core.game_running():
+                    return "The game is running: close it first, so a save is not copied while it writes."
+                if not self.can_run:
+                    return "Preview: nothing was copied."
+                return core.use_starter(settings, str(body.get("id", "")))
             if body.get("what") == "saves":
                 root, folders = body.get("root"), body.get("folders")
                 listed = {f["root"]: f for f in self.found.get("saves") or []}
@@ -421,7 +427,7 @@ class Launcher:
             "mods": [{"folder": m["folder"], "name": m["name"], "enabled": m["enabled"], "swaps": m["swaps"]}
                      for m in mods],
             "mod_errors": errors, "mods_dir": mods_dir, "saves": self.saves(settings), "captures": captures,
-            "keys": core.read_keys(settings), "found": self.found,
+            "keys": core.read_keys(settings), "found": self.found, "starters": core.starter_saves(),
             "hero": self.hero(settings, captures), "background": self.background(settings),
             "job": job, "log": log,
         }

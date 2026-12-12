@@ -1,0 +1,32 @@
+[
+ {
+  "id": "after-robbery",
+  "label": "Prologue: after Lucia's robbery",
+  "note": ""
+ },
+ {
+  "id": "prologue-cell",
+  "label": "Prologue: start of the cell",
+  "note": ""
+ },
+ {
+  "id": "safe-house",
+  "label": "Gone Fishing: safe house",
+  "note": "The owner's safe house save."
+ },
+ {
+  "id": "definitive",
+  "label": "Gone Fishing: 30 November",
+  "note": ""
+ },
+ {
+  "id": "owner-5-dec",
+  "label": "Gone Fishing: 5 December, afternoon",
+  "note": ""
+ },
+ {
+  "id": "owner-current",
+  "label": "Gone Fishing: the owner's current save",
+  "note": ""
+ }
+]
