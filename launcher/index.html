@@ -75,6 +75,17 @@ main:not([data-page="play"]) .veil { background: rgba(20, 10, 46, .9); }
 .tag.on { color: var(--ink); background: var(--accent); border-color: var(--accent); }
 .tag.ok { color: var(--ok); border-color: currentColor; }
 .tag.warn { color: var(--warn); border-color: currentColor; }
+.foundsaves { padding: 12px 16px; margin-top: 12px; }
+.foundsaves .mono { display: block; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.keyrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 14px; padding: 9px 0; border-top: 1px solid var(--line); }
+.keyrow small { display: block; color: var(--muted); font-size: 12.5px; }
+.keys { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.key { font: 600 13.5px/1.2 var(--font-mono); min-width: 38px; padding: 6px 10px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line-2); border-bottom-width: 3px; border-radius: 7px; cursor: pointer; }
+.key:hover { background: #452381; }
+.key.add, .key.clear { color: var(--muted); border-bottom-width: 1px; font-family: inherit; }
+.key.listen { color: var(--ink); background: var(--accent); border-color: var(--accent); }
+.key.clash { border-color: var(--warn); color: var(--warn); }
+@media (max-width: 560px) { .keyrow { grid-template-columns: minmax(0, 1fr); } .keys { justify-content: flex-start; } }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .quietnote { color: var(--muted); font-size: 13.5px; }
 .num { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
@@ -241,7 +252,7 @@ input::placeholder { color: #a78cc6; }
   <header class="top">
     <a class="brand" href="#play"><img src="../docs/banana/logo.svg" alt=""><span>BTA</span></a>
     <nav aria-label="Sections" id="nav">
-      <a href="#play">Play</a><a href="#saves">Saves</a><a href="#mods">Mods</a><a href="#captures">Captures</a><a href="#tools">Tools</a><a href="#settings">Settings</a><a href="#about">About</a>
+      <a href="#play">Play</a><a href="#saves">Saves</a><a href="#mods">Mods</a><a href="#keys">Keys</a><a href="#captures">Captures</a><a href="#tools">Tools</a><a href="#settings">Settings</a><a href="#about">About</a>
     </nav>
   </header>
 
@@ -266,7 +277,7 @@ input::placeholder { color: #a78cc6; }
     </section>
 
     <section class="page" id="page-saves" hidden>
-      <header class="page-head"><h1>Saves</h1><p>Look at your saves and checkpoints here. Nothing on this page changes a save.</p>
+      <header class="page-head"><h1>Saves</h1><p>Look at your saves and checkpoints here. Only bringing saves over from another build changes them, and it backs yours up first.</p>
         <div class="row">
           <button class="btn" type="button" data-save="backup-all">Back up all saves</button>
           <button class="btn quiet" type="button" data-open="saves"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>Saves folder</button>
@@ -276,6 +287,10 @@ input::placeholder { color: #a78cc6; }
       <div class="block"><h2>Your saves</h2><div class="savecards" id="saves"></div><p class="quietnote" id="saves-also"></p></div>
       <div class="block"><h2>Checkpoints</h2><p class="quietnote">Copies of your saves at a point in the story. Make one in Leonida.bat, Saves.</p><ul class="rows" id="checkpoints"></ul><div id="checkpoints-auto"></div></div>
       <div class="block" id="backups"></div>
+      <div class="block"><h2>From an older build</h2>
+        <p class="quietnote">Saves of a build you played before, or of another copy of the runtime. They are copied here; the folder they are in is not changed.</p>
+        <div class="row"><button class="btn" type="button" data-find="saves">Look for saves</button><button class="btn quiet" type="button" data-find="saves" data-pick="1">Search a folder…</button></div>
+        <div id="found-saves"></div></div>
       <div class="knows panel"><b>What can be read</b>
         <p class="quietnote">A save carries its date, its size and a title in plain form, and the title names the story point. Play time, money and how far
           you are in percent are in a packed part that is not decoded, so this page does not show them.</p></div>
@@ -286,6 +301,19 @@ input::placeholder { color: #a78cc6; }
         <div class="row"><button class="btn" type="button" data-open="mods"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>Open the mods folder</button></div>
       </header>
       <ul class="rows" id="mods"></ul>
+    </section>
+
+    <section class="page" id="page-keys" hidden>
+      <header class="page-head"><h1>Keys</h1><p id="keys-where"></p>
+        <div class="row"><button class="btn quiet" type="button" id="keys-reset">Put every key back</button></div>
+      </header>
+      <p class="quietnote">Click a key, then press the new one or click a mouse button. Each action takes up to four keys. Changes are saved at once and
+        work from the game's next start. Keys shared by two actions that are on at the same time are marked.</p>
+      <div id="keys"></div>
+      <div class="block"><h2>From an older build</h2>
+        <p class="quietnote">Your keys from a build you played before. The actions that file changes are copied here; the rest stay as they are.</p>
+        <div class="row"><button class="btn" type="button" data-find="keys">Look for older keys</button><button class="btn quiet" type="button" data-find="keys" data-pick="1">Search a folder…</button></div>
+        <div id="found-keys"></div></div>
     </section>
 
     <section class="page" id="page-captures" hidden>
@@ -524,7 +552,7 @@ const SAMPLE = {
     { name: "SAMPLE01", kind: "story", autosave: true, point: "An example mission", saved: 1795813200, size: 296376, version: 4, older: 1 },
     { name: "Player", kind: "profile", autosave: false, point: "", saved: 1795809600, size: 2308, version: 2, older: 0 } ],
     checkpoints: [ { id: "example", name: "Example checkpoint", auto: false, created: "2026-11-30T09:58:57", point: "Another mission", saved: 1795809600, size: 293000 } ] },
-  captures: [], hero: null,
+  captures: [], hero: null, keys: null,
   job: { running: false, state: "Ready", kind: "", progress: "" }, log: ["The launcher is ready."],
 };
 let S = null;
@@ -792,6 +820,41 @@ function renderSaves() {
     h("ul", { class: "rows" }, zips.map(z => h("li", null, h("div", { class: "grow" }, h("b", null, when(z.time)), h("small", { class: "mono" }, z.name)), h("span", { class: "num" }, bytes(z.size)))))));
 }
 
+// ---------------------------------------------------------------- bringing keys and saves over from older builds
+let bringing = "";   // the saves folder (or folder|container) waiting for a second click
+const found = () => S.found || { keys: null, saves: null, where: { keys: "", saves: "" } };
+function renderFound() {
+  const F = found();
+  fill($("found-keys"), F.keys === null ? null : F.keys.length ? h("ul", { class: "rows" }, F.keys.map(k => h("li", null,
+      h("div", { class: "grow" }, h("b", null, k.changes ? k.changes + (k.changes === 1 ? " key changed" : " keys changed") : "Defaults only"), h("small", { class: "mono" }, k.path), h("small", null, "Last changed " + when(k.modified))),
+      h("button", { class: "btn", type: "button", disabled: !k.changes, onclick: () => act("import", { what: "keys", path: k.path }) }, "Bring over"))))
+    : h("p", { class: "quietnote" }, "No keys file of another build found" + (F.where.keys ? " under " + F.where.keys : "") + "."));
+  fill($("found-saves"), F.saves === null ? null : F.saves.length ? F.saves.map(f => {
+      const stories = f.saves.filter(r => r.kind === "story"), whole = f.root, asking = bringing === whole;
+      return h("div", { class: "panel foundsaves" },
+        h("div", { class: "row" }, h("b", { class: "grow" }, stories.length + (stories.length === 1 ? " story save" : " story saves") + ", newest " + when(f.newest)),
+          asking ? null : h("button", { class: "btn", type: "button", onclick: () => { bringing = whole; renderFound(); } }, "Bring them all over")),
+        h("small", { class: "mono" }, f.root),
+        h("ul", { class: "rows" }, f.saves.map(r => {
+          const one = f.root + "|" + r.folder, sure = bringing === one;
+          return h("li", null, h("div", { class: "grow" }, h("b", null, r.kind === "story" ? pointOf(r) : r.kind === "profile" ? "Player profile" : r.kind === "settings" ? "In-game settings" : r.name),
+              h("small", null, (r.autosave ? "Autosave, " : "") + when(r.saved) + ", slot " + r.name)),
+            sure ? h("div", { class: "row" }, "Replaces a save of the same slot here; yours are backed up first.",
+                h("button", { class: "btn go", type: "button", onclick: () => { bringing = ""; act("import", { what: "saves", root: f.root, folders: [r.folder] }); } }, "Bring over"),
+                h("button", { class: "btn quiet", type: "button", onclick: () => { bringing = ""; renderFound(); } }, "Cancel"))
+              : h("button", { class: "btn quiet", type: "button", onclick: () => { bringing = one; renderFound(); } }, "Bring over"));
+        })),
+        asking ? h("div", { class: "row" }, "Saves of the same slots here are replaced; yours are backed up first.",
+          h("button", { class: "btn go", type: "button", onclick: () => { bringing = ""; act("import", { what: "saves", root: f.root, folders: null }); } }, "Bring them all over"),
+          h("button", { class: "btn quiet", type: "button", onclick: () => { bringing = ""; renderFound(); } }, "Cancel")) : null);
+    })
+    : h("p", { class: "quietnote" }, "No saves of another build found" + (F.where.saves ? " under " + F.where.saves : " in the usual places. Search a folder where an older build kept its data.")));
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-find]");
+  if (b) { bringing = ""; act("find", { what: b.dataset.find, pick: !!b.dataset.pick }); }
+});
+
 // ---------------------------------------------------------------- Mods, Captures, Tools
 function renderMods() {
   $("mods-where").textContent = "Every folder with a mod.json under " + S.mods_dir + ". A switch here writes the enabled line of that file; the game reads it at its next start.";
@@ -803,6 +866,94 @@ function renderMods() {
     : h("li", null, "No mods in this folder yet."),
     S.mod_errors.map(e => h("li", null, h("span", { class: "tag warn" }, "Not read"), h("small", { class: "grow" }, e))));
 }
+// ---------------------------------------------------------------- Keys
+let listening = null;   // {name, slot}: the key waiting for a press; slot = keys.length adds one
+const KEY_GROUPS = [["both", "On foot and in a vehicle"], ["foot", "On foot"], ["vehicle", "In a vehicle"]];
+const KEY_SAMPLE = () => ({ path: "%LOCALAPPDATA%\\BananaTheftAuto\\data\\keys.ini", exists: false, problems: [],
+  actions: [["move_forward", "foot", "Move forward", ["W"]], ["sprint", "foot", "Sprint", ["LShift"]], ["jump", "both", "Jump / climb (handbrake in a vehicle)", ["Space"]],
+    ["enter_exit", "both", "Enter / leave a vehicle", ["F"]], ["shoot", "foot", "Shoot", ["MouseLeft"]], ["accelerate", "vehicle", "Accelerate", ["W"]],
+    ["duck_lights", "vehicle", "Duck / headlights", ["X", "H"]], ["look_up", "both", "Look up", []]]
+    .map(([name, group, label, keys]) => ({ name, group, label, default: keys.slice(), keys: keys.slice() })) });
+// KeyboardEvent.code -> the name keys.ini takes (null: the game cannot bind it yet)
+function keyOfCode(code) {
+  let m;
+  if ((m = /^Key([A-Z])$/.exec(code))) return m[1];
+  if ((m = /^Digit([0-9])$/.exec(code))) return m[1];
+  if ((m = /^Numpad([0-9])$/.exec(code))) return "Num" + m[1];
+  if ((m = /^F([1-9]|1[0-2])$/.exec(code))) return "F" + m[1];
+  return { Space: "Space", Tab: "Tab", Enter: "Enter", NumpadEnter: "Enter", Escape: "Esc", Backspace: "Backspace", ArrowUp: "Up", ArrowDown: "Down",
+    ArrowLeft: "Left", ArrowRight: "Right", ShiftLeft: "LShift", ShiftRight: "RShift", ControlLeft: "LCtrl", ControlRight: "RCtrl", AltLeft: "LAlt" }[code] || null;
+}
+const KEY_SHOWN = { MouseLeft: "Left click", MouseRight: "Right click", LShift: "Left Shift", RShift: "Right Shift", LCtrl: "Left Ctrl", RCtrl: "Right Ctrl", LAlt: "Left Alt" };
+const keyShown = k => KEY_SHOWN[k] || k.replace(/^Num(\d)$/, "Num $1");
+// Keys that two actions of one table share: on foot = both + foot, in a vehicle = both + vehicle.
+function keyClashes(actions) {
+  const out = new Set();
+  for (const table of ["foot", "vehicle"]) {
+    const seen = new Map();
+    for (const a of actions.filter(a => a.group === "both" || a.group === table))
+      for (const k of a.keys) { const other = seen.get(k); if (other && other !== a.name) { out.add(a.name + "|" + k); out.add(other + "|" + k); } else seen.set(k, a.name); }
+  }
+  return out;
+}
+async function setKeys(name, keys) {
+  listening = null;
+  if (S.sample) { const a = S.keys.actions.find(a => a.name === name); a.keys = keys === null ? a.default.slice() : keys; renderKeys(); return; }
+  await act("keys", { set: { [name]: keys } });
+}
+function bindKey(key) {
+  if (!listening) return;
+  const a = S.keys.actions.find(a => a.name === listening.name), keys = a.keys.slice();
+  if (listening.slot < keys.length) keys[listening.slot] = key; else keys.push(key);
+  setKeys(a.name, [...new Set(keys)]);
+}
+function renderKeys() {
+  if (!S.keys) S.keys = KEY_SAMPLE();
+  const K = S.keys, clash = keyClashes(K.actions);
+  $("keys-where").textContent = (K.exists ? "Saved in " : "Will be saved in ") + K.path + ".";
+  fill($("keys"), K.problems.length ? h("p", { class: "quietnote" }, "Lines of the file the game skips: " + K.problems.join("; ") + ".") : null,
+    KEY_GROUPS.map(([group, title]) => h("div", { class: "block" }, h("h2", null, title),
+      K.actions.filter(a => a.group === group).map(a => {
+        const changed = a.keys.join() !== a.default.join();
+        const slot = (k, i) => {
+          const on = listening && listening.name === a.name && listening.slot === i;
+          return h("button", { class: "key" + (on ? " listen" : "") + (k && clash.has(a.name + "|" + k) ? " clash" : ""), type: "button", id: "key-" + a.name + "-" + i,
+            title: k && clash.has(a.name + "|" + k) ? "Another action uses this key at the same time" : "Change this key",
+            "aria-label": a.label + ": " + (on ? "press a key" : k ? keyShown(k) : "add a key"),
+            onclick: e => { if (on) return; e.stopPropagation(); listening = { name: a.name, slot: i }; renderKeys(); } }, on ? "Press a key…" : k ? keyShown(k) : "+");
+        };
+        const listeningHere = listening && listening.name === a.name;
+        return h("div", { class: "keyrow" },
+          h("div", null, h("b", null, a.label), h("small", null, changed ? "Default: " + (a.default.map(keyShown).join(", ") || "none") : a.name)),
+          h("div", { class: "keys" }, a.keys.map(slot), a.keys.length < 4 ? (listeningHere && listening.slot === a.keys.length ? slot(null, a.keys.length) : h("button", { class: "key add", type: "button", id: "key-" + a.name + "-add",
+              "aria-label": a.label + ": add a key", onclick: e => { e.stopPropagation(); listening = { name: a.name, slot: a.keys.length }; renderKeys(); } }, "+")) : null,
+            listeningHere ? h("button", { class: "key clear", type: "button", "data-keep": "1", onclick: e => { e.stopPropagation(); listening = null; renderKeys(); } }, "Cancel") : null,
+            listeningHere && listening.slot < a.keys.length ? h("button", { class: "key clear", type: "button", "data-keep": "1",
+              onclick: e => { e.stopPropagation(); setKeys(a.name, a.keys.filter((_, j) => j !== listening.slot)); } }, "Remove") : null,
+            changed && !listeningHere ? h("button", { class: "key clear", type: "button", onclick: () => setKeys(a.name, null) }, "Default") : null));
+      }))));
+}
+// While a key listens, the next key or mouse button is the new key, and nothing else of the page sees it.
+document.addEventListener("keydown", e => {
+  if (!listening) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const key = keyOfCode(e.code);
+  if (key) bindKey(key); else toast("The game cannot use that key yet. Letters, digits, F1 to F12, the number pad, arrows, Shift, Ctrl, Left Alt, Space, Tab, Enter, Esc and Backspace work.");
+}, true);
+document.addEventListener("mousedown", e => {
+  if (!listening || e.target.closest("[data-keep]")) return;
+  if (e.button !== 0 && e.button !== 2) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  bindKey(e.button === 0 ? "MouseLeft" : "MouseRight");
+}, true);
+document.addEventListener("click", e => { if (listening && !e.target.closest("[data-keep]")) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+document.addEventListener("contextmenu", e => { if (listening || e.target.closest("#keys")) e.preventDefault(); }, true);
+$("keys-reset").addEventListener("click", () => {
+  listening = null;
+  if (S.sample) { S.keys.actions.forEach(a => { a.keys = a.default.slice(); }); renderKeys(); return; }
+  act("keys", { reset: true });
+});
+
 function renderCaptures() {
   fill($("captures"), S.captures.length
     ? h("div", { class: "shots" }, S.captures.map(c => h("figure", null, h("img", { src: c.url, alt: "Capture " + c.name, loading: "lazy" }), h("figcaption", null, when(c.time)))))
@@ -831,7 +982,7 @@ function renderTools() {
 }
 
 // ---------------------------------------------------------------- the frame around the pages
-const PAGES = ["play", "saves", "mods", "captures", "tools", "settings", "about"];
+const PAGES = ["play", "saves", "mods", "keys", "captures", "tools", "settings", "about"];
 function route() {
   const name = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : "play";
   for (const p of PAGES) $("page-" + p).hidden = p !== name;
@@ -840,7 +991,7 @@ function route() {
 }
 function render() {
   $("build").textContent = "Version " + S.version + ", for game package " + S.package + (S.can_run ? "." : S.sample ? ". Sample data." : ". Preview: nothing is started.");
-  renderPlay(); renderSettings(); renderMods(); renderSaves(); renderCaptures(); renderTools();
+  renderPlay(); renderSettings(); renderMods(); renderKeys(); renderFound(); renderSaves(); renderCaptures(); renderTools();
   $("log").textContent = S.log.join("\n");
 }
 function listen() {   // the script's output and the state, as the server sends them
@@ -849,7 +1000,7 @@ function listen() {   // the script's output and the state, as the server sends 
   es.addEventListener("state", e => {
     const was = S; S = JSON.parse(e.data); S.log = was.log;
     if (unsaved) S.settings = was.settings;   // a change of the last moment, still on its way to the server
-    renderPlay(); renderSummary(); renderMods(); renderSaves(); renderCaptures(); renderTools();
+    renderPlay(); renderSummary(); renderMods(); if (!listening) renderKeys(); renderFound(); renderSaves(); renderCaptures(); renderTools();
   });
 }
 document.addEventListener("click", e => {

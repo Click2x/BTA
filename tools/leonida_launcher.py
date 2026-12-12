@@ -532,6 +532,303 @@ def backups_dir(settings: dict) -> str:
     return _saves_module().backups_dir(os.path.dirname(game_data_dir(settings)))
 
 
+# ---------------------------------------------------------------- key bindings (BTA, 12 Dec 2026)
+# The game's keyboard and mouse actions and their default keys, as in
+# d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs (ACTIONS); tests/test_leonida_launcher.py compares the two.
+# The game reads keys.ini at its start: one line an action, "jump = Space, V"; an action left out keeps its default.
+# Groups: "both" is in either table, "foot" on foot only, "vehicle" in a vehicle only.
+KEY_ACTIONS = (
+    ("move_forward", "foot", "Move forward", ("W",)),
+    ("move_back", "foot", "Move back", ("S",)),
+    ("move_left", "both", "Move left / steer left", ("A",)),
+    ("move_right", "both", "Move right / steer right", ("D",)),
+    ("sprint", "foot", "Sprint", ("LShift",)),
+    ("jump", "both", "Jump / climb (handbrake in a vehicle)", ("Space",)),
+    ("crouch", "foot", "Crouch", ("LCtrl",)),
+    ("cover", "foot", "Take cover", ("Q",)),
+    ("interact", "foot", "Interact", ("E",)),
+    ("shoot", "foot", "Shoot", ("MouseLeft",)),
+    ("aim", "foot", "Aim", ("MouseRight",)),
+    ("reload", "both", "Reload / melee", ("R",)),
+    ("weapon_wheel", "both", "Weapon wheel (hold), holster (tap)", ("Tab",)),
+    ("enter_exit", "both", "Enter / leave a vehicle", ("F",)),
+    ("look_behind", "both", "Look behind / zoom while aiming", ("C",)),
+    ("look_up", "both", "Look up", ()),
+    ("look_down", "both", "Look down", ()),
+    ("look_left", "both", "Look left", ()),
+    ("look_right", "both", "Look right", ()),
+    ("button_y", "both", "The pad's Y button", ()),
+    ("accelerate", "vehicle", "Accelerate", ("W",)),
+    ("brake_reverse", "vehicle", "Brake / reverse", ("S",)),
+    ("horn", "vehicle", "Horn", ("E",)),
+    ("vehicle_shoot", "vehicle", "Shoot from the vehicle", ("MouseLeft",)),
+    ("duck_lights", "vehicle", "Duck / headlights", ("X", "H")),
+    ("radio_wheel", "vehicle", "Radio wheel", ("Q",)),
+    ("lean_forward", "vehicle", "Lean forward / nose down", ("LShift", "Num8")),
+    ("lean_back", "vehicle", "Lean back / nose up", ("LCtrl", "Num5")),
+    ("roll_left", "vehicle", "Roll left", ("Num4",)),
+    ("roll_right", "vehicle", "Roll right", ("Num6",)),
+    ("phone", "both", "Phone", ("Up",)),
+    ("hud_objective", "both", "Objective and map info", ("Down", "Z")),
+    ("radio_menu", "both", "Radio menu", ("Left",)),
+    ("partner_menu", "both", "Partner menu", ("Right",)),
+    ("map", "both", "Map", ("M",)),
+    ("pause", "both", "Pause", ("Esc", "P")),
+    ("accept", "both", "Accept (menus, phone)", ("Enter",)),
+    ("back", "both", "Back (menus, phone)", ("Backspace",)),
+)
+# The names keys.ini takes (kbm.rs key_named), in the form the launcher writes them.
+KEY_NAMES = (tuple(chr(c) for c in range(ord("A"), ord("Z") + 1)) + tuple(str(d) for d in range(10))
+             + tuple(f"F{n}" for n in range(1, 13)) + tuple(f"Num{d}" for d in range(10))
+             + ("Space", "Tab", "Enter", "Esc", "Backspace", "Up", "Down", "Left", "Right",
+                "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "MouseLeft", "MouseRight"))
+_KEY_ALIASES = {"escape": "Esc", "return": "Enter", "back": "Backspace", "shift": "LShift", "ctrl": "LCtrl",
+                "control": "LCtrl", "alt": "LAlt", "mouse1": "MouseLeft", "mouse2": "MouseRight"}
+_KEY_LOOKUP = {name.lower(): name for name in KEY_NAMES} | _KEY_ALIASES
+KEYS_MOST = 4   # keys one action may have in the launcher
+
+
+def key_name(text: str) -> str | None:
+    """The launcher's spelling of a key name keys.ini takes, or None (vk: codes are kept as written)."""
+    t = text.strip()
+    if t.lower().startswith("vk:"):
+        return t
+    return _KEY_LOOKUP.get(t.lower())
+
+
+def keys_file(settings: dict, windows: bool = WINDOWS) -> str:
+    """The keys.ini the game reads: keys.ini in its data folder when there is one (LEONIDA_DATA_DIR), else
+    BananaTheftAuto\\keys.ini in the local data folder. A new one goes into the game's data folder."""
+    in_data = os.path.join(game_data_dir(settings, windows), "keys.ini")
+    beside = os.path.join(local_data_dir(), "BananaTheftAuto", "keys.ini")
+    if os.path.isfile(in_data) or not os.path.isfile(beside):
+        return in_data
+    return beside
+
+
+def parse_keys(text: str) -> tuple[dict, list]:
+    """keys.ini as the game reads it (kbm.rs parse_rebinds): {action: [keys]} (the last line of an action wins) and
+    the lines that did not read."""
+    known = {a[0] for a in KEY_ACTIONS}
+    found: dict = {}
+    problems = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip().lstrip("\ufeff")
+        if not line or line[0] in "#;[":
+            continue
+        if "=" not in line:
+            problems.append(f"line {number}: no '=' in \"{line}\"")
+            continue
+        name, keys = line.split("=", 1)
+        name = name.strip().lower().replace(" ", "_").replace("-", "_")
+        if name not in known:
+            problems.append(f"line {number}: no action called \"{name}\"")
+            continue
+        names, bad = [], False
+        for key in (k.strip() for k in keys.split(",")):
+            if not key or key.lower() == "none":
+                continue
+            spelled = key_name(key)
+            if spelled is None:
+                problems.append(f"line {number}: no key called \"{key}\"")
+                bad = True
+            else:
+                names.append(spelled)
+        if not bad:
+            found[name] = names
+    return found, problems
+
+
+def read_keys(settings: dict) -> dict:
+    """What the Keys page shows: every action with its keys now and its default, the file, what did not read."""
+    path = keys_file(settings)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            found, problems = parse_keys(f.read())
+    except FileNotFoundError:
+        found, problems = {}, []
+    except (OSError, UnicodeDecodeError) as err:
+        found, problems = {}, [f"{path} could not be read: {err}"]
+    actions = [{"name": name, "group": group, "label": label, "default": list(default),
+                "keys": list(found.get(name, default))} for name, group, label, default in KEY_ACTIONS]
+    return {"path": path, "exists": os.path.isfile(path), "actions": actions, "problems": problems}
+
+
+def write_keys(settings: dict, change: dict) -> str:
+    """Applies {action: [keys] or None} (None: back to its default) to keys.ini and writes it whole: only the
+    actions that differ from their defaults, in the game's order. Returns what to tell the player."""
+    known = {a[0]: a for a in KEY_ACTIONS}
+    path = keys_file(settings)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            found, _problems = parse_keys(f.read())
+    except FileNotFoundError:
+        found = {}
+    for name, keys in change.items():
+        if name not in known:
+            raise ValueError(f"There is no action called {name}.")
+        if keys is None:
+            found.pop(name, None)
+            continue
+        if not isinstance(keys, list) or len(keys) > KEYS_MOST:
+            raise ValueError(f"An action takes at most {KEYS_MOST} keys.")
+        spelled = []
+        for key in keys:
+            k = key_name(str(key))
+            if k is None or k.lower().startswith("vk:") and not re.fullmatch(r"vk:(0x[0-9a-f]{1,2}|\d{1,3})", k.lower()):
+                raise ValueError(f"The game does not know a key called {key}.")
+            if k not in spelled:
+                spelled.append(k)
+        found[name] = spelled
+    lines = ["# Key bindings for Banana Theft Auto, written by the launcher's Keys page.",
+             "# One action a line: action = key, key. An action not here keeps its default; \"none\" unbinds it.",
+             "# The game reads this file when it starts."]
+    for name, _group, _label, default in KEY_ACTIONS:
+        if name in found and found[name] != list(default):
+            lines.append(f"{name} = {', '.join(found[name]) or 'none'}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp = path + ".new"
+    with open(temp, "w", encoding="utf-8", newline="\r\n" if WINDOWS else "\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(temp, path)
+    return "Keys saved. They take effect at the game's next start."
+
+
+# ---------------------------------------------------------------- bringing keys and saves over from older builds (BTA, 12 Dec 2026)
+# Builds before this one (and other copies of the runtime) kept the game's data in other folders: Leonida\d3d12\data
+# until 1 Dec 2026, BananaTheftAuto\data since, or a data folder of the player's choosing. Nothing there is changed:
+# what is brought over is copied into this build's folders, and the saves there are backed up first.
+SEARCH_NAMES = re.compile(r"leonida|banana|bta|gta|grand.?theft|vodka|larp|justcity|leila|victory|darner|xbox", re.I)
+SEARCH_SKIP = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information",
+               "node_modules", ".git", "target", "cache", "cache-2", "shadercache", "temp", "tmp", "winsxs",
+               "checkpoints", "save-backups", "restore.new"}
+SEARCH_MOST_DIRS = 20000
+
+
+def _data_places(base: str, depth: int, named: bool):
+    """Folders under `base` down to `depth` levels; with `named`, only those whose path under `base` names something
+    of the game or a runtime (SEARCH_NAMES)."""
+    todo = [(base, 0)]
+    seen = 0
+    while todo and seen < SEARCH_MOST_DIRS:
+        folder, level = todo.pop()
+        seen += 1
+        yield folder
+        if level >= depth:
+            continue
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False) or e.name.lower() in SEARCH_SKIP or e.name.startswith("."):
+                    continue
+            except OSError:
+                continue
+            if named and level == 0 and not SEARCH_NAMES.search(e.name):
+                continue
+            todo.append((e.path, level + 1))
+
+
+def _search_bases(settings: dict, folder: str = "") -> list[tuple[str, int, bool]]:
+    if folder:
+        return [(folder, 6, False)]
+    bases = [(local_data_dir(), 4, True)]
+    chosen = settings.get("data_dir", "").strip()
+    if chosen:
+        bases.append((os.path.dirname(os.path.normpath(chosen)), 3, False))
+    return bases
+
+
+def find_save_folders(settings: dict, folder: str = "") -> list[dict]:
+    """Saves folders (…\\7952987A\\saves) of other builds: under the local data folder in folders that name the game
+    or a runtime, or anywhere under `folder`. This build's own is left out; each with its saves' rows."""
+    saves = _saves_module()
+    own = os.path.normcase(os.path.normpath(saves_dir(settings)))
+    found, seen = [], set()
+    for base, depth, named in _search_bases(settings, folder):
+        if not os.path.isdir(base):
+            continue
+        for place in _data_places(base, depth, named):
+            if os.path.basename(place).upper() != saves.TITLE_DIR:
+                continue
+            root = os.path.join(place, "saves")
+            key = os.path.normcase(os.path.normpath(root))
+            if key == own or key in seen or not os.path.isdir(root):
+                continue
+            seen.add(key)
+            rows = [r for r in saves.player_rows(root) if not r.get("problem")]
+            if rows:
+                found.append({"root": root, "saves": rows, "newest": max((r.get("saved") or 0) for r in rows)})
+    return sorted(found, key=lambda f: -f["newest"])
+
+
+def find_key_files(settings: dict, folder: str = "") -> list[dict]:
+    """keys.ini files of other builds (beside their data or in it), with how many actions each changes."""
+    own = os.path.normcase(os.path.normpath(keys_file(settings)))
+    found, seen = [], set()
+    for base, depth, named in _search_bases(settings, folder):
+        if not os.path.isdir(base):
+            continue
+        for place in _data_places(base, depth, named):
+            path = os.path.join(place, "keys.ini")
+            key = os.path.normcase(os.path.normpath(path))
+            if key == own or key in seen or not os.path.isfile(path):
+                continue
+            seen.add(key)
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    keys, problems = parse_keys(f.read())
+                when = os.path.getmtime(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            changed = {n: k for n, k in keys.items() if k != list(next(a[3] for a in KEY_ACTIONS if a[0] == n))}
+            found.append({"path": path, "changes": len(changed), "problems": len(problems), "modified": when})
+    return sorted(found, key=lambda f: -f["modified"])
+
+
+def import_keys(settings: dict, path: str) -> str:
+    """Takes the bindings of another keys.ini into this build's (the actions it names; the others stay)."""
+    with open(path, encoding="utf-8-sig") as f:
+        keys, _problems = parse_keys(f.read())
+    if not keys:
+        return "That file changes no keys."
+    write_keys(settings, dict(keys))
+    return f"{len(keys)} key binding{'s' if len(keys) != 1 else ''} brought over. They take effect at the game's next start."
+
+
+def import_save_folder(settings: dict, root: str, folders: list | None = None) -> str:
+    """Copies saves from another build's saves folder `root` into this build's: every one, or the container folders
+    named in `folders`. A save of the same name here is replaced; this build's saves are backed up first."""
+    saves = _saves_module()
+    dest = saves_dir(settings)
+    if os.path.normcase(os.path.normpath(root)) == os.path.normcase(os.path.normpath(dest)):
+        raise ValueError("Those are this build's own saves.")
+    if os.path.basename(os.path.dirname(os.path.normpath(root))).upper() != saves.TITLE_DIR:
+        raise ValueError("That is not a saves folder of the game.")
+    chosen = [c for c in saves.scan(root) if not c.problem and (folders is None or c.folder in folders)]
+    if not chosen:
+        raise ValueError("There is nothing there to bring over.")
+    before = saves.backup(dest, backups_dir(settings), label="before-import") if saves.scan(dest) else ""
+    for c in chosen:
+        target = os.path.join(dest, c.user, c.config, c.folder)
+        staged = target + ".new"
+        shutil.rmtree(staged, ignore_errors=True)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copytree(c.path, staged)
+        if os.path.isdir(target):
+            gone = target + ".gone"
+            shutil.rmtree(gone, ignore_errors=True)
+            os.replace(target, gone)
+            os.replace(staged, target)
+            shutil.rmtree(gone, ignore_errors=True)
+        else:
+            os.replace(staged, target)
+    n = len(chosen)
+    return (f"{n} save{'s' if n != 1 else ''} brought over." + (f" Your saves before were backed up to {before}." if before else ""))
+
+
 def checkpoints_dir(settings: dict) -> str:
     """The checkpoint library of bta_saves.py."""
     return os.path.join(data_root(settings), "checkpoints")

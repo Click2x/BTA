@@ -303,6 +303,104 @@ class ModsAndPicturesTests(unittest.TestCase):
             self.assertEqual(launcher.newest_picture([tmp]), str(new))
             self.assertIsNone(launcher.newest_picture([os.path.join(tmp, "none")]))
 
+class KeyBindingTests(unittest.TestCase):
+    """The Keys page (12 Dec 2026): the game's actions and defaults, and keys.ini as the game reads it."""
+
+    KBM = ROOT / "d3d12" / "crates" / "leonida-hle" / "src" / "modules" / "gameinput" / "kbm.rs"
+    VK = {"VK_SPACE": "Space", "VK_ENTER_EXIT": "F", "VK_TAB": "Tab", "VK_ESCAPE": "Esc", "VK_UP": "Up", "VK_DOWN": "Down",
+          "VK_LEFT": "Left", "VK_RIGHT": "Right", "VK_RETURN": "Enter", "VK_BACK": "Backspace", "VK_MOUSE_LEFT": "MouseLeft",
+          "VK_MOUSE_RIGHT": "MouseRight", "VK_LSHIFT": "LShift", "VK_LCONTROL": "LCtrl"}
+
+    def test_the_actions_are_the_games(self):
+        text = self.KBM.read_text(encoding="utf-8")
+        games = []
+        for name, scope, keys in re.findall(r'act\("(\w+)", Scope::(\w+), [^&]*&\[([^\]]*)\]\)', text):
+            spelled = []
+            for k in (k.strip() for k in keys.split(",") if k.strip()):
+                if k.startswith("b'"):
+                    spelled.append(k[2])
+                elif k.startswith("VK_NUMPAD"):
+                    spelled.append("Num" + k[len("VK_NUMPAD"):])
+                else:
+                    spelled.append(self.VK[k])
+            games.append((name, {"Shared": "both", "Foot": "foot", "Vehicle": "vehicle"}[scope], tuple(spelled)))
+        ours = [(name, group, default) for name, group, _label, default in launcher.KEY_ACTIONS]
+        self.assertEqual(sorted(games), sorted(ours))
+
+    def test_keys_ini_reads_as_the_game_reads_it(self):
+        found, problems = launcher.parse_keys("\ufeffjump = space, v\n# a note\n[keys]\nfoo = A\nshoot = MouseX\npause = none\njump = Num4")
+        self.assertEqual(found, {"jump": ["Num4"], "pause": []})
+        self.assertEqual(len(problems), 2)
+
+    def test_written_keys_read_back_and_defaults_stay_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            settings = {"data_dir": d}
+            with mock.patch.object(launcher, "local_data_dir", return_value=d):
+                launcher.write_keys(settings, {"jump": ["v", "Space"], "map": ["M"], "look_up": ["Up"]})
+                path = launcher.keys_file(settings)
+                self.assertTrue(path.startswith(d))
+                text = Path(path).read_text(encoding="utf-8")
+                self.assertIn("jump = V, Space", text)
+                self.assertNotIn("map =", text)          # its default
+                shown = {a["name"]: a["keys"] for a in launcher.read_keys(settings)["actions"]}
+                self.assertEqual(shown["jump"], ["V", "Space"])
+                self.assertEqual(shown["look_up"], ["Up"])
+                launcher.write_keys(settings, {"jump": None, "pause": []})
+                shown = {a["name"]: a["keys"] for a in launcher.read_keys(settings)["actions"]}
+                self.assertEqual(shown["jump"], ["Space"])
+                self.assertEqual(shown["pause"], [])
+                self.assertIn("pause = none", Path(path).read_text(encoding="utf-8"))
+
+    def test_unknown_names_are_refused(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(launcher, "local_data_dir", return_value=d):
+            with self.assertRaises(ValueError):
+                launcher.write_keys({"data_dir": d}, {"fly": ["A"]})
+            with self.assertRaises(ValueError):
+                launcher.write_keys({"data_dir": d}, {"jump": ["MouseMiddle"]})
+            with self.assertRaises(ValueError):
+                launcher.write_keys({"data_dir": d}, {"jump": ["A", "B", "C", "D", "E"]})
+            self.assertFalse(os.path.exists(launcher.keys_file({"data_dir": d})))
+
+class BringOverTests(unittest.TestCase):
+    """Keys and saves of an older build, found and copied into this build's folders (12 Dec 2026). Temp folders only."""
+
+    def make_save(self, data, folder, name, payload):
+        saves = launcher._saves_module()
+        v = Path(data, saves.TITLE_DIR, "saves", "user", "config", folder, "v1")
+        v.mkdir(parents=True)
+        (v / "manifest").write_bytes(saves.build_manifest(name, name, ["Save Game Data"]))
+        (v / "0").write_bytes(payload)
+
+    def test_finds_and_brings_over_saves_and_keys(self):
+        with tempfile.TemporaryDirectory() as local:
+            old = Path(local, "Leonida", "d3d12", "data")
+            self.make_save(old, "SARC0001~1", "SARC0001", b"old one")
+            self.make_save(old, "SARC0002~2", "SARC0002", b"old two")
+            (old / "keys.ini").write_text("jump = V\n", encoding="utf-8")
+            Path(local, "Unrelated", "data").mkdir(parents=True)
+            new = Path(local, "BananaTheftAuto", "data")
+            self.make_save(new, "SARC0001~1", "SARC0001", b"mine")
+            settings = {"data_dir": ""}
+            with mock.patch.object(launcher, "local_data_dir", return_value=local),                     mock.patch.object(launcher, "WINDOWS", True),                     mock.patch.object(launcher, "game_data_dir", return_value=str(new)):
+                found = launcher.find_save_folders(settings)
+                self.assertEqual([f["root"] for f in found], [str(old / "7952987A" / "saves")])
+                self.assertEqual(len(found[0]["saves"]), 2)
+                keys = launcher.find_key_files(settings)
+                self.assertEqual([(k["path"], k["changes"]) for k in keys], [(str(old / "keys.ini"), 1)])
+                message = launcher.import_save_folder(settings, found[0]["root"], ["SARC0002~2"])
+                self.assertIn("1 save brought over", message)
+                dest = new / "7952987A" / "saves" / "user" / "config"
+                self.assertEqual((dest / "SARC0002~2" / "v1" / "0").read_bytes(), b"old two")
+                self.assertEqual((dest / "SARC0001~1" / "v1" / "0").read_bytes(), b"mine")
+                message = launcher.import_save_folder(settings, found[0]["root"], None)
+                self.assertIn("backed up to", message)
+                self.assertEqual((dest / "SARC0001~1" / "v1" / "0").read_bytes(), b"old one")
+                self.assertTrue((old / "7952987A" / "saves" / "user" / "config" / "SARC0001~1" / "v1" / "0").exists())
+                self.assertEqual(len(os.listdir(launcher.backups_dir(settings))), 2)
+                with self.assertRaises(ValueError):
+                    launcher.import_save_folder(settings, str(dest.parent.parent), None)
+
+
 
 if __name__ == "__main__":
     unittest.main()

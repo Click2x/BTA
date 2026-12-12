@@ -312,6 +312,87 @@ class Launcher:
             found["error"] = f"The saves folder could not be read: {err}"
         return found
 
+    # What the last search of older builds found: {"keys": [..] or None, "saves": [..] or None, "where": {..}}.
+    found: dict = {"keys": None, "saves": None, "where": {"keys": "", "saves": ""}}
+
+    def find(self, what: object, pick: bool) -> str:
+        """Searches for another build's keys.ini files or saves folders: the usual places, or a folder picked."""
+        if what not in ("keys", "saves"):
+            return "That is not something to search for."
+        folder = ""
+        if pick:
+            message, folder = self.pick_folder()
+            if not folder:
+                return message or "No folder was chosen."
+        settings = self.settings()
+        try:
+            results = (core.find_key_files if what == "keys" else core.find_save_folders)(settings, folder)
+        except OSError as err:
+            return f"The search stopped: {err}"
+        self.found = {**self.found, what: results, "where": {**self.found["where"], what: folder}}
+        n = len(results)
+        thing = "keys file" if what == "keys" else "saves folder"
+        if not n:
+            return f"No {thing} of another build" + (f" under {folder}." if folder else " in the usual places. Search a folder to look elsewhere.")
+        return f"Found {n} {thing}{'s' if n != 1 else ''}" + (f" under {folder}." if folder else " from other builds.")
+
+    def bring_over(self, body: dict) -> str:
+        """POST /api/import: {"what": "keys", "path": ..} or {"what": "saves", "root": .., "folders": [..] or null},
+        only from what the last search found."""
+        settings = self.settings()
+        try:
+            if body.get("what") == "keys":
+                path = body.get("path")
+                if path not in [f["path"] for f in self.found.get("keys") or []]:
+                    return "Search again: that file was not among those found."
+                return core.import_keys(settings, path)
+            if body.get("what") == "saves":
+                root, folders = body.get("root"), body.get("folders")
+                listed = {f["root"]: f for f in self.found.get("saves") or []}
+                if root not in listed:
+                    return "Search again: that folder was not among those found."
+                if folders is not None and (not isinstance(folders, list) or not all(isinstance(f, str) for f in folders)):
+                    return "That choice of saves could not be read."
+                if core.game_running():
+                    return "The game is running: close it first, so a save is not copied while it writes."
+                if not self.can_run:
+                    return "Preview: nothing was copied."
+                return core.import_save_folder(settings, root, folders)
+        except (ValueError, OSError, core._saves_module().SaveError) as err:
+            return str(err)
+        return "That is not something to bring over."
+
+    def pick_folder(self) -> tuple[str, str]:
+        if not self.can_run:
+            return "Preview: the picker opens when the launcher is started from Launcher.bat.", ""
+        code = ("import sys, tkinter, tkinter.filedialog as f\n"
+                "r = tkinter.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+                "sys.stdout.buffer.write((f.askdirectory(parent=r, mustexist=True) or '').encode('utf-8'))\n")
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, timeout=600, check=False,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return "No folder picker here.", ""
+        if done.returncode != 0:
+            return "No folder picker here (Tkinter is missing).", ""
+        return "", os.path.normpath(done.stdout.decode("utf-8", errors="replace")) if done.stdout else ""
+
+    def set_keys(self, body: dict) -> str:
+        """POST /api/keys: {"set": {action: [keys] or null}}, or {"reset": true} for every action's default."""
+        settings = self.settings()
+        if body.get("reset") is True:
+            change = {name: None for name, *_ in core.KEY_ACTIONS}
+        else:
+            change = body.get("set")
+            if not isinstance(change, dict):
+                return "That change could not be read."
+        try:
+            return core.write_keys(settings, change)
+        except ValueError as err:
+            return str(err)
+        except OSError as err:
+            return f"The keys could not be saved: {err}"
+
     def pc(self, settings: dict) -> dict:
         return {"cards": self.cards, "ram_gb": self.ram_gb, "kind": core.card_kind(self.cards),
                 "suggest": core.suggest_preset(self.cards, self.ram_gb, settings["adapter"])}
@@ -340,6 +421,7 @@ class Launcher:
             "mods": [{"folder": m["folder"], "name": m["name"], "enabled": m["enabled"], "swaps": m["swaps"]}
                      for m in mods],
             "mod_errors": errors, "mods_dir": mods_dir, "saves": self.saves(settings), "captures": captures,
+            "keys": core.read_keys(settings), "found": self.found,
             "hero": self.hero(settings, captures), "background": self.background(settings),
             "job": job, "log": log,
         }
@@ -787,6 +869,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             message = launcher.set_mod(body.get("folder"), body.get("enabled"))
         elif path == "/api/save":
             message = launcher.save_action(body.get("action"), body.get("name"))
+        elif path == "/api/keys":
+            message = launcher.set_keys(body)
+        elif path == "/api/find":
+            message = launcher.find(body.get("what"), body.get("pick") is True)
+        elif path == "/api/import":
+            message = launcher.bring_over(body)
         elif path == "/api/browse":
             message, chosen = launcher.browse(body.get("key"))
             if chosen:
