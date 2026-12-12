@@ -17,7 +17,7 @@ lists are functions of `tools/leonida_launcher.py`. `Launcher.bat --window` open
   automatic copies, the ZIPs stay.
 - **First run**: until the game folder is chosen and the runtime is built, the page lists the steps. If the guided menu
   knows the game folder already, one click takes it over. The files offered are those of this PC's card: NVIDIA's DLSS
-  files (RTX), the frame generation mod (RTX 20 and 30), AMD's FSR 3 files (the others). Nothing is downloaded without
+  files (RTX), the frame generation mod (RTX 20 and 30). Nothing is downloaded without
   a second click.
 - Stop ends the game and everything it started, after a question.
 

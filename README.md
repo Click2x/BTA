@@ -16,7 +16,7 @@ by the game's developer or publisher. Never share your game files or anything bu
 
 ## Where it stands
 
-9 Dec 2026. Measured on the author's PC (Core i7-12700K, 64 GB DDR4-3200, RTX 3090 24 GB, Resizable BAR off), on a controlled boat
+Table measured 9 Dec 2026; the comparison below is from 12 Dec. Measured on the author's PC (Core i7-12700K, 64 GB DDR4-3200, RTX 3090 24 GB, Resizable BAR off), on a controlled boat
 drive, with PresentMon counting the frames that reach the screen:
 
 | Setting | Rendered fps | Shown fps |
@@ -29,8 +29,9 @@ drive, with PresentMon counting the frames that reach the screen:
 
 \* **Frame generation defaults to DLSS 2x wherever it can run.** RTX 40 and 50 cards have it built in. On RTX 20 and 30
 cards, the menu offers to download sdli1995's [dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86) (MIT, the exact
-release we tested, checked by hash; BTA doesn't ship it), or run `d3d12\Get-DLSS-FrameGen-RTX20-30.cmd`. Other cards use FSR 3
-frame generation.
+release we tested, checked by hash; BTA doesn't ship it), or run `d3d12\Get-DLSS-FrameGen-RTX20-30.cmd`. On RTX 20 and 30 cards
+it also needs Windows' hardware-accelerated GPU scheduling turned on (Settings > System > Display > Graphics). Other cards run
+without frame generation for now: FSR 3 frame generation was retired on 12 Dec because the frames it made lagged.
 
 - **The title's own dynamic resolution works the way it does on the console (default).** The title sees how long the
   graphics card really takes (its own in-game performance reader), so it picks its rendered height frame by frame, from 720
@@ -42,10 +43,27 @@ frame generation.
 - Earlier this week: the title's graphics heap is fed from its own write notices (+4.6% rendered), and its draw arguments
   are trusted where safe.
 
+### Compared with two other community ports (12 Dec)
+
+Same PC, same save (the boat drive, 180 s, driven by hand), Series X, 1080p screen, no frame generation, cap 60. Fresh first
+start for each. Note: DLSS on the Series X profile still leaves BTA's world unlit, so BTA ran the title's own upscaler at the same
+render size; the picture is not exactly like for like.
+
+| | Boat drive | Smoothness (p99 frame) | Card memory | RAM |
+|---|---|---|---|---|
+| Port A | 20.2 fps | 83 ms | 13.7 GB | 11.5 GB |
+| Port B | **31.0 fps** | 50 ms | 13.0 GB | 12.6 GB |
+| **BTA (dev)** | 26.6 fps | 67 ms, no frame over 100 ms | 20.6 GB | 26.5 GB |
+
+We beat one and trail the other by about 4-5 fps. Card work per frame is the same as Port B's (31 vs 32 ms), but our card waits
+about 6 ms a frame for the processor side to feed it, where Port B's card is the limit. We also use about twice the RAM, and in
+one cutscene our lighting came out too bright. We are working on closing that gap.
+
 ### Working on now
 
+- **Closing the gap to the fastest port**: feeding the card sooner, and cutting RAM use.
 - **30 fps rendered** at Series X settings, without frame generation.
-- **Picture faults**: dark ground under dense trees, and the rare one-frame flash.
+- **Picture faults**: dark ground under dense trees, the rare one-frame flash, and cutscene lighting that comes out too bright.
 - **Further into the story.**
 
 How we got here, problem by problem: **[DEVLOG.md](DEVLOG.md)**. Status by date: **[PROGRESS.md](PROGRESS.md)**. Community
@@ -70,9 +88,8 @@ runtime and translates the shaders, which takes about 10 minutes. Later starts t
 
 For DLSS and frame generation, double-click these once. Each fetches its maker's own files, and the game runs without them:
 - `d3d12\Get-NVIDIA-DLSS.cmd`: NVIDIA's DLSS files, about 70 MB from NVIDIA's GitHub. For NVIDIA RTX cards.
-- `d3d12\Get-AMD-FSR.cmd`: AMD's FSR 3 frame generation files, about 30 MB from AMD's GitHub. With them, frame generation is
-  on by default on cards that can't run DLSS's (AMD and GTX cards, and RTX 20 and 30 without the mod above). `-NoFrameGen`
-  turns it off.
+- FSR 3 frame generation (`d3d12\Get-AMD-FSR.cmd`) is retired. Cards that can't run DLSS frame generation play without it
+  for now.
 
 On an NVIDIA card, if the game closes by itself with error `0x887A0005`, double-click
 `d3d12\Set-NVIDIA-ShaderHeap.cmd` once. It raises the driver's shader heap for `leonida.exe` from 512 MB to 2048 MB,
