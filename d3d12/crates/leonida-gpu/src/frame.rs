@@ -39,6 +39,21 @@ fn parse_cap(value: Option<&str>) -> i64 {
     }
 }
 
+/// BTA (12 Dec 2026): `LEONIDA_FG_FPS_CAP=<n>`: rendered frames held to n a second, but only while frame
+/// generation is making frames ([`crate::fg::generating`]), so that the frames shown come evenly (2x: 15 rendered,
+/// 30 shown, one every second refresh of a 60 Hz screen); menus and loading screens keep the usual rate. Unset or 0:
+/// none. A longer usual interval (`LEONIDA_FPS_CAP`) wins.
+fn fg_capped(interval: Duration) -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| {
+        std::env::var("LEONIDA_FG_FPS_CAP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).map_or(0, |n| 1_000_000 / n.min(1000))
+    });
+    if us == 0 || !crate::fg::generating() {
+        return interval;
+    }
+    interval.max(Duration::from_micros(us))
+}
+
 /// The interval ticks are apart: the title's, or the cap's when one is set.
 fn capped(asked: Duration) -> Duration {
     let mut us = CAP_US.load(Ordering::Relaxed);
@@ -152,6 +167,14 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         interval: capped(SIXTIETH),
         first: 0,
     });
+    // BTA (12 Dec 2026): while frames are generated, the cap for them (`LEONIDA_FG_FPS_CAP`) if it is longer;
+    // otherwise the usual one. A change starts the clock again from now, after the last tick handed out.
+    let wanted = fg_capped(capped(c.asked));
+    if wanted != c.interval {
+        c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        c.start = Instant::now();
+        c.interval = wanted;
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =

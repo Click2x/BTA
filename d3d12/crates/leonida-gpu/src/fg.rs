@@ -894,6 +894,20 @@ pub(crate) fn picture_box(place: Option<[u32; 4]>) {
     *PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = place;
 }
 
+/// BTA (12 Dec 2026, owner: railings wobble in generated frames): `LEONIDA_FG_MV_JITTERED=0` tells frame generation
+/// the motion vectors do not hold the camera's sub-pixel jitter (FSR titles' usually do not); unset: they do, as before.
+fn mv_jittered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_MV_JITTERED").is_none_or(|v| v != "0"))
+}
+
+/// BTA (12 Dec 2026): `LEONIDA_FG_JITTER_SCALE=<f>`: the jitter handed to frame generation times f (-1 flips its
+/// sign, 0 leaves it out); unset: 1.
+fn jitter_scale() -> f32 {
+    static F: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("LEONIDA_FG_JITTER_SCALE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1.0))
+}
+
 fn constants(l: &Latest) -> sl::Constants {
     let (w, h) = (l.render[0].max(1) as f32, l.render[1].max(1) as f32);
     let inverted = l.near > l.far;
@@ -912,7 +926,7 @@ fn constants(l: &Latest) -> sl::Constants {
         ]),
         clipToPrevClip: sl::float4x4::identity(),
         prevClipToClip: sl::float4x4::identity(),
-        jitterOffset: sl::float2::new(l.jitter[0], l.jitter[1]),
+        jitterOffset: sl::float2::new(l.jitter[0] * jitter_scale(), l.jitter[1] * jitter_scale()),
         mvecScale: sl::float2::new(l.mv_pixels[0] / w, l.mv_pixels[1] / h),
         cameraPinholeOffset: sl::float2::new(0.0, 0.0),
         cameraPos: sl::float3::new(0.0, 0.0, 0.0),
@@ -927,7 +941,7 @@ fn constants(l: &Latest) -> sl::Constants {
         cameraMotionIncluded: sl::Boolean::eTrue,
         motionVectors3D: sl::Boolean::eFalse,
         reset: l.reset.into(),
-        motionVectorsJittered: sl::Boolean::eTrue,
+        motionVectorsJittered: if mv_jittered() { sl::Boolean::eTrue } else { sl::Boolean::eFalse },
         ..Default::default()
     }
 }
@@ -1011,6 +1025,9 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     // Every present carries the last upscale's numbers and buffers, a present with no new
     // upscale since the last one too (DLSS-G drops a frame that has none).
     let fresh = TAGGED.swap(false, Ordering::Relaxed);
+    if fresh {
+        LAST_FRESH.store(count.max(1), Ordering::Relaxed);
+    }
     {
         let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
         // Said once: generation is on and nothing has come from an upscale yet.
@@ -1185,6 +1202,17 @@ pub(crate) fn shown_per_frame() -> u32 {
         return per;
     }
     if state().is_some() { SHOWN.load(Ordering::Relaxed).max(1) } else { 1 }
+}
+
+/// BTA (12 Dec 2026): the present (`FRAME`) that last had a new upscale's depth and motion vectors.
+static LAST_FRESH: AtomicU32 = AtomicU32::new(0);
+
+/// BTA (12 Dec 2026): whether frames are being generated now: Streamline presents and an upscale handed over
+/// depth and motion vectors within the last 30 presents. Menus, loading screens and the opening have none, so
+/// a cap meant for generated frames (`crate::frame`, `LEONIDA_FG_FPS_CAP`) leaves them at the title's rate.
+pub(crate) fn generating() -> bool {
+    let last = LAST_FRESH.load(Ordering::Relaxed);
+    state().is_some() && last != 0 && FRAME.load(Ordering::Relaxed).wrapping_sub(last) < 30
 }
 
 /// Whether Streamline is presenting (the presenter's swap chain is its proxy).

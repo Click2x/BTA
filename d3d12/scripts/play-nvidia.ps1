@@ -406,7 +406,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not $FsrFrameGen) {
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
         # BTA dev (2026-12-02): no limit here (live keeps 28).
-        $settings.LEONIDA_FG_LIMIT_FPS = '0'
+        if (-not $settings.ContainsKey('LEONIDA_FG_LIMIT_FPS')) { $settings.LEONIDA_FG_LIMIT_FPS = '0' }
     }
 }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
@@ -598,6 +598,11 @@ if ($console -eq 'series-x') {
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
+# BTA (12 Dec 2026): LEONIDA_FG_FPS_CAP=<n> holds rendered frames to n a second while frames are generated (the
+# opening, menus and loading screens keep the game's rate): 15 with 2x showed 30 evenly (PresentMon, walking, 31 to
+# 35 ms apart, against 7 to 46 uncapped). The owner chose uncapped by default (12 Dec): the cap evened the timing but
+# not the edges of thin things (railings), which flicker in generated frames at this base rate with either upscaler,
+# and are steady with frame generation off. -More @{LEONIDA_FG_FPS_CAP='15'} for the even 30.
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console

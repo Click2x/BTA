@@ -12723,6 +12723,12 @@ struct Presenter {
 /// another; and on an RTX 5070 at 1440p presents of this kind were not shown (a white window),
 /// which is why a refused one ends them for the run. Off here until it has run in the game:
 /// not measured on this tree, nor tried with Streamline's swap chain (`crate::fg`).
+/// `LEONIDA_SYNC_INTERVAL`: the refreshes a frame waits for when it is not shown at once (unset: 0).
+fn sync_interval() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LEONIDA_SYNC_INTERVAL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(4))
+}
+
 fn tearing(factory: &IDXGIFactory2) -> bool {
     if !crate::switch::on("LEONIDA_TEARING") {
         return false;
@@ -13608,7 +13614,10 @@ impl Host {
                     let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
                 }
             } else {
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                // BTA (12 Dec 2026): `LEONIDA_SYNC_INTERVAL=1`: each frame waits for a refresh of its own. With 0 a
+                // newer frame replaces one still waiting, and frame generation hands over its made frame right after
+                // the rendered one, so on a 60 Hz screen one of the two was often never seen (frames came in pairs).
+                let _ = p.swap_chain.Present(sync_interval(), DXGI_PRESENT(0));
             }
             crate::smooth::presented();
             crate::fg::present_end(frame);
