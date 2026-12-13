@@ -499,6 +499,9 @@ if (Test-Path $menuFile) {
         $k = $Matches[1]; $v = $Matches[2].Trim()
         if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
         if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
+        # A frame generation switch given for this start wins over the menu's saved choice (13 Dec: a saved 3x undid
+        # a tester's -NoFrameGen).
+        if ($k -eq 'LEONIDA_FRAME_GEN' -and ($NoFrameGen -or $FrameGen)) { continue }
         if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
     }
 }
