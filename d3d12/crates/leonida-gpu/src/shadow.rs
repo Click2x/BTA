@@ -2192,7 +2192,7 @@ fn wide_fixed() -> Option<usize> {
 }
 
 /// Whether half of the logical processors help with work spread over
-/// threads, not a quarter of them (`LEONIDA_WIDE_HALF=1`; off by default;
+/// threads, not a quarter of them (`LEONIDA_WIDE_HALF=1`; on by default from 20 logical processors, see [`half_by_default`];
 /// `LEONIDA_AB` can name it: the threads are all kept then, and half of them
 /// are left asleep while it is off).
 ///
@@ -2214,8 +2214,21 @@ fn wide_half() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LEONIDA_WIDE_HALF"))
+    *ON.get_or_init(half_by_default)
 }
+
+/// Half by default on processors of [`HALF_FROM`] logical processors or more
+/// (`LEONIDA_WIDE_HALF=0` turns it off, `=1` on whatever the processor). Measured at the 720 floor
+/// on 20 (i7-12700K): -1.0 ms a frame, 32.3 fps against 31.6-31.8.
+fn half_by_default() -> bool {
+    match std::env::var_os("LEONIDA_WIDE_HALF") {
+        Some(_) => crate::switch::on("LEONIDA_WIDE_HALF"),
+        None => logical_cores() >= HALF_FROM,
+    }
+}
+
+/// Logical processors from which half of them help by default.
+const HALF_FROM: usize = 20;
 
 /// How many threads are kept for [`wide`]: as many as [`wide_threads`] may
 /// come to say in this run.
@@ -2224,7 +2237,7 @@ fn wide_kept() -> usize {
     let changes = crate::ab::bit("LEONIDA_WIDE_HALF").is_some();
     #[cfg(not(feature = "diagnostics"))]
     let changes = false;
-    helpers_for(logical_cores(), wide_fixed(), changes || crate::switch::on("LEONIDA_WIDE_HALF"))
+    helpers_for(logical_cores(), wide_fixed(), changes || half_by_default())
 }
 
 /// How many of the threads kept for [`wide`] work now.

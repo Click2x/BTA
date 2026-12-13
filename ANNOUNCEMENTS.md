@@ -7,6 +7,16 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 13 Dec 2026: faster on processors with 20 or more threads
+
+- ✅ **About 1 ms faster a frame** at the default settings on processors with 20 or more threads (for example an i7-12700K): more of the processor now prepares each frame's work for the graphics card
+- ✅ Measured on an RTX 3090, Series X preset, 720p floor, no frame generation, driving the boat: **32.3 fps against 31.6 to 31.8** before, the picture unchanged
+- ℹ️ Smaller processors keep the old setting, so the game's own threads aren't crowded. `LEONIDA_WIDE_HALF=0` turns it off, `=1` turns it on for any processor
+- ℹ️ The idea of more helper threads comes from felicienradio/cold-project-vi (GPL-3.0-or-later), with thanks
+- 🔧 Working on now: the remaining gap to other ports, measured like for like
+
+---
+
 ## 10 Dec 2026: a 2 hour 25 minute play session
 
 - ✅ Played **2 hours 25 minutes** straight, live on stream: the boat, the roads and the town. **0 crashes and 0 graphics faults**
