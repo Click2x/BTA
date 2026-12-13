@@ -11,7 +11,7 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 - ✅ **Cards under 20 GB now keep more of the game's memory on the card**, as 24 GB cards already did. On our test PC set up like an **8 GB card**, the Low preset went from **28.0 to 31.6 fps** driving the boat; like a **6 GB card**, 29.5 fps. The picture is unchanged
 - ✅ The game still only uses what fits: it stops adding when the card is nearly full
-- ℹ️ Simulated on an RTX 3090 limited to 8 and 6 GB. Real 6 and 8 GB cards, please tell us your fps before and after. `LEONIDA_SMALL_CARD_WINDOWS=0` turns it off. Cards under 6 GB keep the old setting
+- ℹ️ Simulated on an RTX 3090 limited to 8 and 6 GB. Real 6 and 8 GB cards, please tell us your fps before and after. To turn it off, pass it as a play option: `-More @{LEONIDA_SMALL_CARD_WINDOWS='0'}` (setting it in your PowerShell window does nothing, the play script clears it). Cards under 6 GB keep the old setting
 - 🔧 Working on now: confirming it on real 8 GB cards
 
 ---
