@@ -990,14 +990,23 @@ const WINDOWS_FROM: u64 = 20 << 30;
 const WINDOWS_MOST: u64 = 4096 << 20;
 
 fn windows_by_card(budget: u64) -> u64 {
-    if budget >= WINDOWS_FROM { WINDOWS_MOST } else { 0 }
+    if budget >= WINDOWS_FROM || small_card_windows() { WINDOWS_MOST } else { 0 }
+}
+
+/// Windows on cards under [`WINDOWS_FROM`] too (on by default; `LEONIDA_SMALL_CARD_WINDOWS=0` turns it
+/// off). Each still goes up only while the card is under its line ([`window_usage_limit`]), so on a
+/// small card they take what textures leave. Measured on an RTX 3090 standing in for an 8 GB card
+/// (720 floor, boat drive): Series S 28.0 -> 31.6 fps, Series X 24.7 -> 26.7; a 6 GB one 29.5 on
+/// Series S; picture unchanged.
+fn small_card_windows() -> bool {
+    std::env::var_os("LEONIDA_SMALL_CARD_WINDOWS").is_none_or(|v| v != "0")
 }
 
 #[cfg(test)]
 #[test]
 fn windows_go_to_large_cards_by_themselves() {
     // What Windows lets one program use of an 8, 12, 16 and 24 GB card.
-    for (gb, most) in [(7u64, 0), (11, 0), (15, 0), (23, WINDOWS_MOST)] {
+    for (gb, most) in [(7u64, WINDOWS_MOST), (11, WINDOWS_MOST), (15, WINDOWS_MOST), (23, WINDOWS_MOST)] {
         assert_eq!(windows_by_card(gb << 30), most);
     }
 }

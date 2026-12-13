@@ -340,6 +340,8 @@ try {
 $smallCard = $vram -gt 0 -and $vram -lt 6GB
 if ($smallCard) {
     $settings.Remove('LEONIDA_CARD_BUFFERS_MB')
+    # (13 Dec: title windows on the card are on by default for cards under 20 GB, measured on 6 and 8 GB; not on these.)
+    $settings.LEONIDA_SMALL_CARD_WINDOWS = '0'
     Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory: buffer copies sized by the runtime, no title memory windows in it"
 }
 $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
