@@ -1,14 +1,18 @@
-//! The frame-rate line in the picture's top left corner (`LEONIDA_FPS_LINE=0`: not shown). Settings are set from the
-//! launcher or the play script's switches; there is no settings menu in the game.
+//! The frame-rate line in the picture's top left corner. F2 hides it and shows it again while our window has the
+//! focus; `LEONIDA_FPS_LINE=0`: hidden at the start. Settings are set from the launcher or the play script's
+//! switches; there is no settings menu in the game.
 //!
 //! Drawn as the stats panel is (`super::panel`): white text on a black box,
 //! copied onto the swap chain's buffer.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F2};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -20,14 +24,34 @@ const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
 /// Whether the line is wanted.
-fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_FPS_LINE").is_none_or(|v| v != "0"))
+fn wanted() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(std::env::var_os("LEONIDA_FPS_LINE").is_none_or(|v| v != "0")))
+}
+
+/// F2 is watched on a thread of its own every 10 ms: a frame lasts 50 ms and more, and a short press would fall
+/// between two frames.
+fn watch_key() {
+    let _ = std::thread::Builder::new().name("frame-rate line key".into()).spawn(|| {
+        let mut was = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut process = 0;
+            // SAFETY: plain queries; room for the answer.
+            unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+            // SAFETY: a plain query.
+            let down = process == std::process::id() && unsafe { GetAsyncKeyState(i32::from(VK_F2)) } < 0;
+            if down && !was {
+                wanted().fetch_xor(true, Ordering::Relaxed);
+            }
+            was = down;
+        }
+    });
 }
 
 /// The line: the frames rendered a second and, while frame generation shows more, those shown.
 fn fps_line() -> Option<String> {
-    if !wanted() {
+    if !wanted().load(Ordering::Relaxed) {
         return None;
     }
     // The stats panel has that corner (diagnostics builds, F3), and so has the trainer menu.
@@ -155,6 +179,7 @@ pub(super) struct FpsLine {
 
 impl FpsLine {
     pub(super) fn new() -> FpsLine {
+        watch_key();
         FpsLine { painted: None, buffers: None, failed: false }
     }
 

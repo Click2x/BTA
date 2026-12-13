@@ -78,7 +78,8 @@ Hookshot's release builds do; `-NoPrecompile` skips it.
 >   from NVIDIA's own GitHub; they are not part of this repository. Without
 >   them there is no DLSS and no frame generation, and the picture is only
 >   stretched to the screen.
-> - Settings come from the launcher or the script's switches. F3 shows the numbers panel.
+> - Settings come from the launcher or the script's switches. F2 hides or shows the FPS counter, F3 the numbers
+>   panel.
 >
 > The steps are under [How to run it](#how-to-run-it).
 

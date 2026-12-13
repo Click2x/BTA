@@ -6,7 +6,7 @@
 # nvidia-sdk\. Without them the game runs with its picture stretched to the screen instead.
 # The layer is built here if it is not built yet, and built again with DLSS once those files are there.
 # Settings come from the launcher or the switches below (and -More); there is no settings menu in the game.
-# In the game: F3 = the numbers panel.
+# In the game: F2 = hide or show the frame-rate line, F3 = the numbers panel.
 # -NoSmoothMotion  run target\<build>\leonida.exe itself. By default a copy named leonida_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -NoDlss          no DLSS: the picture is stretched (fast, softer)
@@ -491,6 +491,14 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
 }
 
 $smooth = -not $NoSmoothMotion
+# What the removed F1 menu saved in earlier builds is not read any more; it is set aside, so that nothing saved then
+# can come back over this start's settings.
+$oldMenu = Join-Path $root 'leonida-settings.txt'
+if (-not $DryRun -and (Test-Path $oldMenu)) {
+    $aside = "$oldMenu.aside-$(Get-Date -Format yyyyMMdd-HHmmss)"
+    Move-Item $oldMenu $aside
+    Write-Host "Settings saved by the old in-game menu are no longer used: set aside as $aside"
+}
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

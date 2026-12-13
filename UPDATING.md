@@ -87,7 +87,7 @@ This is a big one: the game now plays on Leonida's Direct3D 12 runtime instead o
 5. The first start builds the runtime and translates the game's shaders (about 10 minutes). After that, a start takes a minute
    or two, and **Play** rebuilds the runtime by itself after future updates.
 
-Settings are in the launcher (the in-game F1 menu is gone). In the game: **F3** = the numbers panel. Your old Vulkan build and its files are left as they are.
+Settings are in the launcher (the in-game F1 menu is gone). Settings you saved there are no longer used. In the game: **F2** = hide or show the FPS counter, **F3** = the numbers panel. Your old Vulkan build and its files are left as they are.
 
 ## Updating to the 28 Nov build
 
