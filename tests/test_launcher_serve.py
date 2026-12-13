@@ -272,21 +272,10 @@ class StartTests(unittest.TestCase):
     def test_a_preview_touches_nothing(self):
         launcher = self.launcher(can_run=False)
         before = {str(p): p.stat().st_mtime_ns for p in Path(self.tmp.name).rglob("*")}
-        for message in (launcher.play("new"), launcher.save_action("backup-all", None), launcher.tool("f1_aside"),
+        for message in (launcher.play("new"), launcher.save_action("backup-all", None),
                         launcher.open_folder("saves")):
             self.assertTrue(message)
         self.assertEqual({str(p): p.stat().st_mtime_ns for p in Path(self.tmp.name).rglob("*")}, before)
-
-    def test_f1_choices_are_set_aside_not_deleted(self):
-        path = Path(serve.core.f1_file(self.tmp.name))
-        path.parent.mkdir()
-        path.write_text("LEONIDA_FRAME_GEN=4\n", encoding="utf-8")
-        launcher = self.launcher()
-        self.assertEqual(launcher.state()["f1"], ["frame generation"])
-        launcher.tool("f1_aside")
-        self.assertEqual(launcher.state()["f1"], [])
-        kept = list(path.parent.glob("leonida-settings.txt.aside-*"))
-        self.assertEqual([k.read_text(encoding="utf-8") for k in kept], ["LEONIDA_FRAME_GEN=4\n"])
 
 
 if __name__ == "__main__":

@@ -1477,8 +1477,7 @@ mod host {
             if self.swallow_left && !left {
                 self.swallow_left = false;
             }
-            let menus = leonida_menu::is_open()
-                || leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menus = leonida_menu::is_open();
             let Some(window) = window.filter(|_| look_enabled() && !menus) else {
                 self.release();
                 return None;
@@ -1629,10 +1628,6 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
             self.real_keys.clear();
-            // LOCAL (11/26): the F1 settings menu takes the keyboard while shown.
-            if leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-                return Vec::new();
-            }
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1647,7 +1642,7 @@ mod host {
                 self.real_keys.extend(held.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }));
                 down.extend(held);
                 // Leonida: the mouse buttons are the stand-in pad's triggers (right button LT, left button RT);
-                // not while the trainer menu is open (the F1 menu returned above). With mouse look on, only while
+                // not while the trainer menu is open. With mouse look on, only while
                 // the window holds the mouse, and not the click that took it.
                 if !leonida_menu::is_open() && (!look_enabled() || self.captured) {
                     for (vk, host_vk) in [(VK_MOUSE_LEFT, VK_LBUTTON), (VK_MOUSE_RIGHT, VK_RBUTTON)] {

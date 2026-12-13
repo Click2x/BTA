@@ -5,7 +5,7 @@ edit it by hand. No CI job keeps it up to date: run the command again, or `--che
 It says which names exist and what the code's own comments say of them. It is **not** a list of recommended
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first.
 
-654 names; 614 have a sentence of a comment below, the others no comment or only a bare list.
+649 names; 609 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -363,11 +363,6 @@ settings and says nothing of what a switch gains: for that read [findings.md](fi
 | `LEONIDA_MEMORY_DUMP` | see the code |  |  |  | `leonida-gpu/memory.rs` | `LEONIDA_MEMORY_DUMP=&lt;folder&gt;`: when a file `go` appears there, the arenas as the card holds them are copied out and written (`arena-&lt;n&gt;.bin`), with `pages.txt` (title page, arena, offset) and the structures the walking... |
 | `LEONIDA_MEMORY_MAP` | see the code |  | yes | yes | `leonida-gpu/copystat.rs` +1 | `LEONIDA_MEMORY_MAP=0` leaves the walk out. |
 | `LEONIDA_MENU` | see the code |  |  |  | `leonida-gpu/host/trainer.rs` +3 | Whether the menu is on: unless `LEONIDA_MENU=0`. |
-| `LEONIDA_MENU_ARGS` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +1 | ... RESTART" starts play.ps1 again (`LEONIDA_MENU_PLAY`, with `LEONIDA_MENU_ARGS`) and ends this run.... |
-| `LEONIDA_MENU_CONSOLE` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +1 |  |
-| `LEONIDA_MENU_FILE` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +1 | Most settings are read once at start, so a change is saved to the file `LEONIDA_MENU_FILE` names (play.ps1 sets it to the play folder's settings.txt and applies it at every start) and takes effect at the next start; "SAV... |
-| `LEONIDA_MENU_PLAY` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +1 | ... the next start; "SAVE AND RESTART" starts play.ps1 again (`LEONIDA_MENU_PLAY`, with `LEONIDA_MENU_ARGS`) and ends this run.... |
-| `LEONIDA_MENU_SMOOTH_MOTION` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +1 |  |
 | `LEONIDA_MERGE_CARD_COPIES` | on, `0` turns it off | yes |  | yes | `leonida-gpu/shadow.rs` | `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of copy is settled instead of merged under the flights' writes. |
 | `LEONIDA_MERGE_PC_COPIES` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of copy is settled instead of merged under the flights' writes. |
 | `LEONIDA_MESH_OUTPUT_STRICT` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Experiment (`LEONIDA_MESH_OUTPUT_STRICT=1`): they are refused. |

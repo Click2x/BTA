@@ -41,7 +41,7 @@ use windows::core::Interface;
 use crate::streamline as sl;
 
 /// Frames to generate per rendered frame (1 = 2x .. 5 = 6x), 0: off, as `LEONIDA_FRAME_GEN`
-/// says now (the F1 menu changes it while running).
+/// says now.
 fn wanted_now() -> u32 {
     std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.clamp(1, 6) - 1)
 }

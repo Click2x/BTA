@@ -139,7 +139,7 @@ class CommandTests(unittest.TestCase):
 
     def test_state_follows_the_scripts_messages(self):
         state = "Starting"
-        for line, want in (("Series S, 720p. F1 in the game: settings.\n", "Starting"),
+        for line, want in (("Series S, stretched (no DLSS).\n", "Starting"),
                            ("Precompiling shaders (minutes) ...\n", "Preparing shaders"),
                            ("  1000 shaders\n", "Preparing shaders"),
                            ("log: x.log\n", "Running")):
@@ -195,20 +195,6 @@ class PresetTests(unittest.TestCase):
         self.assertIsInstance(launcher.graphics_cards(), list)
         if launcher.WINDOWS:
             self.assertGreater(launcher.memory_gb(), 1)
-
-
-class F1Tests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-
-    def test_f1_choices(self):
-        self.assertEqual(launcher.f1_choices(self.tmp.name), [])
-        path = Path(launcher.f1_file(self.tmp.name))
-        path.parent.mkdir()
-        path.write_text("# Saved by the F1 menu = here\nLEONIDA_UPSCALE=\nLEONIDA_FPS_CAP=0\nLEONIDA_FRAME_GEN=2\n"
-                        "LEONIDA_FSR_FRAMEGEN=0\n", encoding="utf-8")
-        self.assertEqual(launcher.f1_choices(self.tmp.name), ["upscaling", "frame generation"])
 
 
 class StartTests(unittest.TestCase):

@@ -40,8 +40,7 @@ lists are functions of `tools/leonida_launcher.py`. `Launcher.bat --window` open
 - No preset uses a `-Dlss` mode: on Series X the world is not lit with one.
 - **The title's own detail settings are left alone.** Grass, draw distance and surface detail in its settings file changed neither
   the picture nor the speed in our tests (9 Dec 2026), so no preset touches them.
-- **The in-game F1 menu wins**: what it saved (`d3d12\leonida-settings.txt`) is laid over the launcher's options. The
-  page says when it holds something a preset decides, and can set that file aside (renamed, not deleted).
+- **There is no settings menu in the game**: what this page shows is what the game starts with.
 - **The suggestion** is a rule of thumb, not a measurement: Medium from 10 GB on the card and 24 GB of RAM, Low below. High is
   never suggested: it needs the most memory and works the card hardest.
 - **Credit**: named levels picked by PC are the idea of Leila (dev.tshado.leila v2.0.0, GPL-3.0-or-later).

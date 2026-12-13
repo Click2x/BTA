@@ -529,7 +529,6 @@ function notes(s, checks) {
   if (s.smooth_motion && s.frame_gen >= 0 && !s.ray_tracing) n.push("Smooth Motion is left off while Frame generation is on: set that to Off to use it.");
   if (s.frame_gen > 0 && s.ray_tracing) n.push("Frame generation is left off with ray tracing: the two do not work together yet.");
   if (s.resolution && s.dlss && s.dlss_mode) n.push("Render height is not used with a DLSS mode.");
-  if (S.f1.length) n.push("Saved in the game's F1 menu, and counted before this page: " + S.f1.join(", ") + ".");
   const dlss = checks.find(c => c.id === "dlss");
   if (dlss && dlss.state !== "ok" && s.dlss && (s.dlss_mode || s.frame_gen > 0 || consoleOf(s) === "s")) n.push("NVIDIA's DLSS files are missing: Tools fetches them.");
   return n;
@@ -551,7 +550,7 @@ const SAMPLE = {
     { id: "dlss", state: "todo", title: "NVIDIA's DLSS files", detail: "About 70 MB from NVIDIA's GitHub", tool: "get_dlss", go: "#tools", action: "Fetch" },
   ],
   pc: { cards: [], ram_gb: 32, kind: "rtx", suggest: { id: "high", why: "a sample PC, 16 GB, and 32 GB of RAM", warn: "" } },
-  f1: [], found_game: "",
+  found_game: "",
   mods: [ { folder: "first_person", name: "First-person view on foot", enabled: true, swaps: 0 }, { folder: "example_lua", name: "Example Lua mod", enabled: false, swaps: 0 } ],
   mod_errors: [], mods_dir: "mods",
   saves: { root: "", library: "", backups: [], containers: [
@@ -685,8 +684,6 @@ function renderPresets() {
     h("b", null, on ? "What " + on.name + " does" : "Your own mix"),
     on ? h("ul", null, on.changes.map(c => h("li", null, c))) : p("Every option by itself is in Settings."),
     sug.warn ? p(sug.warn) : null,
-    S.f1.length ? [p("You saved choices in the game's F1 menu (" + S.f1.join(", ") + "). They count before the preset."),
-      h("button", { class: "btn", type: "button", id: "f1-aside", disabled: S.job.running, onclick: () => act("tool", { name: "f1_aside" }) }, "Set the F1 choices aside")] : null,
     linux ? p("On Linux only the console profile of a preset is used.") : null,
     h("p", { class: "quietnote" }, "On the author's RTX 3090, standing still: Low 52, Medium 48 and High 43 frames a second shown (short runs, with 2x frame generation). Change it when the game is closed.")));
 }

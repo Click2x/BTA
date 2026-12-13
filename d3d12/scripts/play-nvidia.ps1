@@ -1,12 +1,12 @@
-# Starts the title on an NVIDIA card: Series S, the game's own 720p picture taken to 1080p by DLSS, the F1
-# settings menu in the game (measured on an RTX 5070: about 15-17 fps before generated frames).
+# Starts the title on an NVIDIA card: Series S, the game's own 720p picture taken to 1080p by DLSS
+# (measured on an RTX 5070: about 15-17 fps before generated frames).
 #   scripts\play-nvidia.ps1 -Exe <path of your own copy's executable>
 # DLSS and DLSS frame generation need a few NVIDIA files (about 70 MB) that this repository does not carry:
 # run Get-NVIDIA-DLSS.cmd in the repository's folder once, and they are fetched from NVIDIA's GitHub into
 # nvidia-sdk\. Without them the game runs with its picture stretched to the screen instead.
 # The layer is built here if it is not built yet, and built again with DLSS once those files are there.
-# In the game: F1 = settings (arrows pick and change, Enter saves; kept in leonida-settings.txt next to this
-# folder), F3 = the numbers panel.
+# Settings come from the launcher or the switches below (and -More); there is no settings menu in the game.
+# In the game: F3 = the numbers panel.
 # -NoSmoothMotion  run target\<build>\leonida.exe itself. By default a copy named leonida_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -NoDlss          no DLSS: the picture is stretched (fast, softer)
@@ -26,7 +26,7 @@
 # -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
 #                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
-#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+#                  (or -FidelityFxDir).
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
@@ -54,7 +54,7 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
-# -DryRun          prints the settings this start would run with (after the F1 menu's saved ones) and stops: nothing
+# -DryRun          prints the settings this start would run with and stops: nothing
 #                  is built or started
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -139,7 +139,7 @@ if ($windowsBuild -lt 22000 -and -not (Test-Path $agility)) {
     if (-not $DryRun) { return }
 }
 # A build nobody noted the making of (cargo by hand) is taken at its word: with DLSS if the files are there.
-# $dlssCan: DLSS can run (its files and a build with it), whoever asks for it: this start, or the F1 menu later.
+# $dlssCan: DLSS can run (its files and a build with it), whoever asks for it.
 $dlssCan = -not $NoDlss -and $DlssDir -and ($hasDlss -or -not (Test-Path $built))
 $dlssOn = $wantDlss -and $dlssCan
 
@@ -280,8 +280,8 @@ $settings = @{
     # A copy at its place in a list into bytes no shader wrote lately is the title's own: what reads it in the same
     # submission does not wait for every flight to land (host.rs, placed_is_titles). '0' in -More: waited for.
     LEONIDA_PLACED_TITLE = '1'
-    # Wait for new shaders rather than skip their draws (each pipeline is waited for at most once). The F1 menu's
-    # SHADER WAIT MS changes it: 0 never waits, things then show up as their shaders are done.
+    # Wait for new shaders rather than skip their draws (each pipeline is waited for at most once).
+    # -More @{LEONIDA_PIPELINE_WAIT_MS='0'}: never waits, things then show up as their shaders are done.
     LEONIDA_PIPELINE_WAIT_MS = '10000'
     # NVIDIA caps the shader-visible view heap at 1,000,000: without more dynamic slots thousands of draws a frame
     # are dropped (descriptor/host.rs dynamic_slots).
@@ -389,7 +389,7 @@ $dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing
 # FSR 3 in its place if its files are here, not nothing. A card not known by its name is taken at the asker's word.
 $dlssFgCannot = -not $StreamlineDir -or ($fgCard -and -not $dlssFgCard -and ($fgCard -notmatch 'RTX' -or $fgCard -match 'RTX\s*(20|30)\d\d'))
 # BTA (12 Dec 2026, owner): AMD's FSR 3 frame generation is no longer offered: its generated frames lagged, and it
-# gave nothing DLSS frame generation does not. -FsrFrameGen and the F1 menu's old setting are taken as off.
+# gave nothing DLSS frame generation does not. -FsrFrameGen is taken as off.
 if ($FsrFrameGen) { Write-Host 'AMD FSR 3 frame generation is no longer offered (its frames lagged behind): left off. DLSS frame generation stays.'; $FsrFrameGen = $false }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it when its Streamline files are
 # here. Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
@@ -490,28 +490,14 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     }
 }
 
-# What the F1 menu saved (leonida-settings.txt, git-ignored), over the settings above. An empty value unsets one.
-$menuFile = Join-Path $root 'leonida-settings.txt'
 $smooth = -not $NoSmoothMotion
-if (Test-Path $menuFile) {
-    foreach ($line in Get-Content $menuFile) {
-        if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { continue }
-        $k = $Matches[1]; $v = $Matches[2].Trim()
-        if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
-        if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
-        # A frame generation switch given for this start wins over the menu's saved choice (13 Dec: a saved 3x undid
-        # a tester's -NoFrameGen).
-        if ($k -eq 'LEONIDA_FRAME_GEN' -and ($NoFrameGen -or $FrameGen)) { continue }
-        if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
-    }
-}
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 if ($settings.LEONIDA_FSR_FRAMEGEN) { $settings.Remove('LEONIDA_FSR_FRAMEGEN') }   # BTA 12 Dec: FSR 3 frame generation retired (above)
 # BTA (12 Dec 2026, a tester's crash): on Series S the title's FidelityFX setup takes only 720 or 1080 rendered lines
 # ("maxRenderSize must be 1280x720 ... or 1920x1080"). DLSS or the stretch in its place at any other height (render
-# scale 0.5 = 540 from -Dlss performance or the F1 menu; 0.6, 0.3333) ends in a division by zero in the title about a
+# scale 0.5 = 540 from -Dlss performance; 0.6, 0.3333) ends in a division by zero in the title about a
 # minute in (0xc0000094 at image+0x28f03e8), with frame generation or without. Such a scale is left out: the title
 # renders its own 720. -More @{LEONIDA_ANY_RENDER_SCALE='1'} keeps it (to test).
 if ($console -ne 'series-x' -and $settings.LEONIDA_RENDER_SCALE -and -not ($settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0') -and $settings.LEONIDA_ANY_RENDER_SCALE -ne '1') {
@@ -549,7 +535,7 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
-# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen), in place of DLSS's: never
 # both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
@@ -574,7 +560,7 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
         # BTA (2026-12-01): with FSR 3 frame generation the title renders 15 frames a second and 30 are shown, evenly
         # paced (its own game step stops at 1/15 s). Measured with PresentMon on the boat ride, RTX 3090, Series S:
         # 29.4 shown a second, 33.1 ms between frames typically, the CPU a quarter less busy than uncapped (35 shown,
-        # less even). A cap set in the F1 menu or -More (LEONIDA_FPS_CAP) stays as set.
+        # less even). A cap set with -More (LEONIDA_FPS_CAP) stays as set.
         # BTA dev (2026-12-03): 20 (live keeps 15 rendered, 30 shown at 2x). Uncapped went uneven within minutes.
         if (-not $settings.ContainsKey('LEONIDA_FPS_CAP')) { $settings.LEONIDA_FPS_CAP = '20' }
     }
@@ -608,20 +594,6 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
 # 35 ms apart, against 7 to 46 uncapped). The owner chose uncapped by default (12 Dec): the cap evened the timing but
 # not the edges of thin things (railings), which flicker in generated frames at this base rate with either upscaler,
 # and are steady with frame generation off. -More @{LEONIDA_FG_FPS_CAP='15'} for the even 30.
-# For the menu: what it shows as the current values, where it saves, and how it starts the game again.
-$settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
-$settings.LEONIDA_MENU_CONSOLE = $console
-$settings.LEONIDA_MENU_FILE = $menuFile
-$settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
-$again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
-    if ($PSBoundParameters[$s]) { $again += "-$s" }
-}
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
-    if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
-}
-if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
-$settings.LEONIDA_MENU_ARGS = $again -join ' '
 
 $scaled = if ($settings.LEONIDA_RENDER_SCALE) { " from render scale $($settings.LEONIDA_RENDER_SCALE)" } else { '' }
 # With the title's own upscaler forced, DLSS and the stretch are never asked: the title upscales by itself.
@@ -638,7 +610,7 @@ if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
-Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
+Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
     return

@@ -27,7 +27,7 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// LOCAL (11/26): `LEONIDA_FPS_CAP`. Unset: the title's own interval (60 frames a second with the
 /// loader's frame-rate patch, `leonida-loader`'s `vipatch.rs`, which is always on; 30 without it);
-/// `0`: none (ticks half a millisecond apart); `n`: n frames a second. The F1 menu
+/// `0`: none (ticks half a millisecond apart); `n`: n frames a second. The trainer menu
 /// changes it while running ([`set_cap`]). -1: not read yet; 0: the title's; else microseconds.
 static CAP_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
@@ -64,7 +64,7 @@ fn capped(asked: Duration) -> Duration {
     if us == 0 { asked } else { Duration::from_micros(us as u64) }
 }
 
-/// The cap changed (the F1 menu): the clock goes on from now with the new interval.
+/// The cap changed (the trainer menu): the clock goes on from now with the new interval.
 #[allow(dead_code)]
 pub(crate) fn set_cap(value: &str) {
     CAP_US.store(parse_cap(Some(value).filter(|v| !v.is_empty())), Ordering::Relaxed);

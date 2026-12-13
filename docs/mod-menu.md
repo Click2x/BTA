@@ -8,7 +8,6 @@ It is one of three things that runtime lays over the picture, each on its own ke
 
 | Key | What | Code (`d3d12/crates/leonida-gpu/src/`) | Builds |
 |---|---|---|---|
-| F1 | the settings menu that came with the renderer merged at `00698e1e8`: launcher settings, saved to `leonida-settings.txt` | `host/menu.rs` | diagnostics |
 | F3 | the numbers panel (frame rate, memory) | `host/panel.rs` | diagnostics |
 | F4 | the trainer menu, this document | `host/trainer.rs`, and the crate `d3d12/crates/leonida-menu` | all |
 
@@ -116,10 +115,7 @@ What is wired to something real, as built and unit-tested; none of it has been t
 | Settings, About | the controls | |
 
 The cap, the sharpness, the panel and the recorder are the renderer's own settings, lent to the menu
-(`knobs::Owned`). The first three are in the F1 menu too: the two menus change the same thing, and each shows what
-the other set (the F1 menu reads its live settings again when it opens; the trainer looks twice a second while
-open). The F1 menu saves to `leonida-settings.txt`; what the trainer changes lasts for the run unless the F1 menu
-is opened afterwards and saves it.
+(`knobs::Owned`). What the trainer changes lasts for the run.
 
 Game speed is experimental and not verified in game: the runtime serves the title's `QueryPerformanceCounter`
 import (from `api-ms-win-core-profile-l1-1-0.dll`) and scales it continuously, so the title's time never jumps.

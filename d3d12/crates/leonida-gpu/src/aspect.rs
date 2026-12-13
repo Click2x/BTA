@@ -7,7 +7,7 @@
 //!   primary monitor's). Read by leonida-hle's `lifecycle.rs`, which widens the window the title asks for.
 //! - `LEONIDA_PRESENT_SCALE=fit|stretch`: `fit` keeps the picture's shape in a window of another one, centred,
 //!   with black bars beside it (or above and below); `stretch` fills the window as before. Unset: `fit` with
-//!   `LEONIDA_ASPECT`, else `stretch`. The F1 menu changes it while running.
+//!   `LEONIDA_ASPECT`, else `stretch`.
 //!
 //! With `fit` the swap chain takes the window's shape at the picture's height (or width), the picture is copied
 //! into its middle unscaled and the rest is cleared ([`frame`], used by the presenter in `host.rs`); the window
@@ -120,11 +120,6 @@ pub fn fit() -> bool {
             fit
         }
     }
-}
-
-/// The F1 menu changed `LEONIDA_PRESENT_SCALE` (the variable is set already).
-pub fn changed() {
-    SCALE.store(UNSET, Ordering::Relaxed);
 }
 
 /// Where a picture goes in a frame of a window's shape: the frame's size, and the picture's top left corner in it.

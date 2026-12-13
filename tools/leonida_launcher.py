@@ -360,7 +360,7 @@ def state_for_line(state: str, line: str) -> str:
         return "Preparing shaders"
     if state == "Preparing shaders" and text and not line.startswith(" "):
         return "Running"
-    if text.startswith("Series ") and "F1 in the game" in text:
+    if re.match(r"Series [SX], ", text):
         return "Running" if state != "Starting" else state
     return state
 
@@ -866,27 +866,6 @@ def use_starter(settings: dict, sid: str, folder: str = STARTERS) -> str:
 def checkpoints_dir(settings: dict) -> str:
     """The checkpoint library of bta_saves.py."""
     return os.path.join(data_root(settings), "checkpoints")
-
-
-# What the in-game F1 menu can save that a preset also decides (d3d12/crates/leonida-gpu/src/host/menu.rs).
-F1_CHOICES = {"LEONIDA_MENU_CONSOLE": "console profile", "LEONIDA_UPSCALE": "upscaling", "LEONIDA_RENDER_SCALE": "render height",
-              "LEONIDA_FRAME_GEN": "frame generation", "LEONIDA_FSR_FRAMEGEN": "frame generation",
-              "LEONIDA_BVH_BUILDER": "ray tracing"}
-
-
-def f1_file(repo: str = REPO) -> str:
-    return os.path.join(repo, "d3d12", "leonida-settings.txt")
-
-
-def f1_choices(repo: str = REPO) -> list[str]:
-    """The names of the F1 menu's saved choices that play-nvidia.ps1 lays over the launcher's (an empty value there
-    unsets one, which counts too)."""
-    try:
-        with open(f1_file(repo), encoding="utf-8", errors="replace") as f:
-            keys = [line.split("=", 1)[0].strip() for line in f if "=" in line and not line.startswith("#")]
-    except OSError:
-        return []
-    return list(dict.fromkeys(F1_CHOICES[k] for k in keys if k in F1_CHOICES))
 
 
 def menu_game_dir(path: str | None = None) -> str:

@@ -720,8 +720,6 @@ fn provide() {
                 knobs::RECORD.provide(recording, set_recording);
             }
             knobs::provide_screenshots();
-            // The F1 settings menu takes the keyboard while it is shown.
-            knobs::provide_keyboard_elsewhere(|| crate::SETTINGS_MENU_OPEN.load(Relaxed));
         }
     });
 }

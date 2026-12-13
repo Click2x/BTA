@@ -1,4 +1,4 @@
-# Builds the layer the way scripts\play-nvidia.ps1 expects it (the diag profile with diagnostics: the F1 menu,
+# Builds the layer the way scripts\play-nvidia.ps1 expects it (the diag profile with diagnostics: 
 # the F3 panel and several NVIDIA settings are diagnostics switches).
 #   scripts\build-nvidia.ps1            with DLSS when nvidia-sdk\DLSS is there (Get-NVIDIA-DLSS.cmd fetches it),
 #                                       without it otherwise

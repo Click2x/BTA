@@ -5476,12 +5476,12 @@ pub(crate) mod awake;
 pub(crate) mod buffers_made;
 mod card_steps;
 pub(crate) mod indirects;
-// Leonida: the dot letters of the panel and the F1 settings menu.
+// Leonida: the dot letters of the panel and the frame-rate line.
 mod font;
 #[cfg(feature = "diagnostics")]
 mod panel;
-// Leonida: the F1 settings menu and the frame-rate line, in every build.
-mod menu;
+// Leonida: the frame-rate line, in every build.
+mod fps_line;
 // Leonida: the trainer menu laid over the picture (`leonida-menu`, F4).
 mod trainer;
 mod place;
@@ -12699,7 +12699,7 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
-    menu: menu::Menu,
+    fps_line: fps_line::FpsLine,
     /// Leonida: the trainer menu (`trainer`).
     trainer: trainer::Overlay,
     /// What the Lua mods draw (`leonida-lua`): the same overlay, with a place of its own.
@@ -13515,9 +13515,9 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, shown, format);
-            p.menu.draw(self, copy, &back, shown, format);
+            p.fps_line.draw(self, copy, &back, shown, format);
             // Leonida: what the Lua mods draw, then the trainer menu, where the
-            // panel and the F1 menu are put (so frame generation sees all alike).
+            // panel and the frame-rate line are put (so frame generation sees all alike).
             if trainer_work & leonida_menu::LUA_DRAW != 0 {
                 p.lua.draw_lua(self, copy, &back, shown, format);
             }
@@ -13624,7 +13624,6 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
-            p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -13699,7 +13698,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
-                menu: menu::Menu::new(),
+                fps_line: fps_line::FpsLine::new(),
                 trainer: trainer::Overlay::new(height),
                 lua: trainer::Overlay::idle(),
                 tearing,

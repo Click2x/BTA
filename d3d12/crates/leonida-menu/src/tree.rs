@@ -368,7 +368,7 @@ pub fn pages() -> Vec<Page> {
             Item::new(
                 "misc.fps_cap",
                 "Frame-rate cap",
-                "Frames a second at most (LEONIDA_FPS_CAP; the F1 menu's FRAME RATE CAP is the same setting). Game: the title's own pace. None: as fast as it renders.",
+                "Frames a second at most (LEONIDA_FPS_CAP). Game: the title's own pace. None: as fast as it renders.",
                 Kind::Choice(&CAPS),
             ),
             toggle("misc.hide_hud", "Hide HUD", "No HUD or radar."),
@@ -398,7 +398,7 @@ pub fn pages() -> Vec<Page> {
             Item::new(
                 "display.sharpen",
                 "Sharpen strength",
-                "DLSS's sharpening of the game's picture, 0 to 1 (LEONIDA_DLSS_SHARPNESS; the F1 menu's DLSS SHARPNESS is the same setting).",
+                "DLSS's sharpening of the game's picture, 0 to 1 (LEONIDA_DLSS_SHARPNESS).",
                 Kind::Number {
                     min: 0.0,
                     max: 1.0,

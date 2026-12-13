@@ -417,7 +417,6 @@ class Launcher:
             "sample": False, "can_run": self.can_run, "platform": "windows" if core.WINDOWS else "linux",
             "version": self.version, "package": self.package, "settings": settings, "checks": self.checks(settings),
             "command": command, "presets": core.PRESETS, "pc": self.pc(settings),
-            "f1": core.f1_choices(self.repo),
             "found_game": core.menu_game_dir() if self.settings_path is None and not settings["game_dir"].strip() else "",
             "mods": [{"folder": m["folder"], "name": m["name"], "enabled": m["enabled"], "swaps": m["swaps"]}
                      for m in mods],
@@ -563,30 +562,11 @@ class Launcher:
                 if not core.WINDOWS:
                     raise ValueError("The dry run is a switch of the Windows start script.")
                 command = core.play_command(settings, repo=self.repo) + ["-DryRun"]
-            elif name == "f1_aside":
-                return self.f1_aside()
             else:
                 command = core.tool_command(name, repo=self.repo)
         except ValueError as err:
             return str(err)
         return self.start(name, command)
-
-    def f1_aside(self) -> str:
-        """Renames the F1 menu's saved choices out of the way, so the launcher's count; nothing is deleted."""
-        path = core.f1_file(self.repo)
-        if not core.f1_choices(self.repo):
-            return "The F1 menu has no saved choices."
-        if not self.can_run:
-            return "Preview: nothing was changed."
-        if self.running() or core.game_running():
-            return "The game is running: close it first."
-        try:
-            aside = path + time.strftime(".aside-%Y%m%d-%H%M%S")
-            os.replace(path, aside)
-        except OSError as err:
-            return f"Could not set the F1 menu's choices aside: {err}"
-        self.say(f"The F1 menu's saved choices are set aside: {aside}")
-        return "The launcher's choices count again."
 
     # ---- the smaller requests
 

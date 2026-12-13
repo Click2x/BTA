@@ -26,7 +26,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | What it fixes | Setting (default) | Where | Credit |
 | --- | --- | --- | --- |
 | A 540p picture | DLSS, the default of `scripts/play-d3d12.ps1` since the renderer merged at `00698e1e8`: the title renders its own 1280x720 on Series S and DLSS takes it to 1920x1080 in place of the title's upscaler (`d3d12/Get-NVIDIA-DLSS.cmd` fetches NVIDIA's files once). Before that: `-Resolution native`, the title's own upscaler at 1:1 | `scripts/play-nvidia.ps1`, `crates/leonida-gpu/src/dlss.rs` | DLSS: avatarmanz/VIctory-7900XTX pull request 203 through trustno1-coder/VIctory-NVIDIA `6395727` |
-| A soft world | `LEONIDA_DLSS_SHARPNESS` (F1 menu, live). `LEONIDA_SHARPEN`, Leonida's own sharpening of the game plane, lived in the compose pass the merged renderer replaced and is gone with it | `crates/leonida-gpu/src/dlss.rs` | trustno1-coder/VIctory-NVIDIA `6395727` |
+| A soft world | `LEONIDA_DLSS_SHARPNESS` (`-More`). `LEONIDA_SHARPEN`, Leonida's own sharpening of the game plane, lived in the compose pass the merged renderer replaced and is gone with it | `crates/leonida-gpu/src/dlss.rs` | trustno1-coder/VIctory-NVIDIA `6395727` |
 | Black skin, faces and clothes | `LEONIDA_PAGE_WRITES` (bits 1, 2 and 8): textures picked by index that were uploaded before DirectStorage or a plain read filled them are uploaded again | `crates/leonida-gpu/src/watch.rs` | fxceless/victory-fork `e4245f3` |
 | Skin that turns black later and stays so | `LEONIDA_HEAP_RECHECK_EVERY` (300 frames; 0 off): uploaded textures picked by index are looked at again on a slow beat after the first five looks | `crates/leonida-gpu/src/draw.rs` | fxceless/victory-fork, after RyanCase94 `920423a9` |
 | Black pixels where a NaN or infinity was scrubbed | `v_mac_legacy_f32` / `v_mad_legacy_f32` fused with flushed sources, as RDNA 2 runs them: a subnormal factor is a zero, so subnormal times infinity is no longer infinity (test `mad_legacy_takes_a_subnormal_factor_as_a_zero`) | `crates/leonida-shader/src/emit/lower.rs` | fxceless/victory-fork `f6a09d3` |
@@ -50,9 +50,9 @@ measurements and what is still wrong in the picture are in the [top-level README
 | Draws of programs kept unpacked in their container dropped (three of the title's text programs) | Always: a container's raw FSSM record (XDAT kind 0x0c) is read beside the zlib-packed one (0x0d); before, such a container had no program and its draws were dropped | `crates/leonida-shader/src/native.rs` | fuzeofficial (Marvisak/VIctory#3116 ef15cada), through Androtim/MiniVI 96e788c7 and trustno1-coder/VIctory-NVIDIA 87d73cb2 |
 | Rain particles never updated on NVIDIA (the pipeline of `weatherParticle:CS_BeginUpdate` refused) | Always: an atomic subtract on group-shared memory (`ds_sub_u32`, or an add of `0 - x`) is a compare-exchange loop, as NVIDIA's compiler stopped at an assertion on it (driver 621.40, "not enough memory resources"); the same old value back and the same dword after (tests `lds_subtracts_return_the_old_value_and_subtract`, `lds_subtracts_are_atomic_across_waves`, on the card and on WARP) | `crates/leonida-shader/src/emit/lower.rs`, `emit/paired.rs` | voidopcode/vilocity 5c8149f |
 | A black disc where the sun is, toward water | Always, with `LEONIDA_NAN_SCRUB=1` (the launcher sets it): the floats an image store writes keep an infinity, as on the console, and only NaN becomes 0 there (`LEONIDA_NAN_SCRUB_STORE_INF=0`: held at 65504 with its sign, as before). The water's plain transmission volumetrics (6871d6e4b3ac9a10, a10179ab7eda0dc3) store an infinity for "no surface along this ray"; held at 65504 it was a surface 65 km off, and toward the sun the light crossed that much volume and none was left. The colours a pixel program writes are held as before (test `the_nan_scrub_keeps_the_integer_bits_an_image_store_writes`) | `crates/leonida-shader/src/emit/lower.rs` | voidopcode/vilocity 767369a |
-| No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
+| No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F3 panel), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
-| No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, retired 12 Dec 2026) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
 
 
 ## Shaders and pipelines are made before the title starts
@@ -78,8 +78,7 @@ Hookshot's release builds do; `-NoPrecompile` skips it.
 >   from NVIDIA's own GitHub; they are not part of this repository. Without
 >   them there is no DLSS and no frame generation, and the picture is only
 >   stretched to the screen.
-> - **F1 in the game brings up the settings menu** (arrow keys pick and
->   change, Enter does it). F3 shows the numbers panel.
+> - Settings come from the launcher or the script's switches. F3 shows the numbers panel.
 >
 > The steps are under [How to run it](#how-to-run-it).
 
@@ -283,26 +282,25 @@ or publisher.
 
 Written without a run of the game (the card was busy): the places changed in the title are checked against the
 1.0.2.1 executable by a unit test, the rest by unit tests and the launcher's `-DryRun`. Nothing changes unless one
-of the parameters below, or its line in the F1 menu, is used.
+of the parameters below is used.
 
 - **Why DLSS was Series S only.** DLSS (and the stretch) stand in for one call, the title's FidelityFX upscale
   (`ffxDispatch`), and the title only upscales through FidelityFX when its device type is a Series S. On Series X
   its own temporal upscaler runs instead, as passes of its own that hand nothing over. Frame generation was tied
   to the same call: its depth and motion vectors are the ones that upscale is given.
-- **DLSS on Series X**: `-Dlss quality|balanced|performance|ultra` (UPSCALER and RENDER SCALE in the F1 menu).
+- **DLSS on Series X**: `-Dlss quality|balanced|performance|ultra`.
   The loader makes the title upscale through FidelityFX there too (`LEONIDA_FSR_UPSCALER=1`), at the mode's
   render scale (2/3, 0.6, 1/2 or 1/3 of the 2160 lines: 1440, 1296, 1080 or 720), and DLSS makes the 3840x2160
   output. DLSS's own mode follows those sizes.
-- **Frame generation on Series X**: `-FrameGen 2` (FRAME GEN in the menu). It needs the DLSS upscale there, so the
+- **Frame generation on Series X**: `-FrameGen 2`. It needs the DLSS upscale there, so the
   launcher turns DLSS on with it (quality unless a mode is given) and says so. The log says `frame generation: the
   first upscale's numbers` once its inputs arrive, and after 600 presents without any says that too.
-- **A window of another shape**: `-Aspect 21:9|32:9|W:H|auto` with `-PresentScale fit|stretch` (WINDOW SHAPE and
-  PICTURE IN ANOTHER SHAPE in the menu). The game still draws 16:9: `fit` shows it centred with black bars,
+- **A window of another shape**: `-Aspect 21:9|32:9|W:H|auto` with `-PresentScale fit|stretch`. The game still draws 16:9: `fit` shows it centred with black bars,
   `stretch` fills the window. What a real ultrawide picture needs, and the experimental `LEONIDA_OUTPUT`, are in
   [docs/ultrawide.md](../docs/ultrawide.md).
-- `-DryRun` prints the settings a start would run with, after the menu's saved ones, and stops.
+- `-DryRun` prints the settings a start would run with, and stops.
 
-## New on 2026-11-26: another renderer, DLSS, a settings menu
+## New on 2026-11-26: another renderer, DLSS
 
 The default of `scripts\play-nvidia.ps1` changed. What is below this section
 was written on 2026-11-25 for the settings before it, which `-Resolution`
@@ -314,12 +312,8 @@ still reaches.
   [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)):
   the game renders its own 720p and DLSS takes it to 1080p, in place of the
   render scale and the title's upscaler. Series S only.
-- **F1 in the game opens a settings menu** (arrows pick and change, Enter
-  does it): upscaler, DLSS model and sharpness, frame generation, frame rate
-  cap, ray tracing, Smooth Motion, console profile, graphics card, and the
-  speed switches. Lines marked LIVE change at once; the others are saved to
-  `leonida-settings.txt` and apply at the next start, which "SAVE AND RESTART
-  NOW" does for you. F3 shows the numbers panel.
+- The in-game F1 settings menu that came with it was removed on 13 Dec 2026: settings come from the launcher or
+  the script's switches. F3 shows the numbers panel.
 - **DLSS frame generation** (NVIDIA Streamline), 2x to 6x, from the menu. The
   amount changes while playing. Frames are only generated while the game's
   window has the focus.

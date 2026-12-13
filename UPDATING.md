@@ -56,7 +56,7 @@ What is new:
 What's new:
 - **Update is now right under Play**, and says whether your build is current as soon as the menu opens.
 - **15 rendered, 30 shown.** With FSR 3 frame generation the game renders 15 frames a second and 30 are shown, evenly
-  paced. To choose another cap: F1 → FRAME RATE CAP, or `-More @{LEONIDA_FPS_CAP='60'}`.
+  paced. To choose another cap: `-More @{LEONIDA_FPS_CAP='60'}`.
 - **The cinematic bars no longer flicker** in cutscenes with frame generation.
 - **The F4 trainer menu is off in this build.** `-More @{LEONIDA_MENU='1'}` brings it back.
 - **Quieter runs:** the runtime only writes warnings and errors unless you ask for its full log (`-Log`).
@@ -87,7 +87,7 @@ This is a big one: the game now plays on Leonida's Direct3D 12 runtime instead o
 5. The first start builds the runtime and translates the game's shaders (about 10 minutes). After that, a start takes a minute
    or two, and **Play** rebuilds the runtime by itself after future updates.
 
-In the game: **F1** = settings, **F3** = the numbers panel. Your old Vulkan build and its files are left as they are.
+Settings are in the launcher (the in-game F1 menu is gone). In the game: **F3** = the numbers panel. Your old Vulkan build and its files are left as they are.
 
 ## Updating to the 28 Nov build
 
