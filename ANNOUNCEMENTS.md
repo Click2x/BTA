@@ -7,6 +7,15 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 13 Dec 2026: past 30 fps, and still going
+
+- ✅ Driving the boat at the default settings on an RTX 3090, BTA now renders **about 31 frames a second** with no frame generation. "30 rendered" was the next goal on 10 Dec
+- ✅ With 2x frame generation: **about 54 on screen** (measured 12 Dec)
+- ℹ️ One PC. Busy town streets still run slower
+- 🔧 Working on now: more speed
+
+---
+
 ## 13 Dec 2026: fewer stutters in new places
 
 - ✅ **Twice as many shaders ready before you play.** A new install now prepares about 6,500 of the game's pipelines before it starts (was about 3,000, the opening only), so places past the opening don't stutter the first time you see them
