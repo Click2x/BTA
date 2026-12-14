@@ -7,6 +7,15 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 13 Dec 2026: fewer stutters in new places
+
+- ✅ **Twice as many shaders ready before you play.** A new install now prepares about 6,500 of the game's pipelines before it starts (was about 3,000, the opening only), so places past the opening don't stutter the first time you see them
+- ✅ **Everything is prepared before the game shows**, nothing left building beside the game while you play
+- ℹ️ The first start's preparation takes longer: about 9 minutes on our RTX 3090 (was about 6). Later starts take seconds
+- ℹ️ Driving the boat at the default settings: 31.0 fps, the same as before
+
+---
+
 ## 13 Dec 2026: rooms lit by day, cutscenes with their real shadows
 
 - ✅ **Rooms are lit by daylight now.** Indoors by day the game used to look like night (a face measured 40 where real ray tracing gives 94 to 109); now about 91

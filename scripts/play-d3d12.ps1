@@ -72,6 +72,7 @@ param(
     [switch]$RealGpuTime,
     [switch]$Capture,
     [switch]$NoPrecompile,
+    [int]$WarmFirst = -1,   # 0 = every known pipeline is made before the game shows (none beside it)
     [switch]$Log,
     [switch]$DryRun
 )
@@ -125,6 +126,7 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
+if ($WarmFirst -ge 0) { $launch.WarmFirst = $WarmFirst }
 foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }

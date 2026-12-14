@@ -90,7 +90,9 @@ param(
     # the boot through the prologue and the robbery's chase (about 3,100 on 2026-11-29): with 1200, the credits, the
     # yard and the cell were still being made beside the game and their draws were skipped until then (characters
     # appearing late in the yard's pan). Pipelines once made are marked done and skipped at later starts.
-    [int]$WarmFirst = 4000,
+    # BTA (2026-12-13): 0 by default: every pipeline is made before the game shows, nothing beside it (the user's
+    # choice; on the boat drive 31.0 fps against 31.3 with 4000 once all are made).
+    [int]$WarmFirst = 0,
     [int]$WarmJobs = 4
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
