@@ -49,11 +49,15 @@ Same PC, same save (the boat drive, 180 s, driven by hand), Series X, 1080p scre
 start for each. Note: DLSS on the Series X profile still leaves BTA's world unlit, so BTA ran the title's own upscaler at the same
 render size; the picture is not exactly like for like.
 
-| | Boat drive | Smoothness (p99 frame) | Card memory | RAM |
-|---|---|---|---|---|
-| Port A | 20.2 fps | 83 ms | 13.7 GB | 11.5 GB |
-| Port B | **31.0 fps** | 50 ms | 13.0 GB | 12.6 GB |
-| **BTA (dev)** | 26.6 fps | 67 ms, no frame over 100 ms | 20.6 GB | 26.5 GB |
+| | Boat drive | Smoothness (p99 frame) | Card busy | Card time a frame | Card memory | RAM | Card temp / power |
+|---|---|---|---|---|---|---|---|
+| Port A | 20.2 fps | 83 ms | 94% | 47 ms | 13.7 GB | 11.5 GB | 77 C / 343 W |
+| Port B | **31.0 fps** | 50 ms | 97% | 32 ms | 13.0 GB | 12.6 GB | 75 C / 329 W |
+| **BTA (dev)** | 26.6 fps | 67 ms, no frame over 100 ms | 84% | 31 ms | 20.6 GB | 26.5 GB | 69 C / 248 W |
+
+Resource use is as captured on that drive (PresentMon for frames, the card's own counters for busy time, memory, temperature
+and power; RAM and card memory are the peaks). Our card is the least busy of the three and draws about 80-95 W less, because it is
+waiting for the processor side; the other two are limited by the card itself.
 
 We beat one and trail the other by about 4-5 fps. Card work per frame is the same as Port B's (31 vs 32 ms), but our card waits
 about 6 ms a frame for the processor side to feed it, where Port B's card is the limit. We also use about twice the RAM, and in
