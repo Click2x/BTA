@@ -23,6 +23,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(windows)]
 mod ambient;
+mod bars;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]

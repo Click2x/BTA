@@ -259,6 +259,23 @@ $settings = @{
     # holds the open sky everywhere: white specks all over every room. Inside the hero's house, on and off by turns of 3 s
     # while standing (run lv1-live, 2026-11-28): specks everywhere without it, none with it, nothing else changed; on
     # the balcony the same either way (al1-aab1..3).
+    # BTA (2026-12-11): the room's light is remembered for two minutes when its window and lamps leave the view (the hero's
+    # wardrobe went black in four seconds); light seen with the sky is let go at once. LEONIDA_AMBIENT_ROOM='0': without.
+    LEONIDA_AMBIENT_ROOM = '0.8,120'
+    # BTA (2026-12-11): when the sky's light falls fourfold at once (sleep, a cutscene skipping hours) the remembered
+    # room light follows the screen for three seconds: from midday to 22:00 the room kept the day's light for minutes.
+    LEONIDA_AMBIENT_ROOM_SKY = '4'
+    # By day most of a room's light comes in by its windows, which the estimate cannot find: rooms were lit as at night
+    # (a face 41 instead of about 100). Every surface gets at least this share of the sky's light. '0': without.
+    # BTA (2026-12-13): 0.01, not 0.03: at 0.03 the dark cutscenes of the opening were 30.5 against the reference's 11.3
+    # (0.01: 17.6; 0.02: 18.5) and the prison interview was washed out (mean 123 against 96); the daytime close-up keeps
+    # 91 (0.03: 101, rays 94-109) and the gun shop at 17:00 shows no glow (in-run A/B, DAY_01).
+    LEONIDA_AMBIENT_DAY = '0.01'
+    # BTA (2026-12-13): while the picture has a cutscene's black bars (cutscenes, the idle camera) neither the daylight
+    # share nor the remembered room light is put under the title's light: the prison interview then shows the console's
+    # hard sunbeam in a dark room instead of an evenly lit one (in-run A/B; first minute 50 against 79). Out of cutscenes
+    # nothing changes. '0': the floors everywhere, as before.
+    LEONIDA_CUTSCENE_FLOORS = '1'
     LEONIDA_AMBIENT_ALPHA = '4'
     # Leonida: the samplers the tonemap's programs (PS_Composite*) carry in their code filter linearly where they
     # would point-sample. Without it the colour grading came out in bands (a 2000s camera look): the tonemap reads

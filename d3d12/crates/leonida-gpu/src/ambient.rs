@@ -62,6 +62,8 @@ pub(crate) enum Role {
     /// Keeps the reflections of see-through surfaces (`CS_TemporalResolve1_Alpha`): as [`Role::Reflect`], every
     /// missed ray is the sky, which glowed on glasses, badges and plastic in dark rooms. See [`glass_most`].
     Glass,
+    /// Keeps the light of the whole sky in one picture (`CS_SkyRadianceCache_6349d88b`, 512x512). See [`day`].
+    Sky,
 }
 
 /// The program's part in this, by its name in the container.
@@ -79,6 +81,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Alpha)
     } else if has(b"CS_TemporalResolve1_Alpha") {
         Some(Role::Glass)
+    } else if has(b"CS_SkyRadianceCache_6349d88b") {
+        Some(Role::Sky)
     } else {
         None
     }
@@ -101,6 +105,9 @@ pub(crate) const GLASS: (u8, u32) = (1, 152);
 /// particles (a volume of R11G11B10; its direction goes to (1, 16)), as
 /// KyleS98/VIctory-Neo a6e85c6 measured.
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
+
+/// Where `CS_SkyRadianceCache` keeps the sky's light (R11G11B10).
+pub(crate) const SKY: (u8, u32) = (1, 24);
 
 /// Where the fork read the depth of the resolve its prison scene runs
 /// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, `34fb51b8a0312e82`):
@@ -258,6 +265,18 @@ fn most() -> f32 {
     })
 }
 
+/// BTA (2026-12-13): no daylight share and no remembered room light while the picture has a cutscene's black bars
+/// (`crate::bars`). In cutscenes the floors flattened the title's own lighting: the prison interview evenly lit where the
+/// console shows a hard sunbeam in a dark room (a console recording of it; with both floors off it matches). Out of
+/// cutscenes they stay: they keep rooms lit by day. `LEONIDA_CUTSCENE_FLOORS=1`, live with `LEONIDA_AB=<s>,CUTSCENE_FLOORS`.
+fn cutscene_floors_off() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("CUTSCENE_FLOORS") {
+        return on && crate::bars::now();
+    }
+    crate::bars::wanted() && crate::bars::now()
+}
+
 /// Leonida: the brightest a reflection may be, as a multiple of the light
 /// around (`LEONIDA_REFLECT_MOST=<multiple>`; unset or 0: reflections as the
 /// title left them). Also pulls colours far from grey towards it: the
@@ -304,6 +323,82 @@ fn glass_most() -> f32 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("LEONIDA_GLASS_MOST") {
         return if !on { 0.0 } else if set > 0.0 { set } else { 2.0 };
+    }
+    set
+}
+
+/// BTA (2026-12-11): the light remembered of the room (`LEONIDA_AMBIENT_ROOM=<share>[,<seconds>]`; unset or 0: none).
+/// The estimate knows only what is on screen: when the view closed in on a face (the wardrobe in the hero's house), the
+/// window and the lamp left it and the room went black in four seconds. The brightest light around of the last
+/// `seconds` (60) is kept, the street's for two, and no surface gets less than `share` of it, shaded in creases as the rest.
+/// `LEONIDA_AB=<s>,LEONIDA_AMBIENT_ROOM` turns it on (the value asked, or 0.4) and off by turns.
+fn room() -> (f32, f32) {
+    static SET: OnceLock<(f32, f32)> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_ROOM").unwrap_or_default();
+        let mut parts = set.split(',').map(|v| v.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0));
+        let share = parts.next().flatten().unwrap_or(0.0);
+        let seconds = parts.next().flatten().unwrap_or(60.0);
+        if share > 0.0 {
+            tracing::info!(share, seconds, "the room's light is remembered when it leaves the view (LEONIDA_AMBIENT_ROOM)");
+        }
+        (share, seconds)
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        for (switch, share) in [("ROOM_2", 0.2), ("ROOM_4", 0.4), ("ROOM_8", 0.8)] {
+            if crate::ab::pick(switch) == Some(true) {
+                return (share, set.1);
+            }
+        }
+        if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_ROOM") {
+            return (if !on { 0.0 } else if set.0 > 0.0 { set.0 } else { 0.4 }, set.1);
+        }
+    }
+    set
+}
+
+/// BTA (2026-12-11): how far the sky's light must fall at once for the room's remembered light to be let go
+/// (`LEONIDA_AMBIENT_ROOM_SKY=<factor>`; unset or 0: never, the room's light fades over its seconds as before). The
+/// clock jumps when the player sleeps, a cutscene skips hours or our tools set the time: from midday to 22:00 the room
+/// kept the midday light for two minutes (living room 26.8 at 8 s, 18.1 at 150 s). A sunset takes minutes, and the
+/// sky's light is compared with its own mean of the last ten seconds, so only a jump lets go.
+/// `LEONIDA_AB=<s>,LEONIDA_AMBIENT_ROOM_SKY` turns it on (the value asked, or 4) and off by turns.
+fn room_sky() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_ROOM_SKY").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 1.0).unwrap_or(0.0)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_ROOM_SKY") {
+        return if !on { 0.0 } else if set > 0.0 { set } else { 4.0 };
+    }
+    set
+}
+
+/// BTA (2026-12-11): the share of the sky's mean light every surface gets at least (`LEONIDA_AMBIENT_DAY=<share>`; unset
+/// or 0: none), shaded in creases. By day most of a room's light came in by its windows and bounced: with rays the title
+/// measured 9.2 in the hero's house at 16:43 and 0.33 at 23:00, without them 0.33 at both, so rooms were lit as at night by
+/// day. The estimate cannot find it (a window is a few texels, the blinds bounce nothing). Outdoors the title's own light
+/// of the sky is more than this, and at night the sky has next to none.
+/// `LEONIDA_AB=<s>,LEONIDA_AMBIENT_DAY` turns it on (the value asked, or 0.1) and off by turns.
+fn day() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_DAY").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        for (switch, share) in [("DAY_003", 0.003), ("DAY_01", 0.01), ("DAY_03", 0.03), ("DAY_1", 0.1), ("DAY_3", 0.3)] {
+            if crate::ab::pick(switch) == Some(true) {
+                return share;
+            }
+        }
+        if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_DAY") {
+            return if !on { 0.0 } else if set > 0.0 { set } else { 0.1 };
+        }
     }
     set
 }
@@ -391,6 +486,7 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#define ROOM (2 * CELLS + 1)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -449,6 +545,31 @@ void mean() {
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    // BTA: the room's light, remembered: up within half a second, down over `lowest` seconds, so that a view
+    // with little light in it (a face, a dark corner) does not darken the room it is in. Light seen together
+    // with the sky is the street's, not the room's: it is let go in two seconds, until the light on screen has
+    // caught up. The fourth part: the light on screen now, below 0 while what is kept is the street's.
+    float4 room = cells[ROOM];
+    float sky = 0.0;
+    for (uint k = 0; k < CELLS; k++) sky += cells[CELLS + 1 + k].z > 900.0 ? 1.0 : 0.0;
+    float left = a / max(dot(room.rgb, LUMA), 1e-5);
+    bool street = sky > 0.03 * CELLS || (room.a < 0.0 && left < 0.7);
+    float over = left > 1.0 ? 0.5 : street || left < 0.01 ? 2.0 : max(lowest, 0.1);
+    float share = 1.0 - exp(-(dt > 0.0 ? dt : 0.04) / over);
+    // BTA: the sky's light falling by more than `unused` times its mean of the last ten seconds is a jump of the
+    // clock (sleep, a cutscene, a teleport), not a sunset: for three seconds the room's light follows the light on
+    // screen within a quarter of a second, as the screen itself catches up with the new hour a few frames after the
+    // sky (one frame was not enough: the room took the old light again). (`unused` 0: never.) The fourth part
+    // counts the seconds left, the second how many times it happened (for the log).
+    float step = dt > 0.0 ? dt : 0.04;
+    float4 kept = cells[ROOM + 3];
+    float sky_now = dot(cells[ROOM + 2].rgb, LUMA);
+    bool dropped = unused > 0.0 && kept.x > 0.0 && sky_now > 0.0 && sky_now * unused < kept.x;
+    float left_s = dropped ? 3.0 : max(kept.w - step, 0.0);
+    if (sky_now > 0.0) kept.x = dropped || kept.x <= 0.0 ? sky_now : lerp(kept.x, sky_now, 1.0 - exp(-step / 10.0));
+    cells[ROOM + 3] = float4(kept.x, kept.y + (dropped ? 1.0 : 0.0), unused, left_s);
+    if (left_s > 0.0) share = 1.0 - exp(-step / 0.25);
+    cells[ROOM] = float4(room.a != 0.0 ? lerp(room.rgb, now, share) : now, street ? -a : a);
 }
 #endif
 
@@ -536,6 +657,55 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+
+#ifdef SKYLIGHT
+RWTexture2D<float3> whole_sky : register(u0);
+// BTA: the mean of the sky's light over its picture (`day`).
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void skylight(uint3 at : SV_DispatchThreadID) {
+    float3 sum = 0;
+    float lit = 0;
+    for (uint y = 0; y < 16; y++) for (uint x = 0; x < 16; x++) {
+        float3 c = max(whole_sky[uint2((float2(x, y) + 0.5) * float2(width, height) / 16.0)], 0.0);
+        if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) continue;
+        float v = dot(c, LUMA);
+        sum += c / max(1.0, v / 200.0);
+        lit += v > 0.0 ? 1.0 : 0.0;
+    }
+    cells[ROOM + 2] = float4(sum / max(lit, 1.0), lit / 256.0);
+}
+#endif
+
+#ifdef SKY
+RWTexture2D<uint> title : register(u0);
+// BTA: how bright the title's own answer is: without rays every probe sees the open sky, indoors too. The lower
+// quartile, the middle, the upper quartile and the mean of 64x36 texels (by 64 steps of half a stop).
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sky(uint3 at : SV_DispatchThreadID) {
+    uint bins[64];
+    uint b;
+    for (b = 0; b < 64; b++) bins[b] = 0;
+    float sum = 0;
+    for (uint y = 0; y < CY; y++) for (uint x = 0; x < CX; x++) {
+        float3 c = unpack(title[uint2((float2(x, y) + 0.5) * float2(width, height) / float2(CX, CY))]);
+        float v = dot(c, LUMA);
+        sum += v;
+        bins[uint(clamp(2.0 * log2(max(v, 1e-9)) + 40.0, 0.0, 63.0))]++;
+    }
+    float3 found = 0;
+    uint seen_so_far = 0;
+    for (b = 0; b < 64; b++) {
+        seen_so_far += bins[b];
+        float v = exp2((float(b) + 0.5 - 40.0) * 0.5);
+        if (found.x == 0.0 && seen_so_far * 4 >= CELLS) found.x = v;
+        if (found.y == 0.0 && seen_so_far * 2 >= CELLS) found.y = v;
+        if (found.z == 0.0 && seen_so_far * 4 >= CELLS * 3) found.z = v;
+    }
+    cells[ROOM + 1] = float4(found, sum / CELLS);
+}
+#endif
 
 #ifdef REFLECT
 RWTexture2D<uint> kept : register(u0);
@@ -638,6 +808,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     // At least the floor (`LEONIDA_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
+    // BTA: nor less than a share (`unused`) of the light remembered of the room (`LEONIDA_AMBIENT_ROOM`).
+    if (unused > 0.0) found = max(found, cells[ROOM].rgb * unused * open);
+    // BTA: nor less than a share (`air`, unused here) of the sky's light, most of its blue left outside (`day`).
+    if (air > 0.0) {
+        float3 sky = cells[ROOM + 2].rgb;
+        found = max(found, lerp(dot(sky, LUMA).xxx, sky, 0.3) * air * open);
+    }
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     // Ported from cocainebunnylaboratories/cblvictoryvi 1bf62e1 (after Belobug/VIctory-Belobug-AMD 81ebb7bd, GPL-3.0).
@@ -658,7 +835,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 5) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -673,6 +850,8 @@ struct Pass {
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     glass: ID3D12PipelineState,
+    sky: ID3D12PipelineState,
+    skylight: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -708,6 +887,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("guard_reflect"))?;
     let glass = pipeline("GLASS", s!("guard_glass"))?;
+    let sky = pipeline("SKY", s!("sky"))?;
+    let skylight = pipeline("SKYLIGHT", s!("skylight"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -720,6 +901,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         glass,
+        sky,
+        skylight,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -770,7 +953,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    if !matches!(role, Role::Radiance | Role::Sky) && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
@@ -785,8 +968,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
         return false;
     }
+    if role == Role::Sky && (constant > 0.0 || day() == 0.0) {
+        return false;
+    }
     // The first two of each role (one count for all hid the later roles).
-    static SAID: Mutex<[u8; 6]> = Mutex::new([0; 6]);
+    static SAID: Mutex<[u8; 7]> = Mutex::new([0; 7]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         let n = &mut said[role as usize];
@@ -815,6 +1001,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     if role == Role::Resolve {
         words[15] = floor().to_bits();
+        let bare = cutscene_floors_off();
+        words[11] = if bare { 0.0 } else { room().0 }.to_bits();
+        words[10] = if bare { 0.0 } else { day() }.to_bits();
+    } else if role == Role::Radiance {
+        words[15] = room().1.to_bits();
+        words[11] = room_sky().to_bits();
     }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -841,14 +1033,39 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                #[cfg(feature = "diagnostics")]
+                say_levels(l, &pass.cells);
+                #[cfg(feature = "diagnostics")]
+                say_rows(l, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air | Role::Alpha => {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Glass => run(&pass.glass, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Sky => run(&pass.skylight, 1, 1, 1),
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
+                #[cfg(feature = "diagnostics")]
+                if crate::asked!("LEONIDA_AMBIENT_SAY") {
+                    // The other root signature's layout begins the same way, so its arguments are set again after.
+                    l.SetComputeRootSignature(&pass.root);
+                    l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(1, views.image);
+                    l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+                    l.SetPipelineState(&pass.sky);
+                    l.Dispatch(1, 1, 1);
+                    uav_barrier(l);
+                    l.SetComputeRootSignature(if views.depth.is_some() { &pass.resolve_root } else { &pass.root });
+                    l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(1, views.image);
+                    l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+                    if let Some(depth) = views.depth {
+                        l.SetComputeRootDescriptorTable(4, depth);
+                    }
+                }
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
@@ -858,6 +1075,114 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     true
+}
+
+/// BTA (2026-12-11): the light on screen, its slow mean and the light remembered of the room, in the log once a second
+/// (`LEONIDA_AMBIENT_SAY=1`), as the card had them some frames before.
+#[cfg(feature = "diagnostics")]
+fn say_levels(l: &ID3D12GraphicsCommandList, cells: &ID3D12Resource) {
+    static TO: OnceLock<Option<(ID3D12Resource, usize)>> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !crate::asked!("LEONIDA_AMBIENT_SAY") {
+        return;
+    }
+    let Some((to, at)) = TO.get_or_init(|| {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 80,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a plain readback buffer, mapped for good.
+        unsafe {
+            host()?.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made).ok()?;
+            made.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
+        Some((made?, at as usize))
+    }) else {
+        return;
+    };
+    // SAFETY: an open list; both buffers live as long as the process; 80 mapped bytes.
+    unsafe {
+        l.ResourceBarrier(&[crate::host::transition(cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        l.CopyBufferRegion(to, 0, cells, CELLS * 16, 16);
+        l.CopyBufferRegion(to, 16, cells, (2 * CELLS + 1) * 16, 64);
+        l.ResourceBarrier(&[crate::host::transition(cells, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        let now = crate::host::now_ms();
+        if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 1000 {
+            LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+            let v = std::ptr::read_volatile(*at as *const [f32; 20]);
+            let luma = |c: &[f32]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            tracing::info!("light around: on screen {:.4}, slow mean {:.4}, {} {:.4} ({:.3} {:.3} {:.3}); the title's own {:.4} {:.4} {:.4} mean {:.4}; sky {:.4} ({:.3} {:.3} {:.3}) lit {:.2}; sky kept {:.4} let go {}", v[7].abs(), luma(&v[..3]), if v[7] < 0.0 { "street" } else { "room" }, luma(&v[4..7]), v[4], v[5], v[6], v[8], v[9], v[10], v[11], luma(&v[12..15]), v[12], v[13], v[14], v[15], v[16], v[17]);
+        }
+    }
+}
+
+/// BTA (2026-12-13, measuring): the light of each of the 36 rows of cells and the depth they were seen at, once a
+/// second (`LEONIDA_AMBIENT_ROWS=1`): whether a cutscene's black bars reach the scene the stand-in reads.
+#[cfg(feature = "diagnostics")]
+fn say_rows(l: &ID3D12GraphicsCommandList, cells: &ID3D12Resource) {
+    static TO: OnceLock<Option<(ID3D12Resource, usize)>> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !crate::asked!("LEONIDA_AMBIENT_ROWS") {
+        return;
+    }
+    let bytes = (2 * CELLS + 1) * 16;
+    let Some((to, at)) = TO.get_or_init(|| {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a plain readback buffer, mapped for good.
+        unsafe {
+            host()?.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made).ok()?;
+            made.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
+        Some((made?, at as usize))
+    }) else {
+        return;
+    };
+    // SAFETY: an open list; both buffers live as long as the process; `bytes` mapped bytes.
+    unsafe {
+        l.ResourceBarrier(&[crate::host::transition(cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        l.CopyBufferRegion(to, 0, cells, 0, bytes);
+        l.ResourceBarrier(&[crate::host::transition(cells, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        let now = crate::host::now_ms();
+        if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 1000 {
+            LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+            let v = std::slice::from_raw_parts(*at as *const [f32; 4], (2 * CELLS + 1) as usize);
+            let (cx, cy) = (64usize, 36usize);
+            let mut light = String::new();
+            let mut far = String::new();
+            for y in 0..cy {
+                let (mut sum, mut z) = (0.0f32, 0.0f32);
+                for x in 0..cx {
+                    let c = v[y * cx + x];
+                    sum += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                    z += v[(cx * cy + 1) + y * cx + x][2];
+                }
+                light += &format!(" {:.3}", sum / cx as f32);
+                far += &format!(" {:.0}", z / cx as f32);
+            }
+            tracing::info!("cell rows: light{light}; depth{far}");
+        }
+    }
 }
 
 #[cfg(test)]

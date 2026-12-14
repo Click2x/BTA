@@ -5153,7 +5153,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, ALPHA, DEPTH, GLASS, LIGHT, RADIANCE, REFLECTIONS, Role, TRUE_DEPTH, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, GLASS, LIGHT, RADIANCE, REFLECTIONS, Role, SKY, TRUE_DEPTH, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -5196,6 +5196,7 @@ impl State {
             Role::Reflect => REFLECTIONS,
             Role::Alpha => ALPHA,
             Role::Glass => GLASS,
+            Role::Sky => SKY,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
@@ -5255,7 +5256,7 @@ impl State {
                 }
                 Some(depth)
             }
-            Role::Radiance | Role::Air | Role::Reflect | Role::Alpha | Role::Glass => None,
+            Role::Radiance | Role::Air | Role::Reflect | Role::Alpha | Role::Glass | Role::Sky => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflect | Role::Glass) { 42 } else { 26 };
@@ -8092,6 +8093,12 @@ fn describe(view: Option<&View>) -> String {
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
         // The first four values, as a colour rectangle's constants are.
+        // BTA: all of the constants of the title's exposure (1392 bytes): which limits and curve it runs with.
+        Some(View::Constant(address, 1392)) if crate::texture::committed(*address as *const u8, 1392) => {
+            // SAFETY: 1392 committed bytes of title memory.
+            let v = unsafe { (*address as *const [f32; 348]).read_unaligned() };
+            format!("Exposure({address:#x}) {v:?}")
+        }
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {

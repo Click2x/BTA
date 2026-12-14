@@ -7,6 +7,16 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 13 Dec 2026: rooms lit by day, cutscenes with their real shadows
+
+- ✅ **Rooms are lit by daylight now.** Indoors by day the game used to look like night (a face measured 40 where real ray tracing gives 94 to 109); now about 91
+- ✅ **Cutscenes keep their mood.** The prison interview shows its hard sunbeam in a dark room, as on the console, and the opening's dark scenes are no longer lifted to grey
+- ✅ A room stays lit when its lamp or window leaves the view, and follows within seconds when the clock jumps to night
+- ℹ️ Gameplay outside cutscenes is unchanged apart from the daylight indoors; no change to speed expected. To go back: `-More @{LEONIDA_CUTSCENE_FLOORS='0'}` (cutscenes) or `LEONIDA_AMBIENT_DAY='0'` (daylight indoors)
+- 🔧 Working on now: real ray tracing as an option, for those who want it
+
+---
+
 ## 13 Dec 2026: much faster on 6 and 8 GB graphics cards
 
 - ✅ **Cards under 20 GB now keep more of the game's memory on the card**, as 24 GB cards already did. On our test PC set up like an **8 GB card**, the Low preset went from **28.0 to 31.6 fps** driving the boat; like a **6 GB card**, 29.5 fps. The picture is unchanged

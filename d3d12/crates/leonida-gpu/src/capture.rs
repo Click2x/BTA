@@ -621,6 +621,11 @@ fn dump_one(
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        // BTA: a single texel of four 32-bit floats (the title's exposure) as numbers: a picture cannot show it.
+        if d.Format.0 == 2 && f.Width == 1 && f.Height == 1 {
+            let v: Vec<f32> = rows[..16].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            tracing::info!(frame, ?resource, ?v, "a single texel");
+        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {

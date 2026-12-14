@@ -13366,6 +13366,8 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // BTA: three rows of the picture for the cutscene bars (`crate::bars`; nothing unless asked for).
+            crate::bars::look(&self.device, list, texture, state);
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
