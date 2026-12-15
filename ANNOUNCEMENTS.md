@@ -7,6 +7,17 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 15 Dec 2026: RAS WATCH update, honest numbers
+
+- 📍 We now test **looking down the street** at the gun shop, the busiest view there, so the counter shows the worst case: about **23.5 fps rendered** (the old 25 was looking at a wall)
+- 🧠 On a PC like ras's, **the game's own processor work** holds the frame; our side is no longer the bottleneck
+- 🧠 Processor tuning, shorter shadows and the low-detail options did not move the number
+- 🚗 **Fewer cars**: about **+1 fps**, but car parks look empty
+- 🚶 **Fewer people**: being measured, first runs about **+1 fps**
+- ℹ️ 30 fps on a 1700X looks out of reach with settings alone. Crowd and traffic cuts would only ever be an option you choose. A real run from a 1700X still tells us the most
+
+---
+
 ## 14 Dec 2026: RAS WATCH, 30 fps on a Ryzen 7 1700X + RTX 3070
 
 - 🎯 New goal: **30 real frames a second** on a PC like tester ras's, a Ryzen 7 1700X with an RTX 3070, at 720p upscaled
