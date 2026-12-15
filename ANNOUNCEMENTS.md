@@ -7,6 +7,16 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 14 Dec 2026: RAS WATCH, 30 fps on a Ryzen 7 1700X + RTX 3070
+
+- 🎯 New goal: **30 real frames a second** on a PC like tester ras's, a Ryzen 7 1700X with an RTX 3070, at 720p upscaled
+- 📍 On a PC like that the **processor holds the game back, not the graphics card**: the card sits idle about 40% of the time
+- 📍 Start: **25 fps rendered** on our stand-in for his PC, standing at the gun shop, no frame generation
+- 🔧 Processor savings first, test by test; the RAS WATCH counter on stream updates after every result. Lower detail settings only if nothing else is left
+- ℹ️ Numbers from a real 1700X are the ones that count, so we'll ask for runs when the counter moves
+
+---
+
 ## 13 Dec 2026: past 30 fps, and still going
 
 - ✅ Driving the boat at the default settings on an RTX 3090, BTA now renders **about 31 frames a second** with no frame generation. "30 rendered" was the next goal on 10 Dec
