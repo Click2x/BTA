@@ -797,6 +797,100 @@ fn card_queue() -> bool {
     crate::toggled!("LEONIDA_CARD_QUEUE")
 }
 
+/// What lies where, to ask which of them overlap a range: by the power of two
+/// their length is below, then by start, so that each class is looked at only
+/// where one of its length could reach the range. (One map by start alone has
+/// to be read from the longest entry's length before the range on: the heap's
+/// window is 174 MB, most buffers are 64 KB.)
+struct ByPlace<V> {
+    classes: Vec<BTreeMap<(usize, usize), (usize, V)>>,
+}
+
+impl<V> ByPlace<V> {
+    const fn new() -> Self {
+        ByPlace { classes: Vec::new() }
+    }
+
+    /// `[start, end)` is `value`'s (`start < end`), known by `name`; one of
+    /// the same place and name is replaced.
+    fn put(&mut self, name: usize, start: usize, end: usize, value: V) {
+        let class = (end - start).ilog2() as usize;
+        while self.classes.len() <= class {
+            self.classes.push(BTreeMap::new());
+        }
+        self.classes[class].insert((start, name), (end, value));
+    }
+
+    /// Those that share a byte with `[from, to)`.
+    fn over(&self, from: usize, to: usize) -> impl Iterator<Item = &V> {
+        self.classes.iter().enumerate().flat_map(move |(class, map)| {
+            // Shorter than twice the class.
+            let first = from.saturating_sub((2usize << class) - 1);
+            map.range((first, 0)..(to.max(first), 0)).filter(move |(_, (end, _))| *end > from).map(|(_, (_, value))| value)
+        })
+    }
+
+    fn keep(&mut self, mut which: impl FnMut(&V) -> bool) {
+        self.classes.iter_mut().for_each(|map| map.retain(|_, (_, value)| which(value)));
+    }
+}
+
+/// [`CARDED`] by the title memory the copies are of, for [`send_copied`].
+static CARDED_AT: Mutex<ByPlace<std::sync::Weak<Shadow>>> = Mutex::new(ByPlace::new());
+
+/// Whether [`send_copied`] looks up the copies that hold the range
+/// (`LEONIDA_CARDED_AT=0`: it goes through every copy in the card's memory, as
+/// before). In a busy street 4,300 copies were made strong and let go again
+/// for each of the title's buffer copies, to find the one or two that overlap:
+/// 4.8 % of the samples of the thread that prepares submissions, some 2 ms a
+/// frame (BTA, 2026-12-10).
+fn carded_at() -> bool {
+    crate::toggled!("LEONIDA_CARDED_AT")
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::ByPlace;
+
+    /// The lookup gives what going through all of them gives, for lengths from
+    /// a byte to far more than the rest, at the edges too, and after some went.
+    #[test]
+    fn a_range_finds_what_overlaps_it() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut places = ByPlace::new();
+        let mut all: Vec<(usize, usize)> = Vec::new();
+        for name in 0..3000 {
+            let start = below(1 << 22);
+            let most = 1usize << below(if name % 100 == 0 { 22 } else { 13 });
+            let end = start + 1 + below(most);
+            places.put(name, start, end, name);
+            all.push((start, end));
+        }
+        let mut gone = vec![false; all.len()];
+        for round in 0..2 {
+            for i in 0..4000 {
+                // Every other one at the edge of an entry.
+                let (start, end) = all[below(all.len())];
+                let from = if i % 2 == 0 { below(1 << 22) } else { [start.saturating_sub(1), start, end - 1, end][below(4)] };
+                let most = below(16);
+                let to = from + 1 + below(1 << most);
+                let mut found: Vec<usize> = places.over(from, to).copied().collect();
+                found.sort_unstable();
+                let want: Vec<usize> = (0..all.len()).filter(|&n| !gone[n] && all[n].0 < to && all[n].1 > from).collect();
+                assert_eq!(found, want, "round {round}, [{from:#x}, {to:#x})");
+            }
+            (0..gone.len()).step_by(3).for_each(|n| gone[n] = true);
+            places.keep(|&n| !gone[n]);
+        }
+    }
+}
+
 /// Notes a new copy in the card's memory. The entries of copies that are
 /// gone are dropped when they may be half of the entries ([`card_dirty`]
 /// drops them too where it goes through all of them).
@@ -807,6 +901,11 @@ fn note_carded(shadow: &Arc<Shadow>) {
     if carded.len() >= 2 * SWEPT.load(Ordering::Relaxed) + 64 {
         carded.retain(|_, weak| weak.strong_count() > 0);
         SWEPT.store(carded.len(), Ordering::Relaxed);
+        CARDED_AT.lock().unwrap_or_else(|e| e.into_inner()).keep(|weak| weak.strong_count() > 0);
+    }
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    if start < end {
+        CARDED_AT.lock().unwrap_or_else(|e| e.into_inner()).put(Arc::as_ptr(shadow) as usize, start, end, Arc::downgrade(shadow));
     }
 }
 
@@ -993,11 +1092,11 @@ fn windows_by_card(budget: u64) -> u64 {
     if budget >= WINDOWS_FROM || small_card_windows() { WINDOWS_MOST } else { 0 }
 }
 
-/// Windows on cards under [`WINDOWS_FROM`] too (on by default; `LEONIDA_SMALL_CARD_WINDOWS=0` turns it
-/// off). Each still goes up only while the card is under its line ([`window_usage_limit`]), so on a
-/// small card they take what textures leave. Measured on an RTX 3090 standing in for an 8 GB card
-/// (720 floor, boat drive): Series S 28.0 -> 31.6 fps, Series X 24.7 -> 26.7; a 6 GB one 29.5 on
-/// Series S; picture unchanged.
+/// BTA (2026-12-13): windows on cards under [`WINDOWS_FROM`] too (on by default since 13 Dec 16:35;
+/// `LEONIDA_SMALL_CARD_WINDOWS=0` turns it off). Each still goes up only while the card is under its line ([`window_usage_limit`]), so
+/// on a small card they take what textures leave. Measured on the 3090 standing in for an 8 GB card
+/// (`LEONIDA_SIM_VRAM_MB=7250`, 720 floor, boat drive): Series S 28.0 -> 31.6 fps, Series X 24.7 ->
+/// 26.7 (2 GB asked), picture unchanged, the card's use under its budget.
 fn small_card_windows() -> bool {
     std::env::var_os("LEONIDA_SMALL_CARD_WINDOWS").is_none_or(|v| v != "0")
 }
@@ -1343,7 +1442,14 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies: Vec<Arc<Shadow>> = if carded_at() {
+        let at = CARDED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let over = at.over(dst, dst + len).filter_map(std::sync::Weak::upgrade).collect();
+        over
+    } else {
+        carded_copies()
+    };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -1615,6 +1721,33 @@ impl Flights {
         }
         free.sort_unstable();
         free
+    }
+}
+
+#[cfg(test)]
+mod flights_tests {
+    use super::Flights;
+
+    /// What `LEONIDA_JOIN_DECLS` (`crate::host`, `join_decls`) rests on: a submission that declares a range again
+    /// counts nothing more, and the range stays held for it whatever earlier submissions are done with.
+    #[test]
+    fn a_range_declared_again_by_its_submission_counts_once_and_stays_held() {
+        let range = (0x1000, 0x3000);
+        let mut once = Flights::default();
+        once.declare(range, 6);
+        once.declare(range, 7);
+        let mut again = Flights::default();
+        again.declare(range, 6);
+        again.declare(range, 7);
+        again.declare(range, 7);
+        again.declare(range, 7);
+        assert_eq!(once.0, again.0);
+        // Submission 6 is copied back while 7 is still being prepared: not free.
+        assert!(again.done(&[range]).is_empty());
+        again.declare(range, 7);
+        assert_eq!(again.0.get(&range), Some(&(1, 7)));
+        // Only 7's own copy-back frees it.
+        assert_eq!(again.done(&[range]), vec![range]);
     }
 }
 
@@ -2226,9 +2359,9 @@ fn wide_half() -> bool {
     *ON.get_or_init(half_by_default)
 }
 
-/// Half by default on processors of [`HALF_FROM`] logical processors or more
+/// BTA (2026-12-13): half by default on processors of [`HALF_FROM`] logical processors or more
 /// (`LEONIDA_WIDE_HALF=0` turns it off, `=1` on whatever the processor). Measured at the 720 floor
-/// on 20 (i7-12700K): -1.0 ms a frame, 32.3 fps against 31.6-31.8.
+/// on 20 (i7-12700K): -1.0 ms a frame over 65 in-run pairs, 32.3 fps whole-run against 31.6-31.8.
 fn half_by_default() -> bool {
     match std::env::var_os("LEONIDA_WIDE_HALF") {
         Some(_) => crate::switch::on("LEONIDA_WIDE_HALF"),
@@ -2250,7 +2383,7 @@ fn wide_kept() -> usize {
 }
 
 /// How many of the threads kept for [`wide`] work now.
-fn wide_threads() -> usize {
+pub(crate) fn wide_threads() -> usize {
     helpers_for(logical_cores(), wide_fixed(), wide_half())
 }
 
@@ -2297,7 +2430,7 @@ fn workers() -> &'static Workers {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || NARROW.get() {
         for job in jobs {
             job();
         }
@@ -2377,9 +2510,15 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    wide_each_among(n, usize::MAX, work);
+}
+
+/// [`wide_each`] on `most` threads at most, this one among them (1: all of it here, and no thread
+/// woken).
+pub(crate) fn wide_each_among(n: usize, most: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (wide_threads() + 1).min(n).min(most.max(1));
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
@@ -2395,6 +2534,30 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+#[cfg(test)]
+mod wide_among_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn every_number_once_and_all_of_it_here_on_one_thread() {
+        for most in [0, 1, 3, usize::MAX] {
+            let seen: std::sync::Arc<Vec<AtomicUsize>> = std::sync::Arc::new((0..500).map(|_| AtomicUsize::new(0)).collect());
+            let (to, here, elsewhere) = (seen.clone(), std::thread::current().id(), std::sync::Arc::new(AtomicUsize::new(0)));
+            let other = elsewhere.clone();
+            super::wide_each_among(500, most, move |i| {
+                to[i].fetch_add(1, Ordering::Relaxed);
+                if std::thread::current().id() != here {
+                    other.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1), "each number once, at most {most} threads");
+            if most <= 1 {
+                assert_eq!(elsewhere.load(Ordering::Relaxed), 0, "one thread: this one");
+            }
+        }
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -4350,6 +4513,19 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// BTA (17 Dec, diagnostics): the host copy's bytes for title range `address`..+`len`, if it lies in this
+    /// copy (`LEONIDA_PEEK`: the copy against title memory).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn copy_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        if address < self.start || address + len as u64 > self.start + self.len || self.data.is_null() {
+            return None;
+        }
+        let mut out = vec![0u8; len];
+        // SAFETY: the mapped copy, `len` bytes from the offset, inside it (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add((address - self.start) as usize), out.as_mut_ptr(), len) };
+        Some(out)
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -4387,6 +4563,48 @@ impl Shadow {
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// BTA (16 Dec 2026), for `crate::rt` (read only: nothing is made, noted or brought up to date): whether
+    /// the copy surely never took title memory `[address, address + len)`. So only where the copy can tell:
+    /// every 64 KiB block that lies whole in the range (there is one) was never copied, the range is in neither
+    /// of the ranges remembered as taken whole, and the copy is one whose blocks are marked when they are
+    /// copied (watched or not asked yet; not title memory in place, a mapped window, a copy with a side in the
+    /// card's memory, the fed heap's, or one shaders write). A range taken in part long ago can still read as
+    /// never filled: who asks must be right either way.
+    pub(crate) fn never_filled(&self, address: u64, len: u64) -> bool {
+        if self.place.is_some()
+            || self.mapped
+            || self.card.is_some()
+            || fed_this(self)
+            || self.written.load(Ordering::Relaxed)
+            || self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+        {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let Some(to) = (address as usize).checked_add(len as usize) else { return false };
+        let from = address as usize;
+        if from < start || to > end {
+            return false;
+        }
+        let (first, past) = (from.div_ceil(PAGE), to / PAGE);
+        if first >= past || self.writes_pending_in(from, to) {
+            return false;
+        }
+        let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+        let base = start / PAGE;
+        copied.ranged(from, to) == 0 && (first..past).all(|page| copied.pages.get(page - base).is_some_and(|&taken| taken == 0))
+    }
+
+    /// For `crate::rt`'s lines: the copy's number, and when it was last asked for (`crate::host::moment`).
+    pub(crate) fn told(&self) -> (u64, u64) {
+        (self.id, self.used.load(Ordering::Relaxed))
+    }
+
+    /// Whether it is a window outside title buffers (BTA, 14 Dec 2026: for `crate::rt`'s counts).
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
     }
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
@@ -4510,7 +4728,7 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         #[cfg(feature = "diagnostics")]
-        if crate::memlabel::alias_owned(self.span().0 as usize, self.span().1 as usize) {
+        if crate::memlabel::card_owned(self.span().0 as usize, self.span().1 as usize) {
             crate::memlabel::ALIAS_SKIPPED[1].fetch_add(len, Ordering::Relaxed);
             return;
         }
@@ -5273,7 +5491,8 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         #[cfg(feature = "diagnostics")]
-        if crate::memlabel::alias_owned(self.span().0 as usize, self.span().1 as usize) {
+        if !crate::memlabel::refresh_owned()
+            && crate::memlabel::card_owned(self.span().0 as usize, self.span().1 as usize) {
             crate::memlabel::ALIAS_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
             return 0;
         }
@@ -5369,6 +5588,70 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// BTA (13 Dec): [`Shadow::nothing_new`] of many spans, the journal held once for all of them
+    /// (`crate::watch::nothing_new_many`). Each span's own notes are copied out under its own locks first, so
+    /// no lock of a buffer is taken under the journal's. Notes copied a moment early can only say "ask", never
+    /// "nothing new" wrongly: they only grow.
+    pub(crate) fn nothing_new_batch(spans: &[(Arc<Shadow>, usize, usize)]) -> Vec<bool> {
+        let mut known = vec![false; spans.len()];
+        let mut asks: Vec<(usize, usize, usize, Vec<u64>, u64)> = Vec::new();
+        let mut whose: Vec<usize> = Vec::new();
+        for (i, (shadow, address, end)) in spans.iter().enumerate() {
+            match shadow.nothing_new_notes(*address, *end - *address) {
+                Ok(k) => known[i] = k,
+                Err(ask) => {
+                    asks.push(ask);
+                    whose.push(i);
+                }
+            }
+        }
+        let mut out = vec![false; asks.len()];
+        crate::watch::nothing_new_many(&asks, &mut out);
+        for ((i, same), _ask) in whose.into_iter().zip(out).zip(&asks) {
+            known[i] = same;
+            #[cfg(feature = "diagnostics")]
+            if same {
+                use crate::copystat::{C, add};
+                add(C::Checked, (_ask.1 - _ask.0) as u64);
+                add(C::Unchanged, (_ask.1 - _ask.0) as u64);
+            }
+        }
+        known
+    }
+
+    /// [`Shadow::nothing_new`] up to the journal: `Ok` the answer, or `Err` what
+    /// `crate::watch::nothing_new` is to be asked with (this range's notes copied out, `base` its first page).
+    fn nothing_new_notes(&self, address: usize, len: usize) -> Result<bool, (usize, usize, usize, Vec<u64>, u64)> {
+        if self.place.is_some() {
+            return Ok(true);
+        }
+        if fed_this(self) {
+            return Ok(FED_FILLED.load(Ordering::Acquire));
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Ok(true);
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Ok(false);
+        }
+        if self.may_pend() && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return Ok(false);
+        }
+        let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+        let ranged = copied.ranged(from, to);
+        let base = start / PAGE;
+        if !(!refresh_dirty() || ranged != 0 || copied.range_all_copied(from / PAGE - base, (to - 1) / PAGE - base)) {
+            return Ok(false);
+        }
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let Some(taken) = copied.pages.get(first - base..last - base) else {
+            return Ok(false);
+        };
+        Err((from, to, first, taken.to_vec(), ranged))
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5548,7 +5831,7 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < LONG || !crate::watch::light() || NARROW.get() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -6807,6 +7090,120 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// BTA (14 Dec 2026), host ray tracing (`crate::rt`, shadow mode): why [`peek_held`] found no copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unheld {
+    /// A title buffer holds the range, but no copy of it was made.
+    BufferNoCopy,
+    /// Windows outside buffers cover some of the range, none all of it.
+    WindowsShort,
+    /// Neither a title buffer nor a window holds any of it.
+    Nothing,
+}
+
+/// BTA (14 Dec 2026), host ray tracing (`crate::rt`, shadow mode): the copy the title's own binds
+/// made that holds all of `[address, address + len)`: a title buffer's ([`peek`]) or, outside
+/// buffers, a window (of those that hold it, the one asked of last, which is the one the title's
+/// builder program just bound). Read only: nothing is made, noted, brought up to date or let go.
+pub(crate) fn peek_held(address: u64, len: u64) -> Result<Arc<Shadow>, Unheld> {
+    let end = address.checked_add(len.max(1)).ok_or(Unheld::Nothing)?;
+    let mut in_buffer = false;
+    {
+        let map = buffers_read();
+        if let Some((_, e)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            if let Some(shadow) = &e.shadow {
+                return Ok(shadow.clone());
+            }
+            in_buffer = true;
+        }
+    }
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    let mut best: Option<&Arc<Shadow>> = None;
+    for (key, shadow) in map.range((address.saturating_sub(WINDOWS_MOST), 0)..(end, 0)) {
+        if key.0 + key.1 <= address {
+            continue;
+        }
+        any = true;
+        if key.0 <= address
+            && key.0 + key.1 >= end
+            && best.is_none_or(|b| shadow.used.load(Ordering::Relaxed) >= b.used.load(Ordering::Relaxed))
+        {
+            best = Some(shadow);
+        }
+    }
+    match best {
+        Some(shadow) => Ok(shadow.clone()),
+        None if in_buffer => Err(Unheld::BufferNoCopy),
+        None if any => Err(Unheld::WindowsShort),
+        None => Err(Unheld::Nothing),
+    }
+}
+
+/// BTA (16 Dec 2026), host ray tracing's index inputs: [`peek_held`]'s answer, but of the windows that hold
+/// the range one that is not [`Shadow::never_filled`] there goes before the one asked of last when that one is
+/// (a window made again after it was let go, or a second one over the same memory, holds nothing of bytes
+/// that only the card has). Read only, as [`peek_held`]. `skipped`: the window [`peek_held`] would have given,
+/// where another was taken; `windows`, `unfilled`: how many hold the range, how many of them never filled.
+pub(crate) struct Held {
+    pub(crate) copy: Arc<Shadow>,
+    pub(crate) skipped: Option<Arc<Shadow>>,
+    pub(crate) windows: usize,
+    pub(crate) unfilled: usize,
+}
+
+pub(crate) fn peek_held_filled(address: u64, len: u64) -> Result<Held, Unheld> {
+    let end = address.checked_add(len.max(1)).ok_or(Unheld::Nothing)?;
+    let mut in_buffer = false;
+    {
+        let map = buffers_read();
+        if let Some((_, e)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            if let Some(shadow) = &e.shadow {
+                return Ok(Held { copy: shadow.clone(), skipped: None, windows: 0, unfilled: 0 });
+            }
+            in_buffer = true;
+        }
+    }
+    // (The windows are looked into with the table let go: a copy's own locks are not taken under it.)
+    let mut any = false;
+    let holding: Vec<Arc<Shadow>> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut holding = Vec::new();
+        for (key, shadow) in map.range((address.saturating_sub(WINDOWS_MOST), 0)..(end, 0)) {
+            if key.0 + key.1 <= address {
+                continue;
+            }
+            any = true;
+            if key.0 <= address && key.0 + key.1 >= end {
+                holding.push(shadow.clone());
+            }
+        }
+        holding
+    };
+    let newer = |a: &Arc<Shadow>, b: Option<&Arc<Shadow>>| b.is_none_or(|b| a.used.load(Ordering::Relaxed) >= b.used.load(Ordering::Relaxed));
+    let (mut best, mut best_filled): (Option<&Arc<Shadow>>, Option<&Arc<Shadow>>) = (None, None);
+    let (windows, mut unfilled) = (holding.len(), 0);
+    for shadow in &holding {
+        if newer(shadow, best) {
+            best = Some(shadow);
+        }
+        if shadow.never_filled(address, len) {
+            unfilled += 1;
+        } else if newer(shadow, best_filled) {
+            best_filled = Some(shadow);
+        }
+    }
+    match (best, best_filled) {
+        (Some(last), Some(filled)) if !Arc::ptr_eq(last, filled) && last.never_filled(address, len) => {
+            Ok(Held { copy: filled.clone(), skipped: Some(last.clone()), windows, unfilled })
+        }
+        (Some(last), _) => Ok(Held { copy: last.clone(), skipped: None, windows, unfilled }),
+        (None, _) if in_buffer => Err(Unheld::BufferNoCopy),
+        (None, _) if any => Err(Unheld::WindowsShort),
+        (None, _) => Err(Unheld::Nothing),
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -7136,6 +7533,24 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+thread_local! {
+    /// Set on a thread that refreshes copies outside a submission
+    /// (`crate::remapup`): its copies never go wide. `wide_help` runs any
+    /// caller's queued job, and a job of the submission's that refreshes the
+    /// copy this thread holds (`copied`) would wait on itself.
+    pub(crate) static NARROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The windows outside buffers that hold a copy of some of `[at, end)`
+/// (not those in place), for `crate::remapup`.
+pub(crate) fn loose_over(at: u64, end: u64) -> Vec<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    map.range((at.saturating_sub(WINDOWS_MOST), 0)..(end, 0))
+        .filter(|(key, shadow)| key.0 + key.1 > at && shadow.place.is_none())
+        .map(|(_, shadow)| shadow.clone())
+        .collect()
+}
 
 /// An ask of `[address, end)` was answered with a window: it was used now,
 /// and what was asked of it is noted.

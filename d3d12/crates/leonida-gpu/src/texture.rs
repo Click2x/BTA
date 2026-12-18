@@ -442,6 +442,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    // One host texture for both (`crate::resource::alias_share`): what the
+    // shaders wrote is already what the view reads; the list's state of
+    // that texture is moved by the caller (`ensure_state`).
+    if to == from {
+        crate::resource::ALIAS_SHARE_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());

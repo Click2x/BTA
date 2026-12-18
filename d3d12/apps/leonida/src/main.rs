@@ -189,6 +189,34 @@ enum Console {
     SeriesS,
 }
 
+/// A build that records which code runs (`RUSTFLAGS="-Cprofile-generate=<folder> --cfg leonida_pgo"`), for a build
+/// optimized from that recording. Runs end by a kill, so the recording is written on request: put `reset` (forget the
+/// loading) or `write` in the file `LEONIDA_PGO_CMD` names; it is removed once done.
+#[cfg(leonida_pgo)]
+mod recording {
+    unsafe extern "C" {
+        fn __llvm_profile_reset_counters();
+        fn __llvm_profile_write_file() -> i32;
+    }
+
+    pub fn start() {
+        let Some(file) = std::env::var_os("LEONIDA_PGO_CMD") else { return };
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let Ok(what) = std::fs::read_to_string(&file) else { continue };
+                // SAFETY: the profiler runtime's own entry points, linked into recording builds; no arguments.
+                match what.trim() {
+                    "reset" => unsafe { __llvm_profile_reset_counters() },
+                    "write" => eprintln!("recording written: {}", unsafe { __llvm_profile_write_file() }),
+                    _ => continue,
+                }
+                let _ = std::fs::remove_file(&file);
+            }
+        });
+    }
+}
+
 fn main() -> Result<()> {
     // Which Direct3D 12 runtime Windows loads (the Agility SDK beside the exe, or its own),
     // before anything uses Direct3D 12: it reads the version then.
@@ -197,10 +225,16 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    #[cfg(leonida_pgo)]
+    recording::start();
     // LOCAL (6 Dec 2026): heap feed stage C: the loader's hooks on the title's heap statements feed the
     // graphics heap's copy (`LEONIDA_HEAP_FEED=on`; nothing happens otherwise).
     #[cfg(windows)]
     leonida_loader::set_heap_feed_sink(leonida_gpu::heap_fed_written);
+    leonida_loader::set_buffer_object_sink(leonida_gpu::title_buffer_event);
+    // BTA (12 Dec 2026): streamed chunks placed and released (LEONIDA_STREAMED_FINAL).
+    #[cfg(windows)]
+    leonida_loader::set_streamed_sink(leonida_gpu::streamed_event);
     // Our own writes into the heap are announced too (after larp's `layer_wrote`).
     #[cfg(windows)]
     leonida_gpu::set_heap_layer_wrote(leonida_loader::heap_layer_wrote);

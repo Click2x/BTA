@@ -25,7 +25,7 @@ fn parse(text: &str) -> Option<Asked> {
 /// file and read again (at a present, once a second) whenever it changes, so that one run of the
 /// title measures one experiment after another without a new start. A new set starts its phases
 /// from 0 with every switch off; the phase lines name the set (`set <k>`). An empty or unreadable
-/// file: no switches change. Switches read once at the start do not follow; those asked through
+/// file: no switches change (any more). Switches read once at the start do not follow; those asked through
 /// [`pick`] each time do.
 static CURRENT: std::sync::atomic::AtomicPtr<Asked> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// The number of the set read from the file (0: from `LEONIDA_AB`, or none yet).
@@ -60,7 +60,10 @@ fn reread(now: std::time::Instant) -> bool {
     if !changed {
         return false;
     }
-    let Some(new) = parse(&text) else {
+    // BTA 10 Dec: an emptied file ends the set: no switch changes any more, each goes by its own variable again.
+    // (It left the last set going before, with the picture one of them breaks.)
+    let none = || Asked { seconds: f64::MAX, switches: Vec::new() };
+    let Some(new) = parse(&text).or_else(|| (text.is_empty() && SET.load(Relaxed) != 0).then(none)) else {
         if !text.is_empty() {
             tracing::warn!(text, "LEONIDA_AB_FILE: not a set of switches (<seconds>,<switch>[,..]); nothing changes");
         }
@@ -80,9 +83,37 @@ pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }
 
-/// The number of `switch` among those that change.
+/// The number of `switch` among those that change. (BTA 10 Dec: `<switch>+<switch>` is one entry, its switches on
+/// and off together: whether a group does anything, before it is known which of them.)
 pub(crate) fn bit(switch: &str) -> Option<u32> {
-    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+    Some(asked()?.switches.iter().position(|s| s.split('+').any(|one| one == switch))? as u32)
+}
+
+/// The number a switch has in the set under way ([`bit`]), its name looked up once a set: for
+/// paths taken thousands of times a frame (`toggled!`, `asked!`). Those looked it up once in all,
+/// so a set written to [`file`] after the first asking was never followed, and its A/B measured
+/// nothing (BTA 10 Dec: `LEONIDA_HURRY`, `LEONIDA_CARDED_AT`).
+pub(crate) struct Follows(std::sync::atomic::AtomicU64);
+
+impl Follows {
+    pub(crate) const fn new() -> Self {
+        Follows(std::sync::atomic::AtomicU64::new(u64::MAX))
+    }
+
+    #[inline]
+    pub(crate) fn bit(&self, switch: &str) -> Option<u32> {
+        // The set (its address: it is never freed; 0 for the one of `LEONIDA_AB`, or none) and,
+        // in the low byte, the number in it and one more (0: not in it).
+        let set = CURRENT.load(std::sync::atomic::Ordering::Acquire) as u64;
+        let mut known = self.0.load(Relaxed);
+        if known >> 8 != set {
+            known = set << 8 | bit(switch).map_or(0, |bit| u64::from(bit) + 1);
+            // (A set that came in between is seen at the next asking: the address is the old one's.
+            // Its number may be the new one's this once.)
+            self.0.store(known, Relaxed);
+        }
+        (known as u8 as u32).checked_sub(1)
+    }
 }
 
 /// Whether the switch of that number is on now.
@@ -242,6 +273,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         (mean - idle).max(0.0),
         SET.load(Relaxed)
     );
+    // (Host ray tracing's switches are asked at each build call, and there is none before the world: asked
+    // here too, so that a round in the menus does not call them unfollowed. BTA 16 Dec: rp-refab1/2 were
+    // given no verdict though reuse went on and off with the phases.)
+    crate::rt::follow_switches();
     // After a whole round of phases (each switch on and off once), a switch nobody asked about does
     // not follow: said once a set, and `abpairs.py` gives the set no verdict.
     let set = SET.load(Relaxed);

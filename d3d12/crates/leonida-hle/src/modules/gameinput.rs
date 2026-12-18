@@ -1,7 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3) and, read over HID, from Sony pads (`hid`; the kind of input in use is `family`);
 //! while none is connected, the keyboard and mouse drive one
-//! stand-in gamepad, in a common PC action-game layout (`kbm`: one table on foot, one in a vehicle; the table
+//! stand-in gamepad, in Grand Theft Auto V's PC layout (`kbm`: one table on foot, one in a vehicle; the table
 //! of before is `FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A focused window also has a mouse. A poll thread records changes
 //! and runs device callbacks on connect and disconnect.

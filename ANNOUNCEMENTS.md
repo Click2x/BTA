@@ -7,6 +7,17 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 18 Dec 2026: ray tracing about 50% faster, with frame generation
+
+- ✅ **Ray tracing** (`-RayTracing`) now runs through a new path of our own: the interview cutscene went from **about 16 to about 25 fps** rendered (RTX 3090, 720p upscaled)
+- ✅ **Frame generation works with ray tracing on**: about **47 fps on screen** in the same scene
+- ✅ **Series X profile + DLSS**: the see-through "second picture" (ghosting over walls and people) is fixed
+- ✅ **Menus and HUD** keep their size at any screen resolution (after VODKA's HUD fix, GPL-3.0, credit to its authors)
+- 🔧 Two of the game's lighting programs replaced with VODKA's rewrites (credit VODKA, GPL-3.0): a little faster, picture the same
+- ℹ️ Ray tracing still costs a lot of processor time. That's the next thing we're working on
+
+---
+
 ## 15 Dec 2026: RAS WATCH update, honest numbers
 
 - 📍 We now test **looking down the street** at the gun shop, the busiest view there, so the counter shows the worst case: about **23.5 fps rendered** (the old 25 was looking at a wall)

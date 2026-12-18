@@ -730,6 +730,9 @@ impl HostPipeline {
                         slot == leonida_shader::emit::SLOT_STRIDES
                             || slot == leonida_shader::emit::SLOT_TABLE_STRIDES
                             || slot == leonida_shader::emit::SLOT_MEMORY
+                            // BTA (14 Dec 2026): a host ray-tracing structure (`LEONIDA_RT_SITES`)
+                            // is bound by its address, a root SRV.
+                            || leonida_shader::emit::is_rtas_slot(slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

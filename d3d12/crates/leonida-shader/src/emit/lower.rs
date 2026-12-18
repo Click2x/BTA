@@ -25,6 +25,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
+/// (Ported from VODKA 0.7.0, GPL-3.0; `LEONIDA_RT_SITES`.)
+#[path = "rayquery.rs"]
+mod rayquery;
 
 /// Format loads that move 16-bit halves without the d16 form, a child
 /// module so it shares the emitter's state.
@@ -115,6 +119,24 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 /// LOCAL: `LEONIDA_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`.
+/// BTA: `LEONIDA_USER_ROW_ZERO=1` (off by default): user-data reads of non-compute programs
+/// take their row plus the host's zero dword ([`super::USER_ZERO`]), so the row is not a
+/// constant (larp #2811, an NVIDIA driver fault). Part of the shader cache's key.
+pub(crate) fn user_row_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_ROW_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_USER_ROW_ZERO").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`user_row_zero`], for its thread only.
+    pub(super) static TEST_USER_ROW_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn nan_scrub() -> bool {
     nan_scrub_mode() != 0
 }
@@ -431,6 +453,12 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The host's zero dword ([`super::USER_ZERO`]) once loaded, and whether it is being loaded.
+    user_zero: Option<V>,
+    user_zero_loading: bool,
+    /// The queries of the sites with a candidate body, by site ordinal
+    /// ([`rayquery::OpenQuery`]).
+    ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// Table descriptors read or written sixteen bits a channel
     /// ([`super::HostShader::half_views`]): root parameter, dword offset.
     half_views: std::collections::BTreeSet<(u8, u32)>,
@@ -481,6 +509,10 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds` and `LEONIDA_LDS_LEFT=1`: the meetings left out ([`lds_left_out`]).
+    lds_left: LdsLeft,
+    /// LDS meetings made and left out ([`lds_left_out`]), for the census.
+    lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -596,6 +628,12 @@ struct LaneState {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// The slot the loop report stores through, when it is on (`super::loop_report`,
+/// `super::loop_report_slot`).
+fn loop_report_slot() -> Option<u32> {
+    if super::loop_report() { super::loop_report_slot() } else { None }
+}
 
 /// Whether a mesh loop closed by a plain jump stops at [`LOOP_LIMIT`] through an exit of its own
 /// ([`Lower::find_exit_caps`]): `LEONIDA_MESH_LOOP_EXITS`, on unless `0` (then a lane at the limit
@@ -1369,6 +1407,134 @@ fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
 
+/// `LEONIDA_LDS_LEFT=1`: leave out the meetings [`lds_left_out`] finds needless (off unless set).
+/// Part of the translation: the shader cache keys on it.
+fn lds_left_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_LEFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_LDS_LEFT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The LDS meetings of a split program ([`Lower::split_lds`]) that are left out ([`lds_left_out`]).
+#[derive(Default)]
+struct LdsLeft {
+    /// LDS reads in blocks every lane runs, by (IR block, instruction).
+    reads: HashSet<(usize, usize)>,
+    /// Per IR block: the meeting of [`lds_meetings`] at its start.
+    start: Vec<bool>,
+}
+
+/// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
+#[derive(PartialEq)]
+enum LdsUse {
+    Read,
+    Write,
+    /// The program's own `s_barrier`.
+    Barrier,
+    None,
+}
+
+fn lds_use(inst: &crate::ir::Inst) -> LdsUse {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
+        // (as `lds_meetings` and `Lower::inst` tell them)
+        Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
+        Fields::Ds { .. } => LdsUse::Write,
+        // (a load into LDS, which the lowering refuses: taken to write all the same)
+        Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
+        Fields::Sopp { .. } if name == "s_barrier" => LdsUse::Barrier,
+        _ => LdsUse::None,
+    }
+}
+
+/// The LDS meetings of a split program left out (after VODKA 0.7.0's `lds_left_out`, GPL-3.0): a
+/// meeting before a read, or at a block's start, where no LDS write lies after the last meeting
+/// kept on any way from the program's entry. The two host waves met there, or since the entry
+/// neither wrote; a write keeps its own meeting, as does every exit meeting of [`lds_meetings`],
+/// so leaving one out joins two stretches between meetings that hold only reads, which need no
+/// order between the halves.
+///
+/// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
+/// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
+/// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
+/// own dwords (`group_sync`) do not count.
+fn lds_left_out(p: &crate::ir::Program, st: &Structured, all: &[bool], meet: Option<&[(bool, bool)]>) -> LdsLeft {
+    let n = p.blocks.len().min(st.exits.len()).min(all.len());
+    let meet_at = |b: usize| meet.map_or((false, false), |m| m.get(b).copied().unwrap_or((false, false)));
+    // each access in such a block gets its own meeting (`Lower::inst`)
+    let own = |b: usize| meet.is_none() || all[b];
+    // the instructions of a whole-wave section past its first, which `Lower::inst` does not
+    // lower (no meeting is made for them)
+    let inside: Vec<HashSet<usize>> = (0..n)
+        .map(|b| super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect())
+        .collect();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
+    // state at its exit; with `left`, the meetings left out on the way are noted.
+    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+        let (start, exit) = meet_at(b);
+        if start {
+            if !dirty && let Some(l) = left.as_deref_mut() {
+                l.start[b] = true;
+            }
+            dirty = false;
+        }
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let lowered = !inside[b].contains(&i);
+            match lds_use(inst) {
+                LdsUse::Write => dirty = true,
+                LdsUse::Read if lowered && own(b) => {
+                    if !dirty && let Some(l) = left.as_deref_mut() {
+                        l.reads.insert((b, i));
+                    }
+                    dirty = false;
+                }
+                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                _ => {}
+            }
+        }
+        if exit {
+            dirty = false;
+        }
+        dirty
+    };
+    // to the fixpoint: a block's entry is dirty if the exit of a block before it is (the entry
+    // block's is clean: nothing written yet)
+    let mut dirty_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if !walk(b, dirty_in[b], None) {
+                continue;
+            }
+            for t in succ(b) {
+                if t < n && !dirty_in[t] {
+                    dirty_in[t] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n] };
+    for b in 0..n {
+        walk(b, dirty_in[b], Some(&mut left));
+    }
+    left
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -1678,6 +1844,15 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) || float_any_host() { super::rdna_float() } else { 0 }
 }
 
+/// `LEONIDA_EXP_MESH_COUNTS=<n>` (8 to 256): the mesh maxima cap of the
+/// experiment in [`Lower::mesh_prologue`].
+fn mesh_count_cap() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LEONIDA_EXP_MESH_COUNTS").ok()?.trim().parse().ok().filter(|n| (8..=256).contains(n))
+    })
+}
+
 /// LEONIDA_FLOAT_ANY_HOST=1: the bits of [`super::rdna_float`] on any host,
 /// not AMD's only (an experiment: they are cheaper forms of the console's own
 /// float rules that hold on any hardware with IEEE floats).
@@ -1774,12 +1949,36 @@ fn exchange_sites() -> u32 {
     })
 }
 
+/// `LEONIDA_FAST_FLAGS=1` (off unless set to 1): LLVM `fast` flags on f32 add, sub, mul and
+/// div, except where the result feeds a position or depth output, a NaN or Inf test, or may
+/// read a non-finite value (`Module::strict_fp_insts`). Ported from VODKA 0.7.0 (GPL-3.0),
+/// whose `FAST_FP` bit does this on every host; so does this switch.
+pub(super) fn fast_flags_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_FLAGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FAST_FLAGS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`fast_flags_on`], for its thread only.
+    pub(super) static TEST_FAST_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many group barriers lowerings on this thread wrote ([`Lower::group_sync`]).
     pub(super) static TEST_GROUP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// A test's choice for [`exchange_sites`], for its thread only.
     pub(super) static TEST_EXCHANGE_SITES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// How many LDS meetings (group barriers before LDS accesses or around lane branches) lowerings
+    /// on this thread wrote.
+    pub(super) static TEST_LDS_MEETINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A test's choice for [`lds_left_on`], for its thread only.
+    pub(super) static TEST_LDS_LEFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether buffer loads of read-only views at an address the lanes hold alike count as the same
@@ -2256,6 +2455,8 @@ impl<'a> Lower<'a> {
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
+        // with `split_lds`, the meetings left out (`lds_left_out`)
+        let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut fresh_pairs = (0u32, 0u32, 0u32);
@@ -2352,6 +2553,14 @@ impl<'a> Lower<'a> {
                         if lds_ok {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32;
+                            if split_lds && lds_left_on() {
+                                // (over the blocks the accesses' meetings were placed by)
+                                let (blocks, meet) = match &lds_meet {
+                                    Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
+                                    None => (&all[..], None),
+                                };
+                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                            }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
@@ -2616,6 +2825,9 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
+            ray_queries: HashMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -2659,6 +2871,8 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_left,
+            lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -3435,7 +3649,12 @@ impl<'a> Lower<'a> {
                 self.swap_lanes();
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
-                self.lds_meeting();
+                // (not where no LDS write lies since the waves last met, `lds_left_out`)
+                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                self.lds_counts[usize::from(left)] += 1;
+                if !left {
+                    self.lds_meeting();
+                }
             }
             self.lds_last = None;
             let mut i = 0;
@@ -4148,6 +4367,21 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        let row = if self.user_zero_loading || !user_row_zero() || self.x.native.stage == HwStage::Cs {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -6235,6 +6469,18 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // Experiment (`LEONIDA_EXP_MESH_COUNTS=<n>`): a ceiling of what the
+        // declared maxima cost the host (output space per group, so fewer
+        // groups at once). Lanes at n and past still write their vertex and
+        // primitive past the declared count: the picture is wrong and a
+        // driver may refuse it. Measure only.
+        if let Some(cap) = mesh_count_cap()
+            && (mesh.max_vertices > cap || mesh.max_primitives > cap)
+        {
+            mesh.max_vertices = mesh.max_vertices.min(cap);
+            mesh.max_primitives = mesh.max_primitives.min(cap);
+            self.s.mesh = Some(mesh);
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -7039,11 +7285,19 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
-        if self.split_lds
+        let mut lds_barrier = self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
-        {
+            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        if lds_barrier {
+            // (not before a read where no write lies since they met, `lds_left_out`)
+            let left = self.lds_left.reads.contains(&(b, i));
+            self.lds_counts[usize::from(left)] += 1;
+            lds_barrier = !left;
+        }
+        if lds_barrier {
+            #[cfg(test)]
+            TEST_LDS_MEETINGS.set(TEST_LDS_MEETINGS.get() + 1);
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             let mode = self.s.m.i32(meeting_mode());
@@ -7060,6 +7314,10 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered {
             self.memory_fence();
+        }
+        // A host ray query in place of a structure walk (`emit::sites`, `LEONIDA_RT_SITES`).
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -7131,6 +7389,8 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        #[cfg(test)]
+        TEST_LDS_MEETINGS.set(TEST_LDS_MEETINGS.get() + 1);
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -13273,6 +13533,26 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.m.f32(0)
                     };
+                    // BTA (`FormsFor::texel_centres`): the texel the console picks at an exact edge,
+                    // read at its centre: u' = (floor(u * n) + 0.5) / n, n the level's size.
+                    if name == "image_sample_l" && spatial == 2 && super::texel_centres() {
+                        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                        let zero = self.s.m.f32(0);
+                        let level = self.binary(35, lod, zero); // maximum
+                        let level = self.unary(26, level); // round to nearest
+                        let mip = self.s.m.cast(c, Cast::FpToUi, level, i32t);
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                        let half = self.s.m.f32(0.5f32.to_bits());
+                        for k in 0..2 {
+                            let n = self.s.m.extract(c, d, k as u32);
+                            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                            let t = self.s.m.bin(c, Bin::Mul, args[2 + k], n);
+                            let t = self.unary(27, t); // round down
+                            let t = self.s.m.bin(c, Bin::Add, t, half);
+                            args[2 + k] = self.s.m.bin(c, Bin::SDiv, t, n);
+                        }
+                    }
                     args.extend(&os);
                     args.push(lod);
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
@@ -14643,6 +14923,10 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
+        if loop_report_slot().is_some() {
+            // (a back edge with the loop report ends in a later block: `count_iteration`)
+            self.tail[b] = Some(self.cur);
+        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
@@ -14741,7 +15025,24 @@ impl<'a> Lower<'a> {
         let limit = self.s.m.i32(limit);
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
+        if let Some(slot) = loop_report_slot() {
+            // (the lanes the limit stops leave through this loop's exit)
+            let stop = if p == pred::IUGE { t } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            self.s.m.tag(stop, Tag::Counter);
+            self.report_stop(h, stop, slot);
+        }
         t
+    }
+
+    /// The loop report (`super::loop_report`): the lanes where `stop` holds, which the iteration
+    /// limit stops in loop `header`, store the program's hash and the header's console offset,
+    /// in a block only they run. Code after this goes on in the block after it (`self.cur`).
+    /// From VODKA 0.7.0 (GPL-3.0), larp-shader/src/emit/lower.rs:15876-15885.
+    fn report_stop(&mut self, header: usize, stop: V, slot: u32) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[header].offset as u32;
+        self.s.report_loop(self.cur, slot, super::program_hash(), offset);
+        self.end_guarded(at, &[]);
     }
 
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
@@ -14763,6 +15064,13 @@ impl<'a> Lower<'a> {
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
+        if let Some(slot) = loop_report_slot() {
+            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            self.s.m.tag(stop, Tag::Counter);
+            self.report_stop(to, stop, slot);
+            // The back edge now leaves from the block after the report's.
+            self.counters.get_mut(&to).expect("header").1.last_mut().expect("counted on").1 = self.cur;
+        }
         over
     }
 

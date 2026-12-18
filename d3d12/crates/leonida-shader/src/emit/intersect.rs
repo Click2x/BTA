@@ -117,6 +117,14 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
+        if bvh_ceiling() {
+            // LEONIDA_BVH_CEIL=miss: every node test misses, no node is read (a cost ceiling only).
+            let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+            for (k, &r) in miss.iter().enumerate() {
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let mut x = Vec::with_capacity(regs.len());
         for &r in &regs {
             let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
@@ -596,4 +604,12 @@ impl<'a> Lower<'a> {
             self.as_int(f)
         })
     }
+}
+
+/// `LEONIDA_BVH_CEIL=miss` (diagnostic): ray node tests return a miss without reading the node, so
+/// traced shadows and reflections vanish; it bounds what the traversal costs. Translator switch: use
+/// a shader cache of its own.
+fn bvh_ceiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_BVH_CEIL").is_ok_and(|v| v.trim() == "miss"))
 }

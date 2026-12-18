@@ -660,7 +660,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    format!("ranges held {}, journal read {}, journal noted in {}, guards {}{}", of(0), of(1), of(2), of(3), holds_said(frames))
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -823,7 +823,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this, in pages, are asked about
 /// together: walking the pages between them costs less than another kernel
 /// call (a call that resets written pages costs 30-70 microseconds whatever
-/// the range). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
+/// the range). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default (BTA: 256 from 15 to 16 Dec 2026, taken back
+/// for known-good settings after the owner's play of 16 Dec; 256 measured 1.0 ms less on the submitting thread).
 ///
 /// But the reset makes every written page between them clean again, the
 /// title's own pages among them, and the title's next write to each takes a
@@ -928,6 +929,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
+    #[cfg(feature = "diagnostics")]
+    quiet::found(&written);
+    #[cfg(feature = "diagnostics")]
+    if quiet::on() {
+        quiet::left(ranges);
+        for &[i, k, ..] in &runs {
+            quiet::asked(&pieces[i..k], &asked, &written);
+        }
+    }
     let asked = Ahead::of(asked);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -1164,6 +1174,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let fed = without_fed(ranges);
     let ranges: &[(usize, usize)] = fed.as_deref().unwrap_or(ranges);
+    #[cfg(feature = "diagnostics")]
+    crate::finals::note_asked(ranges);
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
@@ -1200,6 +1212,12 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         if !ahead.holds(first, last)
             && let Some(pages) = kernel_written(first, last)
         {
+            #[cfg(feature = "diagnostics")]
+            if quiet::on() {
+                quiet::asked(&[(first, last)], &[(first, last)], &pages);
+            }
+            #[cfg(feature = "diagnostics")]
+            quiet::found(&pages);
             written.extend(pages);
             ahead.add(first, last);
         }
@@ -1367,7 +1385,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     let refused = protected || viewed;
     let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
+        Some(pages) => {
+            #[cfg(feature = "diagnostics")]
+            quiet::found(&pages);
+            pages
+        }
         None => {
             guards_asked = true;
             if !guarded {
@@ -1438,6 +1460,31 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    nothing_new_in(&journal(), start, end, base, copied, ranged)
+}
+
+/// BTA (13 Dec): [`nothing_new`] of many ranges under one hold of the journal, as `(start, end, base, copied,
+/// ranged)`; `out[i]` set for each. The journal's lock is shared by the threads beside; taken once a range its
+/// reader count went from core to core some 5,000 times a frame (reference/SUBMIT-1213.md). No other lock is
+/// taken under it: the callers copied their notes out first.
+pub(crate) fn nothing_new_many(ranges: &[(usize, usize, usize, Vec<u64>, u64)], out: &mut [bool]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let j = journal();
+    for (r, o) in ranges.iter().zip(out.iter_mut()) {
+        *o = nothing_new_in(&j, r.0, r.1, r.2, &r.3, r.4);
+    }
+}
+
+/// BTA (13 Dec, diagnostics): ns in the journal's part of [`nothing_new`]: the bits and `ahead`, the page walk;
+/// walks made. Read by `crate::host`'s split line.
+#[cfg(feature = "diagnostics")]
+pub(crate) static CHECK_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn nothing_new_in(j: &Journal, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let t0 = std::time::Instant::now();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1445,7 +1492,6 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
@@ -1466,7 +1512,17 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         }
         oldest
     };
-    j.notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
+    #[cfg(feature = "diagnostics")]
+    let t1 = std::time::Instant::now();
+    let same = j.notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged));
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        CHECK_SPLIT[0].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+        CHECK_SPLIT[1].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+        CHECK_SPLIT[2].fetch_add(1, Relaxed);
+    }
+    same
 }
 
 impl Tracked {
@@ -2247,7 +2303,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsHeld<std::sync::RwLockWriteGuard<'static, Guards>> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2257,7 +2314,8 @@ fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
 }
 
 /// [`guards_shared`], the wait for it counted.
-fn guards_timed_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed_shared() -> GuardsHeld<std::sync::RwLockReadGuard<'static, Guards>> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards_shared();
@@ -2538,20 +2596,146 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards() -> GuardsHeld<std::sync::RwLockWriteGuard<'static, Guards>> {
+    // (The hold is timed from when the lock is had: the wait is [`waited`]'s.)
     if let Ok(g) = GUARDS.try_write() {
-        return g;
+        return GuardsHeld { g, at: GuardsHeld::<()>::begin() };
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    GuardsHeld { g, at: GuardsHeld::<()>::begin() }
+}
+
+/// The guards alone, for a thread of ours that is not in a hurry (the
+/// streaming workers' writes into title memory): asked for again until had,
+/// instead of waiting in the lock's queue (off unless asked: [`polite`]). A writer that waits there makes
+/// every later shared taker wait behind it - the title's threads opening a
+/// block they write (renderer port #6) among them. BTA 11 Dec, the road while
+/// moving: the title's write faults waited 6-40 ms a frame for the shared
+/// lock, while the lock was held alone for 1.3-2.3 ms a frame in all; the
+/// writers waiting were mostly kernel reads and streaming writes
+/// (`writing`, `kernel_writing`). 
+#[track_caller]
+fn guards_polite() -> GuardsHeld<std::sync::RwLockWriteGuard<'static, Guards>> {
+    if !polite() {
+        return guards();
+    }
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        if let Ok(g) = GUARDS.try_write() {
+            #[cfg(feature = "diagnostics")]
+            if tries > 0 {
+                WAITS[3][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITS[3][1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = began;
+            return GuardsHeld { g, at: GuardsHeld::<()>::begin() };
+        }
+        tries += 1;
+        if tries < 32 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// [`guards_polite`] on: diagnostics only, `LEONIDA_GUARDS_POLITE=1` or an
+/// in-run A/B. Off otherwise: BTA 11 Dec on the road it cut the faults'
+/// waits for the lock (6-40 ms a frame to 2-12) and the frame time not at
+/// all (A/B, 26 pairs, -1.0 ms median, interval -1.8 to +1.8).
+fn polite() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return crate::switched("LEONIDA_GUARDS_POLITE") == Some(true);
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// The guards' lock held alone, and (diagnostics, `LEONIDA_GUARD_HOLDS=1`)
+/// for how long, by the place that took it: said with the lock waits.
+pub(crate) struct GuardsHeld<G> {
+    g: G,
+    #[cfg(feature = "diagnostics")]
+    at: Option<(std::time::Instant, &'static std::panic::Location<'static>)>,
+    #[cfg(not(feature = "diagnostics"))]
+    at: (),
+}
+
+impl<G> GuardsHeld<G> {
+    #[cfg(feature = "diagnostics")]
+    #[track_caller]
+    fn begin() -> Option<(std::time::Instant, &'static std::panic::Location<'static>)> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // (Asked here: in the closure it would name the closure.)
+        let at = std::panic::Location::caller();
+        ON.get_or_init(|| std::env::var_os("LEONIDA_GUARD_HOLDS").is_some_and(|v| v == "1"))
+            .then(|| (std::time::Instant::now(), at))
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn begin() {}
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for GuardsHeld<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        &self.g
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for GuardsHeld<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static HOLDS: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+impl<G> Drop for GuardsHeld<G> {
+    fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if let Some((since, at)) = self.at {
+            let ns = since.elapsed().as_nanos() as u64;
+            let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+            match holds.iter_mut().find(|h| std::ptr::eq(h.0, at)) {
+                Some(h) => {
+                    h.1 += 1;
+                    h.2 += ns;
+                }
+                None => holds.push((at, 1, ns)),
+            }
+        }
+    }
+}
+
+/// [`HOLDS`], taken: the places that held the guards longest, per frame.
+#[cfg(feature = "diagnostics")]
+fn holds_said(frames: f64) -> String {
+    let mut holds = std::mem::take(&mut *HOLDS.lock().unwrap_or_else(|e| e.into_inner()));
+    if holds.is_empty() {
+        return String::new();
+    }
+    holds.sort_by_key(|h| std::cmp::Reverse(h.2));
+    let all: u64 = holds.iter().map(|h| h.2).sum();
+    let top: Vec<String> = holds
+        .iter()
+        .take(8)
+        .map(|h| format!("line {} {:.0}x {:.2} ms", h.0.line(), h.1 as f64 / frames, h.2 as f64 / 1e6 / frames))
+        .collect();
+    format!("; guards held (alone or shared, by where) {:.2} ms a frame: {}", all as f64 / 1e6 / frames, top.join(", "))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
-fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
+#[track_caller]
+fn guards_shared() -> GuardsHeld<std::sync::RwLockReadGuard<'static, Guards>> {
     if let Ok(g) = GUARDS.try_read() {
-        return g;
+        return GuardsHeld { g, at: GuardsHeld::<()>::begin() };
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    let g = waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()));
+    GuardsHeld { g, at: GuardsHeld::<()>::begin() }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -3618,7 +3802,7 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
+        let g = guards_polite();
         let opened = open(&g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
@@ -3644,7 +3828,7 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
-        let mut g = guards_timed();
+        let mut g = guards_polite();
         open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -3821,7 +4005,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     }
 }
 
-/// Held shared by a read of title memory in place, and alone by the runtime
+/// GuardsHeld shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.
 ///
 /// The runtime does not change a mapping in one step. To unmap one page of
@@ -4294,6 +4478,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    crate::remapup::remapped(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4397,7 +4582,8 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> GuardsHeld<std::sync::RwLockWriteGuard<'static, Guards>> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -4469,6 +4655,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        #[cfg(feature = "diagnostics")]
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            fault_delay();
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4521,6 +4711,25 @@ pub(crate) fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+/// BTA (2026-12-08) delay test: while the in-run switch `LEONIDA_EXP_FAULT_DELAY` is on, each
+/// title write fault on a guarded block spins `LEONIDA_EXP_FAULT_DELAY_US` (6 by default, about
+/// what a fault costs) before it is handled: the slope of frame time on it says how much of the
+/// faults' time is on the frame's path.
+#[cfg(feature = "diagnostics")]
+fn fault_delay() {
+    if crate::ab::pick("LEONIDA_EXP_FAULT_DELAY") != Some(true) {
+        return;
+    }
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| {
+        std::env::var("LEONIDA_EXP_FAULT_DELAY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(6)
+    });
+    let began = std::time::Instant::now();
+    while began.elapsed().as_micros() < u128::from(us) {
+        std::hint::spin_loop();
+    }
 }
 
 /// Whether a fault asks Windows about its one page before it asks about the
@@ -4606,6 +4815,8 @@ impl Drop for FaultTimed {
 /// The faults' line of the frame lines, per frame ([`FAULT_ASKS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_asks_line(frames: f64) {
+    quiet::line(frames);
+    quiet::hot_line(frames);
     let n: Vec<f64> = FAULT_ASKS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if n.iter().all(|&v| v == 0.0) {
         return;
@@ -6147,6 +6358,231 @@ mod tests {
         assert_eq!(page_protection(one), Some((PAGE_READWRITE, true)));
         assert!(writable(one));
         drop_views(section, &[one, two], BLOCK);
+    }
+}
+
+/// BTA (15 Dec 2026), a count only, nothing changes for it: of the ranges the kernel is asked about
+/// ([`ask_ahead`]'s runs and [`ask_rest`]'s ranges alone), how many had no written page for 8, 30 and 120 frames,
+/// and how many ranges an asking was given that it left out as already known by their guards. It sizes a cut that
+/// would guard ranges nobody writes instead of asking about them. `LEONIDA_ASK_QUIET_COUNT=1` (diagnostics builds;
+/// off otherwise: a map of the ranges is kept under a lock, some thousands of looks a frame).
+#[cfg(feature = "diagnostics")]
+mod quiet {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Frames without a written page.
+    pub(super) const AGES: [u64; 3] = [8, 30, 120];
+    /// Askings of ranges and their 64 KiB pages: all, then for each of [`AGES`]; then the ranges left out, and their
+    /// pages: known unwritten by their bits, read-only by our hand or view memory.
+    static N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    /// A range (pages): the frame it was first seen in or last found written in, and the frame it was last asked in.
+    static SEEN: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LEONIDA_ASK_QUIET_COUNT").is_some_and(|v| v == "1"))
+    }
+
+    /// Which of [`AGES`] a range not written for `age` frames counts under.
+    pub(super) fn reached(age: u64) -> [bool; 3] {
+        AGES.map(|a| age >= a)
+    }
+
+    /// `pieces` (page ranges) of which those inside one of `asked` were asked about, `written` the pages found.
+    pub(super) fn asked(pieces: &[(usize, usize)], asked: &[(usize, usize)], written: &[(usize, u16)]) {
+        let mut pages: Vec<usize> = written.iter().map(|w| w.0).collect();
+        pages.sort_unstable();
+        let now = crate::frame::current();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        for &(first, last) in pieces {
+            if !asked.iter().any(|a| a.0 <= first && last <= a.1) {
+                continue;
+            }
+            let at = pages.partition_point(|&p| p < first);
+            let dirty = pages.get(at).is_some_and(|&p| p < last);
+            let entry = seen.entry((first, last)).or_insert((now, now));
+            if dirty {
+                entry.0 = now;
+            }
+            entry.1 = now;
+            let len = (last - first) as u64;
+            N[0].fetch_add(1, Relaxed);
+            N[1].fetch_add(len, Relaxed);
+            for (i, yes) in reached(now - entry.0).into_iter().enumerate() {
+                if yes {
+                    N[2 + 2 * i].fetch_add(1, Relaxed);
+                    N[3 + 2 * i].fetch_add(len, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The ranges (bytes) an asking was given: those it leaves out for their guards are counted.
+    pub(super) fn left(ranges: &[(usize, usize)]) {
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            let pages = (end.div_ceil(super::PAGE) - start / super::PAGE) as u64;
+            let (first, last) = (start / super::BLOCK, end.div_ceil(super::BLOCK));
+            if super::published(start, end) {
+                N[8].fetch_add(1, Relaxed);
+                N[9].fetch_add(pages, Relaxed);
+            } else if super::PROTECTED.any(first, last) || super::VIEWS.any(first, last) {
+                N[10].fetch_add(1, Relaxed);
+                N[11].fetch_add(pages, Relaxed);
+            }
+        }
+    }
+
+    /// The line, per frame; ranges not asked about for 600 frames are forgotten.
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let n: Vec<f64> = N.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        let mb = |pages: f64| pages * (super::PAGE >> 10) as f64 / 1024.0;
+        let now = crate::frame::current();
+        let kept = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = seen.get_or_insert_with(HashMap::new);
+            seen.retain(|_, v| now - v.1 < 600);
+            seen.len()
+        };
+        tracing::info!(
+            "ranges the kernel was asked about per frame (LEONIDA_ASK_QUIET_COUNT=1, a count only): {:.0} askings of ranges {:.0} MB; with no \
+             written page for {} frames {:.0} of {:.0} MB, for {} frames {:.0} of {:.0} MB, for {} frames {:.0} of {:.0} MB; left out of the \
+             askings: {:.0} ranges {:.0} MB known unwritten by their guards' bits, {:.0} ranges {:.0} MB read-only by our hand or view \
+             memory; {} different ranges remembered",
+            n[0],
+            mb(n[1]),
+            AGES[0],
+            n[2],
+            mb(n[3]),
+            AGES[1],
+            n[4],
+            mb(n[5]),
+            AGES[2],
+            n[6],
+            mb(n[7]),
+            n[8],
+            mb(n[9]),
+            n[10],
+            mb(n[11]),
+            kept,
+        );
+    }
+
+    /// Frames in a row a block was found written in, to count as hot.
+    pub(super) const RUNS: [u64; 2] = [8, 30];
+    /// Per line: findings of 64 KiB blocks and their 4 KiB pages; blocks found for the first time in a frame; of
+    /// those, the ones in a run of each of [`RUNS`]; the 4 KiB pages of every finding of a block in such a run.
+    static HOT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// A block: the frame it was last found written in, and the first frame of that run of frames.
+    static BLOCKS: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+    /// `LEONIDA_ASK_HOT_COUNT=1` (BTA, 15 Dec 2026): a count only of the pages the kernel's askings find written
+    /// (and reset), and how many of them are found so frame after frame. It sizes a cut that would copy such
+    /// blocks every frame without asking about them.
+    pub(super) fn hot_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LEONIDA_ASK_HOT_COUNT").is_some_and(|v| v == "1"))
+    }
+
+    /// A block found written in frame `now`, last found in `seen.0` in a run begun in `seen.1`: the run's first
+    /// frame now.
+    pub(super) fn run_from(seen: Option<(u64, u64)>, now: u64) -> u64 {
+        match seen {
+            Some((last, from)) if now <= last + 1 => from,
+            _ => now,
+        }
+    }
+
+    /// An asking of the kernel found `written` (blocks and their 4 KiB parts).
+    pub(super) fn found(written: &[(usize, u16)]) {
+        if !hot_on() || written.is_empty() {
+            return;
+        }
+        let now = crate::frame::current();
+        let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let blocks = blocks.get_or_insert_with(HashMap::new);
+        for &(block, parts) in written {
+            let pages = u64::from(parts.count_ones());
+            let seen = blocks.get(&block).copied();
+            let from = run_from(seen, now);
+            let first = seen.is_none_or(|s| s.0 != now);
+            blocks.insert(block, (now, from));
+            HOT[0].fetch_add(1, Relaxed);
+            HOT[1].fetch_add(pages, Relaxed);
+            if first {
+                HOT[2].fetch_add(1, Relaxed);
+            }
+            for (i, run) in RUNS.into_iter().enumerate() {
+                if now - from + 1 >= run {
+                    if first {
+                        HOT[3 + 2 * i].fetch_add(1, Relaxed);
+                    }
+                    HOT[4 + 2 * i].fetch_add(pages, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The line, per frame; blocks not found written for 600 frames are forgotten.
+    pub(super) fn hot_line(frames: f64) {
+        if !hot_on() {
+            return;
+        }
+        let n: Vec<f64> = HOT.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        let now = crate::frame::current();
+        let kept = {
+            let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let blocks = blocks.get_or_insert_with(HashMap::new);
+            blocks.retain(|_, v| now - v.0 < 600);
+            blocks.len()
+        };
+        let mb = |pages: f64| pages * 4.0 / 1024.0;
+        tracing::info!(
+            "pages the kernel's askings found written per frame (LEONIDA_ASK_HOT_COUNT=1, a count only): {:.0} findings of 64 KiB blocks, \
+             {:.0} pages of 4 KiB in them ({:.1} MB); {:.0} different blocks ({:.1} MB whole); found in each of the last {} frames: {:.0} \
+             blocks ({:.1} MB whole), {:.0} pages a frame in their findings ({:.1} MB); in each of the last {}: {:.0} blocks ({:.1} MB \
+             whole), {:.0} pages ({:.1} MB); {} blocks remembered",
+            n[0],
+            n[1],
+            mb(n[1]),
+            n[2],
+            n[2] / 16.0,
+            RUNS[0],
+            n[3],
+            n[3] / 16.0,
+            n[4],
+            mb(n[4]),
+            RUNS[1],
+            n[5],
+            n[5] / 16.0,
+            n[6],
+            mb(n[6]),
+            kept,
+        );
+    }
+
+    #[test]
+    fn a_run_of_frames_goes_on_only_from_the_frame_before() {
+        assert_eq!(run_from(None, 7), 7);
+        assert_eq!(run_from(Some((6, 2)), 7), 2);
+        assert_eq!(run_from(Some((7, 2)), 7), 2);
+        assert_eq!(run_from(Some((5, 2)), 7), 7);
+    }
+
+    #[test]
+    fn a_range_counts_under_every_age_it_has_reached() {
+        assert_eq!(reached(0), [false, false, false]);
+        assert_eq!(reached(8), [true, false, false]);
+        assert_eq!(reached(119), [true, true, false]);
+        assert_eq!(reached(120), [true, true, true]);
     }
 }
 

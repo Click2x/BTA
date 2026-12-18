@@ -136,6 +136,14 @@ pub(crate) enum C {
     /// Of them the heap feed's (`host::fed`), and their time.
     FedMoves,
     FedMoveUs,
+    /// BTA (2026-12-09): the title's lists sent with its submissions, and of
+    /// them those with nothing that does work (`HostList::untouched`): what
+    /// larp's #1230 leaves out of ExecuteCommandLists.
+    TitleLists,
+    UntouchedLists,
+    /// Fixed-function state calls, and of them those that repeat the list's state (`draw::fixed_call`).
+    FixedCalls,
+    FixedRepeats,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -330,6 +338,8 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 /// bytes.
 pub(crate) fn range(src: usize, len: usize, us: u64, copied: u64, ask_us: u64) {
     crate::memlabel::refreshed(src, copied, us);
+    #[cfg(windows)]
+    crate::finals::note_copied(src, len, copied, us);
     if !kept() {
         return;
     }
@@ -762,6 +772,35 @@ fn log_memory_map() {
     );
 }
 
+/// Whether this report of five seconds has the memory lines: the first and then every twelfth, about one a minute
+/// (`LEONIDA_MEMORY_LINES=<n>`: every `n`th, 0 none, 1 every one, as before 2026-12-11).
+///
+/// They were gathered on the presenting thread with every report: 77 ms each in a session of 48 minutes (777
+/// reports), in which 394 of 674 frames over 100 ms lay right after a report.
+fn memory_due() -> bool {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("LEONIDA_MEMORY_LINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12)
+    });
+    every > 0 && REPORTS.fetch_add(1, Relaxed).is_multiple_of(every)
+}
+
+/// [`log_memory`] on a thread of its own, one at a time. (It still holds the list of textures while it counts them.)
+fn log_memory_aside() {
+    static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if COUNTING.swap(true, Relaxed) {
+        return;
+    }
+    let thread = std::thread::Builder::new().name("leonida-memory-line".into()).spawn(|| {
+        log_memory();
+        COUNTING.store(false, Relaxed);
+    });
+    if thread.is_err() {
+        COUNTING.store(false, Relaxed);
+    }
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -790,12 +829,12 @@ fn log_memory() {
     // numbers above and the owners' below.
     crate::census::log();
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line (and with it what the view heap's slots keep alive, which
+    // second line (and with it what the view heap's slots keep alive, which
     // asks every slot); and what the shader table and the pipeline library
     // keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    if LINES.fetch_add(1, Relaxed) % 2 == 1 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("leonida-memory-map".into()).spawn(|| {
             if memory_map() {
                 log_memory_map();
@@ -1338,6 +1377,13 @@ pub(crate) fn log(frames: f64) {
         c[C::TexHot as usize],
     );
     tracing::info!(
+        "  title lists per frame (BTA): {:.1} sent, {:.1} of them with nothing that does work; fixed-function state calls {:.0}, {:.0} of them repeats",
+        c[C::TitleLists as usize],
+        c[C::UntouchedLists as usize],
+        c[C::FixedCalls as usize],
+        c[C::FixedRepeats as usize],
+    );
+    tracing::info!(
         "  moves per frame (BTA): {:.0} calls, {:.1} MB, {:.0} of 64 KiB or less; {:.2} us a call, {:.2} GB/s; the heap          feed's {:.0} calls {:.2} ms",
         c[C::Moves as usize],
         c[C::MoveBytes as usize] / 1e6,
@@ -1591,7 +1637,10 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    let memory = memory_due();
+    if memory {
+        log_memory_aside();
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     // BTA (2026-12-06): where the refreshes' time goes, before tuning it: all ranges by the size of the range
@@ -1648,6 +1697,10 @@ pub(crate) fn log(frames: f64) {
             })
             .collect();
         tracing::info!("  refreshes per frame, the slowest ranges: {}", slow.join("; "));
+    }
+    // BTA (2026-12-11): asking the system what kind of memory a range is took up to 4 ms a line: with the memory lines.
+    if !memory {
+        return;
     }
     ranges.sort_by_key(|&(_, (_, bytes, _, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _, _)) in ranges.into_iter().take(10) {

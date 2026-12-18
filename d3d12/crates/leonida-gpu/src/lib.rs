@@ -34,7 +34,12 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod memlabel;
-pub use memlabel::title_memory_labelled;
+/// BTA (12 Dec 2026): streamed chunks final from placement to release (`LEONIDA_STREAMED_FINAL`).
+#[cfg(windows)]
+mod finals;
+#[cfg(windows)]
+pub use finals::streamed_event;
+pub use memlabel::{title_buffer_event, title_memory_labelled};
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -76,6 +81,7 @@ mod inplace;
 mod port_journal;
 #[cfg(windows)]
 mod port;
+mod remapup;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -103,6 +109,9 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod stretch;
+mod xworld;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod rainprobe;
 #[cfg(all(windows, feature = "dlss"))]
 mod dlss;
 #[cfg(windows)]
@@ -111,8 +120,18 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+// BTA (17 Dec 2026): compiled shaders of our own in place of the translator's code for programs named by
+// hash (`LEONIDA_REPLACE`; ported from VODKA 0.7.0's shaders/replace, GPL-3.0-or-later).
+#[cfg(windows)]
+mod shader_replace;
 #[cfg(windows)]
 mod memory;
+// BTA (14 Dec 2026): host ray-tracing structures beside the title's own (`LEONIDA_RT_HOST=shadow`),
+// and the hooks of the title's calls into its structure builder (ported from VODKA 0.7.0, GPL-3.0).
+#[cfg(windows)]
+pub mod bvh;
+#[cfg(windows)]
+mod rt;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
@@ -123,6 +142,9 @@ mod switch;
 mod tablewrite;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+// Leonida: the loop report (LEONIDA_LOOP_REPORT=1, diagnostics; VODKA 0.7.0, GPL-3.0).
+#[cfg(windows)]
+mod loopreport;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

@@ -162,6 +162,9 @@ static SPARE_CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 /// segment, waiting for title threads, cutting the pieces, recording and sending; segments made.
 pub(crate) static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// Since the start: pieces of upload memory made anew (none spare was big enough), the microseconds that took.
+static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn chunk(size: usize) -> Option<Chunk> {
     {
         let mut spare = SPARE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,6 +173,7 @@ fn chunk(size: usize) -> Option<Chunk> {
         }
     }
     let size = size.max(MAIN).next_power_of_two();
+    let began = std::time::Instant::now();
     // BTA (2026-12-06): `LEONIDA_FED_WB=1` takes the bytes into write-back (cached) memory the card reads over
     // the bus, not write-combined upload memory: the title threads' 6,900 copies a frame into it took 10.7 ms,
     // 1.56 us each (~2.3 GB/s for pieces of ~3.6 KB).
@@ -178,6 +182,8 @@ fn chunk(size: usize) -> Option<Chunk> {
     let (buffer, data) =
         if wb { host()?.shared_buffer(size as u64)? } else { host()?.upload_buffer(size as u64)? };
     name(&buffer, || "leonida: the fed heap's bytes".into());
+    MADE[0].fetch_add(1, Ordering::Relaxed);
+    MADE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -276,15 +282,22 @@ pub(crate) fn put(at: usize, src: usize, len: usize) -> bool {
             }
         };
         let (c, used) = &mut extra.chunks[k];
-        let at = *used + (src.wrapping_sub(c.data + *used) & pad);
+        let data = c.data;
+        let at = *used + (src.wrapping_sub(data + *used) & pad);
+        *used = at + len;
+        // BTA (2026-12-10): the bytes go in after the lock is let go. The place is this piece's alone, the memory
+        // stays where it is mapped, and whoever takes the segment waits for its writers (this thread is one until
+        // its piece is noted) before it looks at the bytes or gives the memory back. Copied under the lock, every
+        // title thread of a busy street queued here once the first 16 MiB were full, in every second frame: up to
+        // 31 ms each (`LEONIDA_TIMELINE`, 8 x 4 frames). `LEONIDA_FED_SHORT_LOCK=0`: copied under it, as before.
+        let held = (!crate::toggled!("LEONIDA_FED_SHORT_LOCK")).then_some(extra);
         if defer {
             check::announced(seg as *const Segment as usize, key, src, len);
         } else {
-            fed_move((c.data + at) as *mut u8, src as *const u8, len);
+            fed_move((data + at) as *mut u8, src as *const u8, len);
         }
-        let place = ((k as u64 + 1) << 40) | at as u64 | if defer { DEFERRED } else { 0 };
-        *used = at + len;
-        place
+        drop(held);
+        ((k as u64 + 1) << 40) | at as u64 | if defer { DEFERRED } else { 0 }
     };
     let first = ((at as u64) << 32) | len as u64;
     if i < PIECES {
@@ -845,6 +858,10 @@ pub(crate) fn line() -> String {
         "; sent early so far {} segments, {:.1} MB (LEONIDA_FED_EARLY)",
         EARLY[0].load(Ordering::Relaxed),
         EARLY[1].load(Ordering::Relaxed) as f64 / 1e6
+    ) + &format!(
+        "; upload memory made anew so far {} times in {:.1} ms",
+        MADE[0].load(Ordering::Relaxed),
+        MADE[1].load(Ordering::Relaxed) as f64 / 1e3
     ) + &diff::line()
 }
 

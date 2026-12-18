@@ -60,7 +60,7 @@ struct Slot {
 
 /// Events kept, and stacks.
 const EVENTS: usize = 1 << 20;
-const STACKS: usize = 1 << 16;
+const STACKS: usize = 1 << 18;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
@@ -331,8 +331,9 @@ pub(crate) fn polled(at: usize, value: u64) {
     });
 }
 
-/// Threads of the title's that submit or present.
-static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Threads of the title's that submit or present, and those that wait for an object or set an event (its job
+/// threads: most of what a frame's chain is made of; with them a few of ours that wait for a fence).
+static TITLES: [AtomicU32; 40] = [const { AtomicU32::new(0) }; 40];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]

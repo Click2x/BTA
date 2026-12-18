@@ -130,6 +130,7 @@ if ($WarmFirst -ge 0) { $launch.WarmFirst = $WarmFirst }
 foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
+if ($WarmFirst -ge 0) { $launch.WarmFirst = $WarmFirst }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }

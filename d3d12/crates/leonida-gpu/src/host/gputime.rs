@@ -1,5 +1,5 @@
 //! BTA (8 Dec 2026): the title's GPU timestamps from the card's own clock
-//! (`LEONIDA_REAL_GPU_TIME=1`, the launcher's switch, or a switch of `LEONIDA_AB`; on by default on 9 Dec 2026 only).
+//! (`LEONIDA_REAL_GPU_TIME=1`, or as a switch of `LEONIDA_AB`).
 //!
 //! Without it every timestamp the title asks for is the CPU's time when the
 //! frame's last submission has landed, so each start/end pair it reads says

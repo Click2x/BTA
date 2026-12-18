@@ -114,6 +114,14 @@ const OUTPUT_ROW: usize = 0x615c100;
 const SCANOUT_RESERVATION: usize = 0x247ad4a;
 /// `vmovsd xmm1, [rip + disp32]`: the Settings screen's viewport, read from a 3840x2160 pair of its own in `.data`.
 const SETTINGS_VIEWPORT: usize = 0x58048d4;
+/// `vmovss xmm0, [rip + disp32]` and `vmovss xmm1, [rip + disp32]`: the title's fallback screen size, a 3840.0 /
+/// 2160.0 float pair in `.rdata`, taken when the rectangle it asks for (rva 0x4f21e60) comes back empty, as it does
+/// here. Left at 3840x2160 with another output, it put the map cursor at a third of the screen and stretched the
+/// pause menu (owner, 16 Dec). Same-length fix: convert the patched mode row's integers instead
+/// (`vcvtsi2ss xmm0, xmm0, dword [rip + row]`, then `xmm1` from `row + 4`); neither touches the flags the jumps after
+/// them read.
+const FALLBACK_WIDTH: usize = 0x22b18e1;
+const FALLBACK_HEIGHT: usize = 0x22b18f7;
 
 /// The size [`OUTPUT_ENV`] asks for, if it is one the mode table can hold: even, 1280x720 to 7680x4320.
 fn parse_output(text: &str) -> Option<(u32, u32)> {
@@ -137,6 +145,8 @@ fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
     let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
     let reservation = |bytes: u32| [&[0xB9][..], &bytes.to_le_bytes()].concat();
     let viewport = (OUTPUT_ROW as i64 - (SETTINGS_VIEWPORT as i64 + 8)) as i32;
+    // rip-relative displacement from an 8-byte instruction at `at` to the mode row's width (+0) or height (+4).
+    let to_row = |at: usize, plus: i64| (OUTPUT_ROW as i64 + plus - (at as i64 + 8)) as i32;
     vec![
         OwnedPatch {
             what: "output: the 3840x2160 mode row",
@@ -156,7 +166,294 @@ fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
             expect: vec![0xC5, 0xFB, 0x10, 0x0D, 0x10, 0xF0, 0x13, 0x05],
             new: [&[0xC5, 0xFB, 0x10, 0x0D][..], &viewport.to_le_bytes()].concat(),
         },
+        OwnedPatch {
+            what: "output: the fallback screen width",
+            rva: FALLBACK_WIDTH,
+            expect: vec![0xC5, 0xFA, 0x10, 0x05, 0x03, 0x8B, 0xEA, 0x03],
+            new: [&[0xC5, 0xFA, 0x2A, 0x05][..], &to_row(FALLBACK_WIDTH, 0).to_le_bytes()].concat(),
+        },
+        OwnedPatch {
+            what: "output: the fallback screen height",
+            rva: FALLBACK_HEIGHT,
+            expect: vec![0xC5, 0xFA, 0x10, 0x0D, 0xF1, 0x8A, 0xEA, 0x03],
+            new: [&[0xC5, 0xF2, 0x2A, 0x0D][..], &to_row(FALLBACK_HEIGHT, 4).to_le_bytes()].concat(),
+        },
     ]
+}
+
+/// Leonida: on unless `0` (default on since 16 Dec, owner). Lays the title's menus and HUD out at their designed (3840x2160) proportions on the
+/// [`OUTPUT_ENV`] size and fixes the pause map to match ([`crate::hudscale`], ported from VODKA, GPL-3.0). Owner,
+/// 16 Dec: at 2560x1440 the button hints came out 1.5x. Only with [`OUTPUT_ENV`]; takes the place of [`UI_4K_ENV`].
+pub(crate) const HUD_SCALE_ENV: &str = "LEONIDA_HUD_SCALE";
+
+/// BTA (17 Dec, TEST, off unless set): `LEONIDA_RT_QUALITY=<gi>,<reflections>,<bvh>` (each 0 low .. 3 ultra, or `-`
+/// to keep the title's): at the entry of `frame_settings_mgr_apply(manager, block, flag)` the three fields are written
+/// into the block the title is about to make current (offsets 0x4a8, 0x4c4, 0x4f8 of the 0x6F8-byte block, from VODKA
+/// `larp-game/src/settings.rs`, GPL-3.0, where they are marked untested; VODKA notes a crash after changing
+/// reflections during play, so here they are only written as the title applies its settings). To measure what each
+/// costs; not a player setting.
+pub(crate) const RT_QUALITY_ENV: &str = "LEONIDA_RT_QUALITY";
+
+/// See [`RT_QUALITY_ENV`]. Returns 1 if the entry was hooked.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn rt_quality(base: usize, text: &str) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+    const APPLY: usize = 0x1D70C40;
+    const ENTRY: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55]; // push r15; push r14; push r13
+    const FIELDS: [u32; 3] = [0x4a8, 0x4c4, 0x4f8];
+    // Either three values (global illumination, reflections, structures) or `offset:value` pairs (hex offset in the
+    // 0x6F8-byte block, 4-byte aligned, value 0-3; e.g. 4b4:3,4a8:0 for lighting and global illumination).
+    let pairs: Vec<(u32, u32)> = if text.contains(':') {
+        text.split(',')
+            .filter_map(|p| {
+                let (o, v) = p.split_once(':')?;
+                let o = u32::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()?;
+                let v = v.trim().parse::<u32>().ok().filter(|&n| n <= 3)?;
+                (o % 4 == 0 && (0x460..0x6f8).contains(&o)).then_some((o, v))
+            })
+            .collect()
+    } else {
+        let values: Vec<Option<u32>> = text.split(',').map(|v| v.trim().parse::<u32>().ok().filter(|&n| n <= 3)).collect();
+        if values.len() != 3 {
+            vec![]
+        } else {
+            FIELDS.iter().zip(&values).filter_map(|(f, v)| v.map(|v| (*f, v))).collect()
+        }
+    };
+    if pairs.is_empty() {
+        tracing::warn!(text, "{RT_QUALITY_ENV} wants three values 0-3 or -, e.g. 3,1,-, or offset:value pairs, e.g. 4b4:3");
+        return 0;
+    }
+    // SAFETY: inside the mapped image; only read here.
+    let now = unsafe { std::slice::from_raw_parts((base + APPLY) as *const u8, ENTRY.len()) };
+    if now != ENTRY {
+        tracing::warn!(?now, "{RT_QUALITY_ENV}: the settings apply entry is not the expected bytes; nothing patched");
+        return 0;
+    }
+    // SAFETY: the PE header of the mapped image.
+    let size = unsafe {
+        let pe = *((base + 0x3c) as *const u32) as usize;
+        *((base + pe + 0x50) as *const u32) as usize
+    };
+    let start = (base + size + 0xffff) & !0xffff;
+    let Some(mem) = (0..0x4000).find_map(|i| {
+        let at = start + (0x4000 + i) * 0x10000;
+        // SAFETY: asks for a free range; nothing is written yet.
+        let p = unsafe { VirtualAlloc(at as *const _, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) };
+        (!p.is_null()).then_some(p as usize)
+    }) else {
+        tracing::warn!("{RT_QUALITY_ENV}: no memory near the title; nothing patched");
+        return 0;
+    };
+    let mut cave = Vec::new();
+    for (field, v) in &pairs {
+        // mov dword [rdx + field], v
+        cave.extend([0xc7, 0x82]);
+        cave.extend(field.to_le_bytes());
+        cave.extend(v.to_le_bytes());
+    }
+    cave.extend(ENTRY);
+    let back = base + APPLY + ENTRY.len();
+    cave.push(0xe9);
+    let next = mem + cave.len() + 4;
+    cave.extend(((back as i64 - next as i64) as i32).to_le_bytes());
+    // SAFETY: the block just made, executable and writable, larger than the stub.
+    unsafe { std::ptr::copy_nonoverlapping(cave.as_ptr(), mem as *mut u8, cave.len()) };
+    let mut jump = vec![0xe9];
+    jump.extend(((mem as i64 - (base + APPLY + 5) as i64) as i32).to_le_bytes());
+    jump.push(0x90);
+    let p = Patch { what: "RT quality fields at settings apply (BTA test)", rva: APPLY, expect: &ENTRY, new: &jump };
+    // SAFETY: forwarded from this function's contract.
+    let done = unsafe { apply(base, &p) };
+    tracing::warn!(text, done, "{RT_QUALITY_ENV}: global illumination, reflections, ray-tracing structures written at each settings apply");
+    usize::from(done)
+}
+
+/// Writes [`crate::hudscale::plan`] for an output of `width` x `height`: all of it, or (any bytes not the expected
+/// ones) none. Returns how many patches were written.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn hud_scale(base: usize, width: u32, height: u32) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+    // SAFETY: the PE header of the mapped image.
+    let size = unsafe {
+        let pe = *((base + 0x3c) as *const u32) as usize;
+        *((base + pe + 0x50) as *const u32) as usize
+    };
+    // Fresh executable bytes just above the image, in rel32 reach (VODKA's alloc_near).
+    let start = (base + size + 0xffff) & !0xffff;
+    let Some(mem) = (0..0x4000).find_map(|i| {
+        let at = start + i * 0x10000;
+        // SAFETY: asks for a free range; nothing is written yet.
+        let p = unsafe {
+            VirtualAlloc(at as *const _, crate::hudscale::HUD_MEM, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        };
+        (!p.is_null()).then_some(p as usize)
+    }) else {
+        tracing::warn!("{HUD_SCALE_ENV}: no memory near the title for the HUD stubs; nothing patched");
+        return 0;
+    };
+    // 17 Dec (owner watching at 2560x1440): `u`, VODKA's UI composite projection and pixel size, put the opening
+    // cinematic off; without it the start screen, HUD, pause map and Settings are right. Left out by default.
+    let parts = std::env::var("LEONIDA_HUD_PARTS").unwrap_or_else(|_| "lfm".to_owned());
+    let plan = crate::hudscale::plan(width, height, mem - base, &parts);
+    for (rva, expect, new) in &plan {
+        // SAFETY: inside the mapped image or the block just made; only read here.
+        let now = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expect.len()) };
+        if now != &expect[..] || new.len() != expect.len() {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "{HUD_SCALE_ENV}: the bytes are not the expected ones; nothing patched");
+            return 0;
+        }
+    }
+    let done = plan
+        .iter()
+        .filter(|(rva, expect, new)| {
+            let p = Patch { what: "HUD scale (after VODKA)", rva: *rva, expect, new };
+            // SAFETY: forwarded from this function's contract.
+            unsafe { apply(base, &p) }
+        })
+        .count();
+    tracing::warn!(width, height, k = crate::hudscale::hud_k(width, height), patches = done, of = plan.len(), parts, "{HUD_SCALE_ENV}: menus and HUD at 4K proportions");
+    done
+}
+
+/// Leonida: EXPERIMENT (16 Dec, owner's 1.5x button hints at 1440p). `1` holds the title's UI size (two ints at
+/// [`UI_SIZE`], the size its menus and HUD lay themselves out in; the output size on Series X) at 3840x2160, the size
+/// they are designed for, from a thread that puts it back whenever the title writes another. Only with
+/// [`OUTPUT_ENV`]. VODKA (GPL-3.0, `crates/larp-ultrawide/src/patches.rs`) instead returns size x K from each of the
+/// 66 readers and sizes the UI plane to match; this asks whether the plain size alone is enough.
+pub(crate) const UI_4K_ENV: &str = "LEONIDA_UI_4K";
+/// The title's UI size: width, then height (`.data`; VODKA's `UI_SIZE`).
+const UI_SIZE: usize = 0x92d7924;
+
+/// Leonida: EXPERIMENT with [`UI_4K_ENV`]: readers of the UI size (indices into [`UI_READERS`], e.g. `0-32,40`) that
+/// read the output size instead (the patched mode row, [`OUTPUT_ROW`]): to find the ones that place things in output
+/// pixels (the pause map's markers came out 1.5x out from the corner with the UI size alone).
+pub(crate) const UI_REAL_ENV: &str = "LEONIDA_UI_REAL";
+
+/// Every instruction that reads the UI size through a rip-relative operand: (rva, its bytes, where its disp32
+/// starts, +0 width or +4 height). The list is VODKA's (`HUD_SITES`, GPL-3.0, skuza-oss/vodka), checked against
+/// this exe: each instruction's bytes are compared before it is changed.
+const UI_READERS: [(usize, &str, usize, i64); 66] = [
+    (0x323910e, "4c8d350fe80906", 3, 0),
+    (0x323911c, "4c8d2505e80906", 3, 4),
+    (0x5b6d756, "488d15cba17603", 3, 4),
+    (0x5b6d7bf, "488d0d5ea17603", 3, 0),
+    (0x1204ca, "c5fa2a0552741b09", 4, 0),
+    (0x1204e1, "c5f22a0d3f741b09", 4, 4),
+    (0x20b464, "c5f96e05bcc40c09", 4, 4),
+    (0x20b46c, "c4e3792205aec40c0901", 5, 0),
+    (0x73c7c0, "c5fa2a055cb1b908", 4, 0),
+    (0x73c7c8, "c5f22a0d58b1b908", 4, 4),
+    (0x961776, "8b05ac619708", 2, 4),
+    (0x96177c, "448b0da1619708", 3, 0),
+    (0xcab820, "8b05fec06208", 2, 0),
+    (0xcab828, "8b05fac06208", 2, 4),
+    (0x156b7a7, "c5fa2a0575c1d607", 4, 0),
+    (0x156b7d7, "c5f22a0d49c1d607", 4, 4),
+    (0x17c0bfa, "3b05246db107", 2, 0),
+    (0x17c0c08, "3b051a6db107", 2, 4),
+    (0x1833fe3, "c5f22a0d3d39aa07", 4, 4),
+    (0x1833fed, "c5fa2a052f39aa07", 4, 0),
+    (0x1a4b883, "c5f96e0599c08807", 4, 0),
+    (0x1a4b88f, "c4e37922058fc0880701", 5, 4),
+    (0x1edb02d, "8b0df5c83f07", 2, 4),
+    (0x1edb046, "8b05d8c83f07", 2, 0),
+    (0x1edc2b4, "448b0d6db63f07", 3, 4),
+    (0x1edc2bb, "448b0562b63f07", 3, 0),
+    (0x1fb4e38, "8b35e62a3207", 2, 0),
+    (0x1fb4e3e, "8b2de42a3207", 2, 4),
+    (0x23402dd, "c5f96e053f76f906", 4, 0),
+    (0x23402f3, "c4e37922352b76f90601", 5, 4),
+    (0x25d3945, "8b05dd3fd006", 2, 4),
+    (0x25d394b, "448b0dd23fd006", 3, 0),
+    (0x25efad0, "8b054e7ece06", 2, 0),
+    (0x25efae0, "8b05427ece06", 2, 4),
+    (0x2627eef, "8b052ffaca06", 2, 0),
+    (0x2627ef5, "8b0d2dfaca06", 2, 4),
+    (0x27f6bc7, "8b35570dae06", 2, 0),
+    (0x27f6bcd, "8b3d550dae06", 2, 4),
+    (0x28c0794, "c5f22a058871a106", 4, 0),
+    (0x28c07b1, "c5f22a0d6f71a106", 4, 4),
+    (0x28edcbb, "c5f96e05619c9e06", 4, 0),
+    (0x28edd00, "c4e37922051e9c9e0601", 5, 4),
+    (0x28fde4a, "8b1dd89a9d06", 2, 4),
+    (0x28fde50, "8b2dce9a9d06", 2, 0),
+    (0x32bcf46, "c5fa2a05d6a90106", 4, 0),
+    (0x32bcf56, "c5f22a0dcaa90106", 4, 4),
+    (0x32be26d, "c5f22a05af960106", 4, 0),
+    (0x32be275, "c5f22a0dab960106", 4, 4),
+    (0x3a00051, "c5f96e05cb788d05", 4, 0),
+    (0x3a00086, "c4e379220598788d0501", 5, 4),
+    (0x3c2dd60, "c5fa2a05bc9b6a05", 4, 0),
+    (0x3c2dd68, "c5f22a0db89b6a05", 4, 4),
+    (0x4f21f00, "8b05225a3b04", 2, 4),
+    (0x4f21f10, "8b050e5a3b04", 2, 0),
+    (0x5b67adc, "448b0d45fe7603", 3, 4),
+    (0x5b67ae3, "448b053afe7603", 3, 0),
+    (0x5b67bba, "448b0d67fd7603", 3, 4),
+    (0x5b67bc1, "448b055cfd7603", 3, 0),
+    (0x5b6d9ca, "c5fa2a35529f7603", 4, 0),
+    (0x5b6d9d2, "c5fa2a3d4e9f7603", 4, 4),
+    (0x5bc2a2c, "8b1df24e7103", 2, 0),
+    (0x5bc2a32, "8b2df04e7103", 2, 4),
+    (0x5bfa640, "8b05ded26d03", 2, 0),
+    (0x5bfa648, "448b05d9d26d03", 3, 4),
+    (0x5efbd20, "8b05febb3d03", 2, 0),
+    (0x5efbd28, "8b05fabb3d03", 2, 4),
+];
+
+/// The patches behind [`UI_REAL_ENV`] for the readers `pick` names.
+fn ui_real_patches(pick: &str) -> Vec<OwnedPatch> {
+    let mut want = [false; 66];
+    for part in pick.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+            for i in a..=b.min(65) {
+                want[i] = true;
+            }
+        }
+    }
+    UI_READERS
+        .iter()
+        .zip(want)
+        .filter(|(_, w)| *w)
+        .map(|(&(rva, hex, at, plus), _)| {
+            let old: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
+            let disp = (OUTPUT_ROW as i64 + plus - (rva + old.len()) as i64) as i32;
+            let mut new = old.clone();
+            new[at..at + 4].copy_from_slice(&disp.to_le_bytes());
+            OwnedPatch { what: "UI size reader: the output size", rva, expect: old, new }
+        })
+        .collect()
+}
+
+/// Starts the thread behind [`UI_4K_ENV`]: every 50 ms, if the UI size is set and not 3840x2160, it is made so.
+fn hold_ui_size_4k(base: usize) {
+    let at = base + UI_SIZE;
+    let run = move || {
+        let (w, h) = (at as *mut i32, (at + 4) as *mut i32);
+        let mut puts = 0u32;
+        loop {
+            // SAFETY: two aligned ints in the title's writable .data, for the life of the process.
+            unsafe {
+                let (cw, ch) = (w.read_volatile(), h.read_volatile());
+                if cw > 0 && ch > 0 && (cw, ch) != (3840, 2160) {
+                    w.write_volatile(3840);
+                    h.write_volatile(2160);
+                    puts += 1;
+                    if puts <= 5 || puts.is_power_of_two() {
+                        tracing::warn!(was_w = cw, was_h = ch, puts, "{UI_4K_ENV}: UI size put back to 3840x2160");
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    std::thread::Builder::new().name("ui size 4k".into()).spawn(run).ok();
 }
 
 /// A patch whose bytes are computed at load time.
@@ -406,9 +703,27 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
                 tracing::warn!(width, height, "{OUTPUT_ENV}: experimental, the title's largest output mode is changed");
                 // SAFETY: forwarded from this function's contract.
                 applied += unsafe { apply_all(base, &output_patches(width, height)) };
+                // On by default (owner, 16 Dec); `0` turns it off.
+                if std::env::var_os(HUD_SCALE_ENV).is_none_or(|v| v != "0") {
+                    // SAFETY: forwarded from this function's contract.
+                    applied += unsafe { hud_scale(base, width, height) };
+                } else if std::env::var_os(UI_4K_ENV).is_some_and(|v| v == "1") {
+                    hold_ui_size_4k(base);
+                    if let Some(pick) = std::env::var(UI_REAL_ENV).ok().filter(|v| !v.trim().is_empty()) {
+                        let chosen = ui_real_patches(&pick);
+                        tracing::warn!(pick, readers = chosen.len(), "{UI_REAL_ENV}: these UI-size readers read the output size");
+                        // SAFETY: forwarded from this function's contract.
+                        applied += unsafe { apply_all(base, &chosen) };
+                    }
+                }
             }
             None => tracing::warn!(text, "{OUTPUT_ENV} wants WIDTHxHEIGHT, even, from 1280x720 to 7680x4320"),
         }
+    }
+    // BTA (17 Dec, test): ray-tracing quality fields written into the settings block at each apply.
+    if let Ok(text) = std::env::var(RT_QUALITY_ENV) {
+        // SAFETY: forwarded from this function's contract.
+        applied += unsafe { rt_quality(base, &text) };
     }
     if own {
         if fsr {
@@ -563,7 +878,7 @@ mod tests {
             (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()))
         };
         let p = output_patches(2560, 1440);
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 5);
         assert_eq!((p[0].rva, pair(&p[0].expect), pair(&p[0].new)), (0x615c100, (3840, 2160), (2560, 1440)));
         // mov ecx, imm32: the title's own 0x4000000 before, 240 tiles of 64 KiB twice, to 2 MiB, after.
         assert_eq!(p[1].expect, [0xB9, 0, 0, 0, 0x04]);
@@ -571,6 +886,11 @@ mod tests {
         // The viewport's load reads the mode row: its displacement from the next instruction.
         assert_eq!(p[2].new, [0xC5, 0xFB, 0x10, 0x0D, 0x24, 0x78, 0x95, 0x00]);
         assert_eq!(0x58048d4 + 8 + 0x957824, 0x615c100);
+        // The fallback size converts the row's integers: width from +0, height from +4.
+        assert_eq!(p[3].new, [0xC5, 0xFA, 0x2A, 0x05, 0x17, 0xA8, 0xEA, 0x03]);
+        assert_eq!(p[4].new, [0xC5, 0xF2, 0x2A, 0x0D, 0x05, 0xA8, 0xEA, 0x03]);
+        assert_eq!(0x22b18e1 + 8 + 0x3eaa817, 0x615c100);
+        assert_eq!(0x22b18f7 + 8 + 0x3eaa805, 0x615c104);
         assert!(p.iter().all(|p| p.new.len() == p.expect.len() && p.new != p.expect));
     }
 
@@ -716,7 +1036,10 @@ mod tests {
         use crate::vipatch::{PATCHES, SCN_MEM_EXECUTE};
         // A made-up image: one section of code with the bytes each pattern names (its `??` as zeros), away
         // from the offsets known for the title, so each place is found by the search.
-        let mut image = vec![0xCCu8; 0x3000];
+        // (Room for every site, 0x100 each after 0x1010, in whole pages.)
+        let sites: usize = PATCHES.iter().map(|p| p.sites.len()).sum();
+        let code = (0x10 + sites * 0x100).next_multiple_of(0x1000);
+        let mut image = vec![0xCCu8; 0x1000 + code];
         let mut places = Vec::new();
         for (i, (patch, site)) in PATCHES
             .iter()
@@ -747,7 +1070,7 @@ mod tests {
             sections: vec![leonida_pe::SectionInfo {
                 name: ".text".to_owned(),
                 rva: 0x1000,
-                virtual_size: 0x2000,
+                virtual_size: code as u32,
                 file_offset: 0,
                 file_size: 0,
                 characteristics: SCN_MEM_EXECUTE,

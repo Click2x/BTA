@@ -43,6 +43,24 @@ static UNLOCKS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static UNLOCK_BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static UNLOCK_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
+/// Where the census's events go besides its counts (`leonida_gpu::title_buffer_event`): (memory, len, bind,
+/// mem_flags, event: 0 made, 1 let go, 2 a write lock on it closed). 0: nowhere.
+static SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets where the census's events go (the app's main).
+pub fn set_sink(sink: fn(usize, usize, u16, u16, u8)) {
+    SINK.store(sink as usize, Ordering::Release);
+}
+
+fn tell(memory: usize, len: usize, bind: u16, flags: u16, event: u8) {
+    let sink = SINK.load(Ordering::Acquire);
+    if sink != 0 {
+        // SAFETY: only `set_sink` stores here, a function of this signature.
+        let f: fn(usize, usize, u16, u16, u8) = unsafe { std::mem::transmute(sink) };
+        f(memory, len, bind, flags, event);
+    }
+}
+
 pub(crate) fn asked() -> bool {
     std::env::var_os(ENV).is_some_and(|v| !v.is_empty() && v != "0")
 }
@@ -78,6 +96,8 @@ extern "system" fn creating(buf: usize, init: usize) -> u64 {
             CREATED.fetch_add(1, Ordering::Relaxed);
             let mut map = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(memory, Object { len, bind, flags, closes: 0, closed_bytes: 0 });
+            drop(map);
+            tell(memory, len, bind, flags, 0);
         }
     }
     result
@@ -89,8 +109,10 @@ extern "system" fn releasing(parts: usize) -> u64 {
     if parts != 0 {
         // SAFETY: the parts record the title passed, alive for the call.
         let memory = unsafe { load::<u64>(parts + 0x18) } as usize;
-        if memory != 0 && OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory).is_some() {
+        let gone = if memory != 0 { OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory) } else { None };
+        if let Some(o) = gone {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            tell(memory, o.len, o.bind, o.flags, 1);
         }
     }
     f(parts)
@@ -107,13 +129,20 @@ extern "system" fn unlocking(lock: usize) -> u64 {
         UNLOCKS[m].fetch_add(1, Ordering::Relaxed);
         UNLOCK_BYTES[m].fetch_add(size as u64, Ordering::Relaxed);
         if ptr != 0 && mode != 1 {
-            let mut map = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-            match map.range_mut(..=ptr).next_back() {
-                Some((&start, o)) if ptr < start + o.len => {
-                    o.closes += 1;
-                    o.closed_bytes += size as u64;
+            let found = {
+                let mut map = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+                match map.range_mut(..=ptr).next_back() {
+                    Some((&start, o)) if ptr < start + o.len => {
+                        o.closes += 1;
+                        o.closed_bytes += size as u64;
+                        Some((start, o.len, o.bind, o.flags))
+                    }
+                    _ => None,
                 }
-                _ => {
+            };
+            match found {
+                Some((start, len, bind, flags)) => tell(start, len, bind, flags, 2),
+                None => {
                     UNLOCK_UNKNOWN.fetch_add(1, Ordering::Relaxed);
                 }
             }

@@ -25,13 +25,11 @@ macro_rules! toggled {
     ($name:literal) => {{
         #[cfg(feature = "diagnostics")]
         {
-            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-            match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
-            }) {
-                Ok(on) => *on,
-                Err(bit) => $crate::ab::on(*bit),
+            static FOLLOWS: $crate::ab::Follows = $crate::ab::Follows::new();
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            match FOLLOWS.bit($name) {
+                Some(bit) => $crate::ab::on(bit),
+                None => *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0")),
             }
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -53,13 +51,11 @@ macro_rules! asked {
     ($name:literal) => {{
         #[cfg(feature = "diagnostics")]
         {
-            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-            match BIT.get_or_init(|| match $crate::ab::bit($name) {
-                Some(bit) => Err(bit),
-                None => Ok($crate::switch::on($name)),
-            }) {
-                Ok(on) => *on,
-                Err(bit) => $crate::ab::on(*bit),
+            static FOLLOWS: $crate::ab::Follows = $crate::ab::Follows::new();
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            match FOLLOWS.bit($name) {
+                Some(bit) => $crate::ab::on(bit),
+                None => *ON.get_or_init(|| $crate::switch::on($name)),
             }
         }
         #[cfg(not(feature = "diagnostics"))]

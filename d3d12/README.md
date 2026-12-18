@@ -601,6 +601,14 @@ commits taken from elsewhere name the commit and its author.
   textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6).
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
+- **VODKA 0.7.0** (skuza-oss/vodka, by skuza; GPL-3.0-or-later), with the work it carries from
+  larpcity/larp and vodka-rdna and by SousaTrashBin, Jaerin, GIMZZY and Tequila: the host ray-tracing
+  structures built beside the title's own (`crates/leonida-gpu/src/bvh.rs`, `rt.rs`,
+  `LEONIDA_RT_HOST=shadow`, off), with its fixes (drop on an unbuilt structure, no compaction, fast trace
+  on top levels only, checked updates, every packed-index record read). And eight of its replacement
+  shaders (`shaders/replace` there; written by hand or made from its translations, larp's among them),
+  re-bound to this translator's views: `shaders/replace/README.md`, `LEONIDA_REPLACE`, off; the loader
+  (`crates/leonida-gpu/src/shader_replace.rs`) checks what VODKA's `shader_replace.rs` checks.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

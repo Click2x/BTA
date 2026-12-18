@@ -172,10 +172,25 @@ pub(super) fn key_of<'a>(
     key.finalize().to_hex()[..32].to_owned()
 }
 
+/// `key` ([`key_of`]) for a pipeline with a walked twin among its shaders: another key.
+fn walked_key(key: String, walked: bool) -> String {
+    if !walked {
+        return key;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(key.as_bytes());
+    hash.update(b"walked");
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let state = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.mask)), &state);
+        // BTA (14 Dec 2026), `LEONIDA_RT_WALK`: a walked twin (`Shader::walked`) has the title
+        // shader's hash: a key of its own, or the pipeline library hands back the other form's
+        // pipeline (every other key stays as it was).
+        let key = walked_key(key, shaders.iter().any(|s| s.walked));
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -390,6 +405,13 @@ pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Opti
         }
         _ => made_or_start(p),
     }
+}
+
+/// BTA (14 Dec 2026): the pipeline with the title's own structure walks
+/// (`super::host_pipeline_walked`, `LEONIDA_RT_WALK`); if it is not made, queued and `None` at
+/// once ([`made_or_start`]).
+pub(crate) fn walked(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    made_or_start(p)
 }
 
 /// The host pipeline if it is made; otherwise queued (on first use) and `None` at once, for a draw
@@ -800,6 +822,17 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BTA (14 Dec 2026), `LEONIDA_RT_WALK`: a walked twin's pipeline never shares a library key
+    /// with the other form's; every other key stays.
+    #[test]
+    fn a_walked_pipeline_has_a_key_of_its_own() {
+        let key = key_of([("compute", "6d7fe7745ab9c6d8", None)].into_iter(), "");
+        assert_eq!(walked_key(key.clone(), false), key);
+        let walked = walked_key(key.clone(), true);
+        assert_ne!(walked, key);
+        assert_eq!(walked.len(), 32);
+    }
 
     #[test]
     fn older_frames_cannot_reopen_a_pipeline_wait_budget() {

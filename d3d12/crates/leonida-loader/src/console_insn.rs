@@ -109,6 +109,118 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
+/// Whether an `insertq` or `extrq` with immediate fields is replaced the first time it faults by a jump to
+/// [`sse4a_stub`] (`LEONIDA_PATCH_SSE4A`, on unless `0`). 16 Dec street run (Intel, which lacks AMD's SSE4a): 3,400
+/// exceptions a second, 90 % at one `insertq` of 16 bits at bit 16. After Ravana eade2c15d (rewrites such sites).
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// The `insertq`/`extrq` of `len` bytes at `at` (immediate form) as SSE2/SSE4.1 code at `stub` that does what the
+/// emulation does: the low quadword as the instruction leaves it, the high one zeroed. Byte-aligned fields only
+/// (`insertq` of 8, 16 or 32 bits at a multiple of its width; `extrq` of whole bytes); `None` for others, which stay
+/// emulated. No register but the destination changes, nor the flags (`lea`, not `sub`, moves the stack).
+fn sse4a_stub(at: usize, stub: usize, len: usize, what: ConsoleOnly) -> Option<Vec<u8>> {
+    let rex = |r: u8, b: u8| -> Vec<u8> {
+        let v = 0x40 | ((r >> 3) & 1) << 2 | ((b >> 3) & 1);
+        if v == 0x40 { vec![] } else { vec![v] }
+    };
+    let width = |n: u8| if n == 0 { 64 } else { n };
+    let mut c = Vec::new();
+    match what {
+        ConsoleOnly::Insertq { dst, src, reg: false, len: l, idx } => {
+            let l = width(l);
+            if idx as u32 + l as u32 > 64 || idx % l != 0 {
+                return None;
+            }
+            let k = idx / l;
+            c.extend([0x48, 0x8d, 0x64, 0x24, 0xf0]); // lea rsp, [rsp-16]
+            c.push(0xf3);
+            c.extend(rex(src, 0));
+            c.extend([0x0f, 0x7f, (src & 7) << 3 | 4, 0x24]); // movdqu [rsp], src
+            c.push(0x66);
+            c.extend(rex(dst, 0));
+            match l {
+                8 => c.extend([0x0f, 0x3a, 0x20, (dst & 7) << 3 | 4, 0x24, k]), // pinsrb dst, [rsp], k
+                16 => c.extend([0x0f, 0xc4, (dst & 7) << 3 | 4, 0x24, k]),       // pinsrw dst, [rsp], k
+                32 => c.extend([0x0f, 0x3a, 0x22, (dst & 7) << 3 | 4, 0x24, k]), // pinsrd dst, [rsp], k
+                _ => return None,
+            }
+            c.extend([0x48, 0x8d, 0x64, 0x24, 0x10]); // lea rsp, [rsp+16]
+        }
+        ConsoleOnly::Extrq { dst, src: None, len: l, idx } => {
+            let l = width(l);
+            if idx as u32 + l as u32 > 64 || idx % 8 != 0 || l % 8 != 0 {
+                return None;
+            }
+            // pslldq dst, 16 - (idx+len)/8; psrldq dst, 16 - len/8: bits idx.. of the low quadword at 0, all else 0
+            for (op, by) in [(7u8, 16 - (idx + l) / 8), (3, 16 - l / 8)] {
+                c.push(0x66);
+                c.extend(rex(0, dst));
+                c.extend([0x0f, 0x73, 0xc0 | op << 3 | (dst & 7), by]);
+            }
+            let end = stub + c.len();
+            c.extend(jump(end, at + len)?);
+            return Some(c);
+        }
+        _ => return None,
+    }
+    // movq dst, dst: the high quadword zeroed
+    c.push(0xf3);
+    c.extend(rex(dst_of(what), dst_of(what)));
+    c.extend([0x0f, 0x7e, 0xc0 | (dst_of(what) & 7) << 3 | (dst_of(what) & 7)]);
+    let end = stub + c.len();
+    c.extend(jump(end, at + len)?);
+    Some(c)
+}
+
+fn dst_of(what: ConsoleOnly) -> u8 {
+    match what {
+        ConsoleOnly::Insertq { dst, .. } | ConsoleOnly::Extrq { dst, .. } => dst,
+        _ => 0,
+    }
+}
+
+/// Replaces the `insertq`/`extrq` at `at` (its `code`, `len` bytes) by a jump to [`sse4a_stub`]: whether it did.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and the instruction there just faulted.
+unsafe fn patch_sse4a(at: usize, code: &[u8], len: usize, what: ConsoleOnly) -> bool {
+    if !(5..=7).contains(&len) || (at & 15) + len > 16 {
+        return false;
+    }
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let stub = *place + *used;
+    let (Some(body), Some(j)) = (sse4a_stub(at, stub, len, what), jump(at, stub)) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN {
+        return false;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code, whose
+    // replaced bytes after the jump (no-ops) are inside the one instruction, never jumped to.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        *used += body.len().next_multiple_of(16);
+        match len {
+            5 => patch(at, [code[0], code[1], code[2], code[3], code[4]], j),
+            6 => patch(at, [code[0], code[1], code[2], code[3], code[4], code[5]], [j[0], j[1], j[2], j[3], j[4], 0x90]),
+            _ => patch(
+                at,
+                [code[0], code[1], code[2], code[3], code[4], code[5], code[6]],
+                [j[0], j[1], j[2], j[3], j[4], 0x66, 0x90],
+            ),
+        }
+    }
+}
+
 /// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
@@ -379,6 +491,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
     let Some((what, len)) = decode::decode(code) else { return 0 };
+    let len_of_insn = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -498,6 +611,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
         ConsoleOnly::Extrq { dst, src, len, idx } => {
+            if src.is_none()
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, code, len_of_insn, what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, idx) = match src {
@@ -512,6 +633,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.High = 0;
         }
         ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+            if !reg
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, code, len_of_insn, what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];
@@ -538,6 +667,62 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs an [`sse4a_stub`] on (dst, src) loaded from memory and returns dst: a page of our own with a
+    /// prologue that loads the two registers, the stub, and a tail (where the stub jumps back) that stores dst.
+    fn run_sse4a(what: ConsoleOnly, d: u128, s: u128) -> u128 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let (dst, src) = match what {
+            ConsoleOnly::Insertq { dst, src, .. } => (dst, src),
+            ConsoleOnly::Extrq { dst, .. } => (dst, 15),
+            _ => unreachable!(),
+        };
+        let load = |r: u8, disp: u8| {
+            let mut v = vec![0xf3];
+            if r >= 8 { v.push(0x44); }
+            v.extend([0x0f, 0x6f, 0x41 | (r & 7) << 3, disp]); // movdqu xmmR, [rcx+disp]
+            v
+        };
+        // SAFETY: a page of our own, written, then run as a function of one pointer argument.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(p, 0);
+            let (tail, stub) = (p + 0x100, p + 0x200);
+            let mut pro = load(dst, 0);
+            pro.extend(load(src, 16));
+            pro.extend(jump(p + pro.len(), stub).unwrap());
+            std::ptr::copy_nonoverlapping(pro.as_ptr(), p as *mut u8, pro.len());
+            let body = sse4a_stub(tail - 6, stub, 6, what).unwrap();
+            std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+            let mut t = vec![0xf3];
+            if dst >= 8 { t.push(0x44); }
+            t.extend([0x0f, 0x7f, 0x01 | (dst & 7) << 3, 0xc3]); // movdqu [rcx], dst; ret
+            std::ptr::copy_nonoverlapping(t.as_ptr(), tail as *mut u8, t.len());
+            let f: extern "win64" fn(*mut u128) = std::mem::transmute(p);
+            let mut m = [d, s];
+            f(m.as_mut_ptr());
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            m[0]
+        }
+    }
+
+    #[test]
+    fn sse4a_stubs_do_what_the_emulation_does() {
+        let (d, s) = (0x1111_2222_3333_4444_5555_6666_7777_8888u128, 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0102_0304u128);
+        for (dst, src) in [(0u8, 1u8), (9, 10), (2, 12)] {
+            for (len, idx) in [(16u8, 16u8), (8, 24), (32, 32), (16, 48), (8, 0)] {
+                let what = ConsoleOnly::Insertq { dst, src, reg: false, len, idx };
+                let want = decode::insertq(d as u64, s as u64, len, idx) as u128;
+                assert_eq!(run_sse4a(what, d, s), want, "insertq {len}@{idx} xmm{dst},xmm{src}");
+            }
+            for (len, idx) in [(16u8, 16u8), (8, 8), (32, 32), (24, 8)] {
+                let what = ConsoleOnly::Extrq { dst, src: None, len, idx };
+                let want = decode::extrq(d as u64, len, idx) as u128;
+                assert_eq!(run_sse4a(what, d, s), want, "extrq {len}@{idx} xmm{dst}");
+            }
+        }
+        assert!(sse4a_stub(0x1000, 0x2000, 6, ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 12, idx: 4 }).is_none());
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {

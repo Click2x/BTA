@@ -60,6 +60,11 @@ pub(super) trait Work: Send {
     /// The line's thread stands with this in the line: what it waits for of
     /// it is to come first (`crate::list::thin::hurry_on`).
     fn hurry(&self) {}
+    /// Diagnostics: what an entry stands at ([`STOOD`]).
+    #[cfg(feature = "diagnostics")]
+    fn stands(_: &Self::Ask) -> usize {
+        1
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -275,8 +280,12 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    #[cfg(feature = "diagnostics")]
+                    let (at, began) = (state.items.front().map_or(0, |e| e.what.ask().as_ref().map_or(5, W::stands)), Instant::now());
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        #[cfg(feature = "diagnostics")]
+                        stood(at, began, false);
                     } else {
                         // What it stands at is mostly a list not translated
                         // yet, or a value that one of them writes: those in
@@ -291,6 +300,8 @@ impl<W: Work> Lane<W> {
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        #[cfg(feature = "diagnostics")]
+                        stood(at, began, out.timed_out());
                         if out.timed_out() {
                             break;
                         }
@@ -450,6 +461,20 @@ impl<W: Work> Lane<W> {
     }
 }
 
+/// Diagnostics: the line's thread standing, since the last line of the log, by what the line's oldest entry stood at:
+/// nothing in the line; (1) anything else; a list not translated; a memory value; a fence; an entry free to run, or a
+/// mapping. Times, microseconds, and looks a timeout ended.
+#[cfg(feature = "diagnostics")]
+static STOOD: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn stood(at: usize, began: Instant, timed_out: bool) {
+    let [times, us, outs] = &STOOD[at];
+    times.fetch_add(1, Relaxed);
+    us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    outs.fetch_add(u64::from(timed_out), Relaxed);
+}
+
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
 /// What the title's queues put in the line.
@@ -531,6 +556,16 @@ impl Work for Job {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn stands(ask: &Ask) -> usize {
+        match ask {
+            Ask::Lists(_) => 2,
+            Ask::Value(_) => 3,
+            Ask::Wait(..) => 4,
+            Ask::Alias(_) => 5,
+        }
+    }
+
     fn hurry(&self) {
         if let Job::Lists(_, recordings) = self {
             recordings.iter().for_each(|r| r.hurry());
@@ -597,22 +632,32 @@ impl Work for Job {
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
                 if !met {
+                    REFUSED[0].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    REFUSED[1].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    REFUSED[2].fetch_add(1, Relaxed);
+                    return Err(next);
+                }
+                if !crate::host::joinable(hosts(), &runs) {
+                    REFUSED[3].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Alias(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Alias(..) => {
+                REFUSED[4].fetch_add(1, Relaxed);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -753,6 +798,9 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// BTA (2026-12-13): why a submission was not joined to the one before it (`Job::take_along`): a value
+/// wait not met, a fence wait not met, the part or list limit, not joinable, another kind of job.
+static REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1078,6 +1126,19 @@ pub(super) fn present(
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let t: Vec<[f64; 3]> = STOOD.iter().map(|k| [0, 1, 2].map(|i| k[i].swap(0, Relaxed) as f64 / frames)).collect();
+        let say = |k: usize| format!("{:.2} ms in {:.1} ({:.1} timed out)", t[k][1] / 1000.0, t[k][0], t[k][2]);
+        tracing::info!(
+            "the line's thread stood per frame: with nothing in the line {}, at a list not translated {}, at a memory value {}, at a              fence {}, else {}",
+            say(0),
+            say(2),
+            say(3),
+            say(4),
+            say(5)
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     {
@@ -1105,6 +1166,12 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let r = REFUSED.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "submissions not joined to the one before, per frame, by why: a value wait not met {:.1}, a fence wait not met \
+         {:.1}, the part or list limit {:.1}, not joinable {:.1}, another kind of job {:.1}",
+        r[0], r[1], r[2], r[3], r[4]
     );
 }
 

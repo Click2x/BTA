@@ -1054,7 +1054,7 @@ fn note_first_use(key: &str) {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         // Where the run started (`LEONIDA_RUN_START`: `new` for the beginning of the game, or a label such as
-        // `save: after the heroine's robbery`): the stage map is read against it.
+        // `save: after Lucia's robbery`): the stage map is read against it.
         let start = std::env::var("LEONIDA_RUN_START").unwrap_or_else(|_| "unknown".to_owned());
         let _ = writeln!(f, "# run {now} start={start}");
         *file = Some(f);

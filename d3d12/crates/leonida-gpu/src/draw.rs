@@ -8,6 +8,37 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+/// Diagnostics (BTA, 14 Dec 2026; `LEONIDA_THIN_PROFILE=1`): time per call in parts of the draw path, for the
+/// list-translation profile ([`crate::list`]'s thin profile line). Spans nest (bind inside the others).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod dprof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static S: [[AtomicU64; 2]; 20] = [const { [const { AtomicU64::new(0) }; 2] }; 20];
+    const NAMES: [&str; 20] = ["bind", "bind: tables", "bind: root views on", "prepare (draw/mesh)", "execute_indirect", "dispatch", "dispatch_mesh", "bind: memory_ready", "tables: snapshot test", "tables: direct entries", "tables: fresh groups", "fresh: key hash", "fresh: hit, checked again", "fresh: new table", "fresh: hit, ready", "new: slots (all)", "new: constant lane", "new: view lane", "new: listed lane", "new: listed readable"];
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LEONIDA_THIN_PROFILE").is_ok_and(|v| v == "1"))
+    }
+    pub(crate) struct G(usize, Option<std::time::Instant>);
+    pub(crate) fn span(i: usize) -> G {
+        G(i, on().then(std::time::Instant::now))
+    }
+    impl Drop for G {
+        fn drop(&mut self) {
+            if let Some(t) = self.1 {
+                S[self.0][0].fetch_add(1, Relaxed);
+                S[self.0][1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+    pub(crate) fn line(frames: f64) -> String {
+        S.iter().enumerate().map(|(i, v)| {
+            let (n, ns) = (v[0].swap(0, Relaxed), v[1].swap(0, Relaxed));
+            format!("{} {:.0}/f {:.1} ms/f {:.2} us", NAMES[i], n as f64 / frames, ns as f64 / 1e6 / frames, ns as f64 / 1e3 / n.max(1) as f64)
+        }).collect::<Vec<_>>().join("; ")
+    }
+}
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use leonida_shader::resource::RootIndexedView;
@@ -1257,6 +1288,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Timing experiment (`LEONIDA_EXP_STALE_TABLES`, diagnostics): the last table made afresh in this list for a
+    /// plan's slot (plan, slot) -> first dynamic slot.
+    #[cfg(feature = "diagnostics")]
+    stale_tables: std::collections::HashMap<(usize, u8), u32>,
     /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
     /// of the record's words, the tested depth target and the side ([`entry_once`]): the list's epoch then, whether
     /// the view was of that depth target, and whether it showed an aliased texture.
@@ -1406,6 +1441,8 @@ impl State {
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
+        #[cfg(feature = "diagnostics")]
+        self.stale_tables.clear();
         self.entry_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1510,6 +1547,8 @@ impl State {
             _root_uav_slots: std::mem::take(&mut self.root_uav_slots),
         };
         self.fresh_tables.clear();
+        #[cfg(feature = "diagnostics")]
+        self.stale_tables.clear();
         self.entry_ready.clear();
         self.recording = 0;
         self.tables_gone = true;
@@ -2667,6 +2706,8 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.topology_set && self.topology == topology);
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -2896,6 +2937,14 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        // BTA diagnostics (15 Dec 2026, `LEONIDA_GRAPHICS_TIMES=1`): the pass that begins here, by its targets.
+        #[cfg(feature = "diagnostics")]
+        let pass = crate::host::progtime::passes_on().then(|| {
+            let first = views.iter().find_map(|(texture, _)| *texture).or(dsv.as_ref().map(|(texture, _)| *texture));
+            // SAFETY: a live host resource.
+            let (w, h) = first.map_or((0, 0), |t| unsafe { (t.GetDesc().Width, t.GetDesc().Height) });
+            format!("{} colour{} {w}x{h}", views.len(), if dsv.is_some() { " + depth" } else { "" })
+        });
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -2907,6 +2956,10 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(pass) = pass {
+            crate::host::progtime::pass(list, &pass);
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2919,12 +2972,16 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::gputime::viewport(v.Width as u32, v.Height as u32);
         }
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.viewports.as_slice() == viewports);
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.scissors.as_slice() == rects);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if scissor_test() {
@@ -2944,16 +3001,22 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.blend == factor.copied());
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.stencil == Some(reference));
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        #[cfg(feature = "diagnostics")]
+        fixed_call(self.depth_bounds == Some([min, max]));
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -3052,12 +3115,23 @@ impl State {
         if kind == leonida_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask.unwrap_or(0xf);
         }
+        // Always 0: added to user-data rows so they are not constants (`LEONIDA_USER_ROW_ZERO`).
+        if kind == leonida_shader::emit::USER_ZERO {
+            return 0;
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == leonida_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
         // The console grid of a packed program: the dispatch sets it (`pack_of`).
         if is_pack_word(kind) {
+            return 0;
+        }
+        // BTA (14 Dec 2026): the structure view a ray query traces names the host structure bound at
+        // `t<SLOT_RTAS + k>` (`bind`); the shader does not read the dword.
+        if (leonida_shader::emit::USER_RTAS..leonida_shader::emit::USER_RTAS + u32::from(leonida_shader::emit::RTAS_VIEWS))
+            .contains(&kind)
+        {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -3105,6 +3179,19 @@ impl State {
 
     /// The title address the view at dword `dword` of the table in root
     /// slot `slot` starts at, 0 without one.
+    /// BTA (14 Dec 2026): whether the view at (`slot`, `dword`) of the bound tables is a ray-tracing
+    /// structure's (dimension 11: its description holds the structure's address).
+    fn structure_view_at(&self, compute: bool, slot: u8, dword: u32) -> bool {
+        const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => matches!(
+                crate::descriptor::view(table + u64::from(dword) * 4),
+                Some(crate::descriptor::View::Shader(_, Some(desc))) if desc[1] == STRUCTURE
+            ),
+            _ => false,
+        }
+    }
+
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
         match self.roots_ref(compute).get(usize::from(slot)) {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
@@ -3175,6 +3262,8 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _span = dprof::span(3);
         // Why it does not run, if it does not (`crate::drops`).
         crate::drops::begin();
         #[cfg(feature = "diagnostics")]
@@ -3189,6 +3278,15 @@ impl State {
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
+        }
+        // BTA (17 Dec): Series X with FidelityFX forced: the world image under the interface (crate::xworld).
+        if crate::xworld::on() && crate::xworld::before_draw(list, &p.name, self.targets.first().copied()) {
+            self.replay(list);
+        }
+        // BTA (17 Dec, diagnostics): the storm's volume mask right after its draws (crate::rainprobe).
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::rainprobe::on() {
+            crate::rainprobe::before_draw(list, &p.name, self.targets.first().copied());
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -3281,6 +3379,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _span = dprof::span(0);
         // What the dynamic slots made from here on show is this list's to keep
         // (`crate::descriptor::host::keep_by_list`).
         let _keeping = crate::descriptor::host::keeping(list);
@@ -3387,11 +3487,37 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            // BTA (14 Dec 2026), `LEONIDA_RT_HOST=only`: the title's structures are not built; a
+            // program that still reads them by a view's address is listed, and dropped unless it
+            // traces ours too or `LEONIDA_RT_ONLY_READERS=run` (`crate::rt::title_structure_reader`). A builder program
+            // is not expected (its calls are not made): counted.
+            if crate::rt::only() {
+                if crate::pipeline::is_builder(self.pipeline as This) {
+                    crate::rt::builder_dispatch();
+                }
+                let reads = t.host.user_data.iter().any(|u| {
+                    u.root == RootType::Other(leonida_shader::emit::USER_VIEW_ADDRESS)
+                        && self.structure_view_at(compute, u.slot, u.dword)
+                });
+                // (A program converted to trace our structures, `USER_RTAS + k`, is never dropped.)
+                let converted = t.host.user_data.iter().any(|u| {
+                    matches!(u.root, RootType::Other(kind) if (leonida_shader::emit::USER_RTAS
+                        ..leonida_shader::emit::USER_RTAS + u32::from(leonida_shader::emit::RTAS_VIEWS))
+                        .contains(&kind))
+                });
+                if reads && crate::rt::title_structure_reader(&stage.shader.hash, converted) {
+                    return false;
+                }
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            let made = {
+                #[cfg(feature = "diagnostics")]
+                let _span = dprof::span(1);
+                self.tables(list, &t.tables, &t.host.half_views, compute)
+            };
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -3414,6 +3540,8 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
+                #[cfg(feature = "diagnostics")]
+                let _span_mr = dprof::span(7);
                 let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
@@ -3434,6 +3562,14 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    // BTA (14 Dec 2026): the triangle pool's and the instance tables' heap slots
+                    // (`POOL-CONTRACT.md`; `rt_pool_word`).
+                    if let RootType::Other(kind) = u.root
+                        && rt_pool_kind(kind)
+                    {
+                        values[u.index as usize] = self.rt_pool_word(list, compute, kind, u.slot, u.dword);
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -3463,6 +3599,8 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let _span_rv = dprof::span(2);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for (at, &(slot, param)) in views.iter().enumerate() {
                     if srv && slot == leonida_shader::emit::SLOT_MEMORY {
@@ -3495,6 +3633,25 @@ impl State {
                             Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
                             None => once!("a shader inspects table view kinds without a view heap set"),
                         }
+                        continue;
+                    }
+                    if srv && leonida_shader::emit::is_rtas_slot(slot) {
+                        // BTA (14 Dec 2026), `LEONIDA_RT_SITES`: the host top level of the title's
+                        // structure the view of user-data kind `USER_RTAS + k` names (`crate::rt`);
+                        // none built yet (or no host ray tracing): the dispatch is dropped, on every
+                        // GPU (an unbuilt structure removes the device).
+                        let kind = leonida_shader::emit::USER_RTAS + u32::from(slot - leonida_shader::emit::SLOT_RTAS);
+                        let title = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == RootType::Other(kind))
+                            .map_or(0, |u| self.view_address(compute, u.slot, u.dword));
+                        let Some(gpu) = crate::rt::tlas(list, title) else {
+                            return false;
+                        };
+                        // An open list; the structure lives while the list holds it.
+                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu);
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
@@ -3571,6 +3728,12 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.cache.side_changed(true);
+    }
+
+    /// BTA (14 Dec 2026): passes of the host ray-tracing structures (`crate::rt`) set a compute
+    /// root signature and pipeline of their own on the list, as the clamp does ([`State::clamped`]).
+    pub(crate) fn host_compute_lost(&mut self) {
+        self.clamped();
     }
 
     /// Sets a root view (`kind`: constant buffer, shader resource or
@@ -3713,6 +3876,35 @@ impl State {
         // An open list; the slot is in the bound view heap.
         self.put_table(&list.list, compute, param, handle);
         true
+    }
+
+    /// BTA (14 Dec 2026), the translated 6d7f's triangle pool (`POOL-CONTRACT.md`): for user-data
+    /// kind `USER_RT_POOL`, the pool (`crate::rt::pool_view`); for `USER_RT_COPIES + k`, the
+    /// instance table of the top level the view at (`slot`, `dword`) names
+    /// (`crate::rt::copies_view`), the same view `USER_RTAS + k` reads. A raw view of it in a
+    /// dynamic slot of the bound view heap, given back with the list's others: the slot's index
+    /// plus 1. 0 (the program's fallback): none, no view heap, or no free slot.
+    fn rt_pool_word(&mut self, list: &HostList, compute: bool, kind: u32, slot: u8, dword: u32) -> u32 {
+        let view = if kind == leonida_shader::emit::USER_RT_POOL {
+            crate::rt::pool_view(list)
+        } else {
+            crate::rt::copies_view(list, self.view_address(compute, slot, dword))
+        };
+        let Some(view) = view else { return 0 };
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            return 0;
+        };
+        let Some(index) = crate::host::table_slots(host, 1) else {
+            crate::drops::note(host.refusal(1));
+            return 0;
+        };
+        self.dynamic.push((std::ptr::from_ref(heap) as usize, host.id(), index, 1));
+        host.raw_at(index, &view.buffer, view.at, view.len);
+        index + 1
     }
 
     /// Binds a root SRV as a one-view table
@@ -5012,6 +5204,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(feature = "diagnostics")]
+        let _span = dprof::span(5);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -5054,6 +5248,15 @@ impl State {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
+        }
+        // BTA (14 Dec 2026), `LEONIDA_RT_WALK`: the same program with the title's own structure
+        // walks, while the switch is on (`crate::pipeline::host_pipeline_walked`).
+        let p = crate::pipeline::host_pipeline_walked(self.pipeline as This).unwrap_or(p);
+        // BTA (17 Dec): Series X with FidelityFX forced: the bloom reads the render-size image (crate::xworld).
+        #[cfg(windows)]
+        if crate::xworld::on() {
+            // (Copies only: nothing bound changes.)
+            crate::xworld::before_dispatch(list, &p.name, [x, y, z]);
         }
         crate::drops::begin();
         if !self.bind(list, p, true) {
@@ -5129,10 +5332,21 @@ impl State {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let timed = crate::host::progtime::begin(list);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(stage) = p.stages.first() {
+            crate::host::progtime::end(list, timed, &stage.shader.hash);
+        }
         self.dispatched(p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // BTA (17 Dec): the upscaled image's corner back after the bloom's second pass (crate::xworld).
+        #[cfg(windows)]
+        if crate::xworld::on() {
+            crate::xworld::after_dispatch(list, &p.name);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
@@ -5529,6 +5743,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        #[cfg(feature = "diagnostics")]
+        let _span = dprof::span(6);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -5774,6 +5990,8 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        #[cfg(feature = "diagnostics")]
+        let span_snap = dprof::span(8);
         for group in &plan.groups {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
@@ -5818,7 +6036,11 @@ impl State {
         }
         // (A view of unordered access a storing stage has that is not gone through here was
         // declared nowhere: `views_untold`.)
+        #[cfg(feature = "diagnostics")]
+        drop(span_snap);
         let storing = STORES.get();
+        #[cfg(feature = "diagnostics")]
+        let span_direct = dprof::span(9);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -5828,6 +6050,10 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        drop(span_direct);
+        #[cfg(feature = "diagnostics")]
+        let _span_fresh = dprof::span(10);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -5889,6 +6115,8 @@ impl State {
             // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
             // table's address (tagged: a heap object is aligned, a table is on 32 bytes).
             let content = content_tables();
+            #[cfg(feature = "diagnostics")]
+            let span_key = dprof::span(11);
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -5904,6 +6132,8 @@ impl State {
                 (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0)
             };
             // The title's own slots of this table.
+            #[cfg(feature = "diagnostics")]
+            drop(span_key);
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -5935,16 +6165,29 @@ impl State {
                         if *depth {
                             TESTED_DEPTH.set((reader.3, true));
                         }
+                        #[cfg(feature = "diagnostics")]
+                        drop(dprof::span(14));
                         made.push((slot, first * 32));
                         continue;
                     }
                     again = Some((list.epoch(), list.deferred_steps()));
                 }
+                #[cfg(feature = "diagnostics")]
+                let _span_again = dprof::span(12);
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 let mut aliased = false;
+                // (`table_recheck_skip`: an entry this list has up to date is left at that.)
+                let recheck_skip = self.recording != 0 && table_recheck_skip();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if recheck_skip
+                        && u.kind == ResourceType::Srv
+                        && let Some(was) = rechecked(list, self.recording, handle)
+                    {
+                        aliased |= was;
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         aliased |= readable(list, u.kind, &view);
                     }
@@ -5988,6 +6231,18 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            // Timing experiment (BTA 14 Dec, Fable; `LEONIDA_AB` switch `LEONIDA_EXP_STALE_TABLES`): a table
+            // that would be made afresh is not; the last one made in this list for the same plan and slot is bound
+            // instead (groups without unordered access only). The picture is wrong while on: what making
+            // tables afresh costs the frame at most.
+            #[cfg(feature = "diagnostics")]
+            if !group.has_uav
+                && crate::ab::pick("LEONIDA_EXP_STALE_TABLES") == Some(true)
+                && let Some(&old) = self.stale_tables.get(&(std::ptr::from_ref(plan) as usize, slot))
+            {
+                made.push((slot, old * 32));
+                continue;
+            }
             let Some(first) = crate::host::table_slots(host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -5995,7 +6250,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            let _span_new = dprof::span(13);
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false, title: title_first });
+            #[cfg(feature = "diagnostics")]
+            self.stale_tables.insert((std::ptr::from_ref(plan) as usize, slot), first);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -6014,9 +6273,13 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            #[cfg(feature = "diagnostics")]
+            views_only::count(recording, std::ptr::from_ref(heap) as u64, table, n, |k| half.contains(&(slot, k * 8)));
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                #[cfg(feature = "diagnostics")]
+                let _span_slot = dprof::span(15);
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
@@ -6024,6 +6287,8 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    let _span_listed = dprof::span(18);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -6044,7 +6309,11 @@ impl State {
                             let before = (list.epoch(), list.deferred_steps());
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
+                            #[cfg(feature = "diagnostics")]
+                            let span_lr = dprof::span(19);
                             let aliased = readable(list, kind, &view);
+                            #[cfg(feature = "diagnostics")]
+                            drop(span_lr);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -6080,6 +6349,8 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        #[cfg(feature = "diagnostics")]
+                        let _span_c = dprof::span(16);
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -6103,6 +6374,8 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        #[cfg(feature = "diagnostics")]
+                        let _span_v = dprof::span(17);
                         match halved(self, slot, k * 8) {
                             Some(shown) => host.make_at(index, &shown),
                             None => host.make_at(index, &view),
@@ -6209,6 +6482,39 @@ impl State {
         out
     }
 
+    /// BTA (17 Dec, test `LEONIDA_RAIN_FRESH=1`): the constant and buffer views of the storm volume mask's
+    /// tables (pixel shader 29c858db8053e16c) brought up to date at this list's submission, not by the heap
+    /// pass a frame late (the mask stayed empty while its view block's copy differed from title memory).
+    #[cfg(feature = "diagnostics")]
+    fn rain_fresh(&self, list: &HostList) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("LEONIDA_RAIN_FRESH").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.name.contains("pixel 29c858db8053e16c") {
+            return;
+        }
+        for stage in &p.stages {
+            for u in &stage.translated().used {
+                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(false).get(usize::from(u.slot)))
+                else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else { continue };
+                let range = match &view {
+                    View::Constant(a, n) => Some((*a, u64::from(*n))),
+                    v => crate::descriptor::host::buffer_range(v),
+                };
+                if let Some((a, n)) = range.filter(|r| r.1 > 0)
+                    && let Some(shadow) = crate::shadow::find_any(a, n)
+                {
+                    shadow.refresh(list, a, n);
+                }
+            }
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6218,6 +6524,8 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        #[cfg(feature = "diagnostics")]
+        self.rain_fresh(list);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::fg::hudless_wanted() {
@@ -6236,12 +6544,20 @@ impl State {
                 (vertices, first)
             };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            list.note_op(|| self.op_text(format!("draw {count}x{instances} topology {}", self.topology), false));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            // BTA (17 Dec): Series X full detail: the tonemap again at the output size (crate::xworld).
+            #[cfg(windows)]
+            if crate::xworld::on()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && crate::xworld::after_draw(list, &p.name, self.targets.first().copied(), [count, instances, from, first_instance])
+            {
+                self.replay(list);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6505,6 +6821,8 @@ impl State {
             && let Some(l7) = crate::indirect::batch::enhanced_list(&list.list)
         {
             crate::indirect::batch::global_sync(&l7, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_ALL_SHADING);
+            #[cfg(feature = "diagnostics")]
+            crate::host::switches::EXEC_SYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // BTA (2026-12-07), timing experiment: `LEONIDA_AB=<s>,LEONIDA_EXP_NO_TITLE_WAITS` leaves out every one
         // of the title's waits for all shader writes while on (an upper bound of what they cost; the picture may
@@ -6714,6 +7032,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _span = dprof::span(4);
         // Why it does not run, if it does not: counted by the caller
         // (`crate::drops`, the row of indirect executions).
         crate::drops::begin();
@@ -6745,6 +7065,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
+        };
+        // BTA (14 Dec 2026), `LEONIDA_RT_WALK`: as in `dispatch`.
+        let p = if kind == DISPATCH {
+            crate::pipeline::host_pipeline_walked(self.pipeline as This).unwrap_or(p)
+        } else {
+            p
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -6799,6 +7125,24 @@ impl State {
             },
             None => None,
         };
+        #[cfg(feature = "diagnostics")]
+        if kind != DISPATCH {
+            let pending = args.writes_pending_in(arguments as usize, (arguments + len) as usize);
+            let mode = indirect_zero::skip_mode();
+            let nothing = indirect_zero::count(list, kind, max, arguments, len, count, (args.written(), pending), mode != 0);
+            // Timing experiment (BTA 15 Dec; `LEONIDA_AB` switch `LEONIDA_EXP_SKIP_EMPTY_INDIRECT`): an indirect
+            // draw of one record and no count whose record reads as drawing nothing now, and that this list's
+            // shaders did not write, is not bound and not made. The picture may be wrong while on (the record
+            // may be written later: by the title, by a copy of its at submission, by a submission in the air).
+            // (`=2`: only in a buffer no shader was ever declared to write; what is skipped so is read again
+            // when its list is submitted, and counted if it draws something then.)
+            if nothing && (mode == 1 || mode == 2 && !args.written()) {
+                if mode == 2 {
+                    indirect_zero::skipped(list, kind, arguments);
+                }
+                return true;
+            }
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| match pack {
                 Some(pack) => pack_signature(&p.root, pack),
@@ -7033,6 +7377,8 @@ impl State {
             });
         #[cfg(not(feature = "diagnostics"))]
         let emptied = false;
+        #[cfg(feature = "diagnostics")]
+        let timed = if kind == DISPATCH { crate::host::progtime::begin(list) } else { None };
         if !emptied {
             // SAFETY: an open list with everything set; the scratch buffer and
             // host copies are kept alive by the list, and the signature is cached.
@@ -7046,6 +7392,10 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             };
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(stage) = p.stages.first() {
+            crate::host::progtime::end(list, timed, &stage.shader.hash);
         }
         // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_EMPTY_INDIRECT`): after each of the title's
         // mesh executions one more of the same signature, whose record launches nothing (a buffer of
@@ -7119,6 +7469,13 @@ fn thread_dimensions() -> bool {
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+/// BTA (14 Dec 2026): user-data kinds of the triangle pool and the instance tables
+/// (`POOL-CONTRACT.md`, `rt_pool_word`).
+fn rt_pool_kind(kind: u32) -> bool {
+    use leonida_shader::emit::{RTAS_VIEWS, USER_RT_COPIES, USER_RT_POOL};
+    kind == USER_RT_POOL || (USER_RT_COPIES..USER_RT_COPIES + u32::from(RTAS_VIEWS)).contains(&kind)
 }
 
 /// Whether `kind` is one of the three dwords of a packed program's console grid.
@@ -7676,6 +8033,249 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// Whether a table found again that is gone through again leaves out the entries the list has up to date
+/// (`LEONIDA_TABLE_RECHECK_SKIP=1`; off by default; `LEONIDA_AB=<s>,LEONIDA_TABLE_RECHECK_SKIP` by turns).
+///
+/// BTA (14 Dec 2026). A table found again by a reader that has not read it at this epoch of the list had
+/// every entry looked up and brought up to date again ([`readable`]): 8,300 tables a frame at the shop,
+/// 25 ms of the list threads (run cs-split). The tables made afresh leave a view at that while the list
+/// has it up to date (`Listed::ready`: read for a shader at this epoch of the list with this depth target
+/// tested, [`crate::host::HostList::epoch`]); with the switch the entries of a table found again do the
+/// same, by the same note, and note it when they bring a view up to date. Left to the whole path: what a
+/// stage writes, the entries a shader picks by index, a view of an aliased texture with
+/// [`list_alias_exact`], a view the recording has not made, and one whose staging was put off.
+fn table_recheck_skip() -> bool {
+    crate::asked!("LEONIDA_TABLE_RECHECK_SKIP")
+}
+
+/// Since the last line, with [`table_recheck_skip`]: entries left as the list had them, entries brought
+/// up to date and noted so.
+pub(crate) static RECHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// With [`table_recheck_skip`]: the entry at `handle`, read by a shader, as the tables made afresh have
+/// theirs (the listed views in [`State::tables`]). Whether it shows an aliased texture; `None`: not done
+/// here.
+fn rechecked(list: &HostList, recording: u64, handle: u64) -> Option<bool> {
+    let words = crate::descriptor::record_at(handle)?;
+    let mut listed = crate::descriptor::host::listed_of(recording, words)?;
+    let tested = TESTED_DEPTH.get();
+    if listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+        if listed.aliased && list_alias_exact() {
+            return None;
+        }
+        if listed.ready.2 {
+            TESTED_DEPTH.set((tested.0, true));
+        }
+        RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+        return Some(listed.aliased);
+    }
+    let view = crate::descriptor::view(handle)?;
+    let _ = crate::residency::take_staging_deferred();
+    TESTED_DEPTH.set((tested.0, false));
+    let aliased = readable(list, ResourceType::Srv, &view);
+    let depth = TESTED_DEPTH.get().1;
+    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+    if !crate::residency::take_staging_deferred() {
+        listed.ready = (list.epoch(), tested.0, depth);
+        listed.aliased = aliased;
+        crate::descriptor::host::note_listed(recording, words, listed);
+        RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(aliased)
+}
+
+/// Diagnostics (BTA, 15 Dec 2026; `LEONIDA_THIN_PROFILE=1`): of the tables made afresh, how many hold the
+/// views (not the constant buffers) of a table made afresh earlier in the same recording, at the same
+/// places in it: what a template of a table's views, copied whole, would find again. Nothing is changed.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod views_only {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// Since the last line: tables made afresh, their slots, their slots that are not constant buffers;
+    /// tables whose views were seen in the recording, those tables' slots that are not constant buffers;
+    /// tables with no slot but constant buffers.
+    static N: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    thread_local! {
+        /// The recording, and the views-only keys of the tables it made afresh.
+        static SEEN: std::cell::RefCell<(u64, std::collections::HashSet<u64>)> = std::cell::RefCell::new((0, Default::default()));
+    }
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LEONIDA_THIN_PROFILE").is_ok_and(|v| v == "1"))
+    }
+    pub(super) fn count(recording: u64, heap: u64, table: u64, n: u32, halved: impl Fn(u32) -> bool) {
+        if !on() {
+            return;
+        }
+        let mut h = super::RecordHash(heap ^ u64::from(n) << 48);
+        let mut views = 0u64;
+        for k in 0..n {
+            // SAFETY: a descriptor slot in title memory, as the table's key reads it.
+            let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+            // (A constant buffer's record: kind 1 in the top two bits of its third word, `crate::descriptor`.)
+            if words[0] == crate::descriptor::VIEW_TAG && words[2] >> 30 == 1 {
+                h.add([u32::MAX - 1, k, 0]);
+                continue;
+            }
+            views += 1;
+            h.add(words);
+            if halved(k) {
+                h.add([u32::MAX, 0, k]);
+            }
+        }
+        let again = SEEN.with_borrow_mut(|seen| {
+            if seen.0 != recording {
+                seen.0 = recording;
+                seen.1.clear();
+            }
+            !seen.1.insert(h.0)
+        });
+        for (i, v) in [1, u64::from(n), views, u64::from(again && views > 0), if again { views } else { 0 }, u64::from(views == 0)].into_iter().enumerate() {
+            N[i].fetch_add(v, Relaxed);
+        }
+    }
+    pub(crate) fn line(frames: f64) -> String {
+        let n = N.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
+        format!(
+            "{:.0} tables made afresh of {:.0} slots, {:.0} of them not constant buffers; {:.0} tables held the views of one made earlier in \
+             their recording, at the same places ({:.0} slots a template would copy whole); {:.0} tables of constant buffers only",
+            n[0], n[1], n[2], n[3], n[4], n[5]
+        )
+    }
+}
+
+/// Diagnostics (BTA, 15 Dec 2026; `LEONIDA_DRAWS_BY_PASS=1` or `LEONIDA_THIN_PROFILE=1`): of the indirect
+/// draws, those whose record (one record, no count) or whose count reads as drawing nothing in title memory
+/// when the call is translated, and of those the ones this list's shaders wrote since (what the card will
+/// read is then not what is read here). It only reads; nothing of the translation changes.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod indirect_zero {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// Since the last line: indirect draws; with one record and no count; of those reading as nothing, and
+    /// as nothing but written by the list's shaders; with a count; of those the count reading 0, and 0 but
+    /// written by the list's shaders.
+    static N: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LEONIDA_DRAWS_BY_PASS").is_ok_and(|v| v == "1") || std::env::var("LEONIDA_THIN_PROFILE").is_ok_and(|v| v == "1")
+        })
+    }
+    /// Whether it is a draw of one record and no count that reads as drawing nothing and that the list's
+    /// shaders did not write. `copy`: whether shaders were ever declared to write the record's buffer, and
+    /// whether a submission not copied back yet may be writing the record.
+    pub(super) fn count(
+        list: &super::HostList,
+        kind: u32,
+        max: u32,
+        arguments: u64,
+        len: u64,
+        count: Option<u64>,
+        copy: (bool, bool),
+        asked: bool,
+    ) -> bool {
+        if !on() && !asked {
+            return false;
+        }
+        N[0].fetch_add(1, Relaxed);
+        // (Pages that are not there read as zeros.)
+        let read = |at: u64| {
+            let mut words = [0u32; 3];
+            crate::host::copy_mapped(words.as_mut_ptr().cast(), at as *const u8, 12, false);
+            words
+        };
+        match count {
+            Some(at) => {
+                N[4].fetch_add(1, Relaxed);
+                if read(at)[0] == 0 {
+                    N[5 + usize::from(list.shaders_wrote_since(at, 4))].fetch_add(1, Relaxed);
+                }
+            }
+            None if max == 1 => {
+                N[1].fetch_add(1, Relaxed);
+                let w = read(arguments);
+                // Draws: vertices or indices, then instances. Mesh dispatches: three group counts.
+                let nothing = w[0] == 0 || w[1] == 0 || kind == 10 && w[2] == 0;
+                if nothing {
+                    let written = list.shaders_wrote_since(arguments, len);
+                    N[2 + usize::from(written)].fetch_add(1, Relaxed);
+                    N[7].fetch_add(u64::from(copy.0), Relaxed);
+                    N[8].fetch_add(u64::from(copy.1), Relaxed);
+                    return !written;
+                }
+            }
+            None => {}
+        }
+        false
+    }
+    /// 0: off; 1: `LEONIDA_EXP_SKIP_EMPTY_INDIRECT` is on; 2: on and set to `2`. Asked wherever lists are
+    /// translated ([`crate::list`]) as well, so that `LEONIDA_AB` sees it followed where nothing is drawn
+    /// indirectly (the menus: run cs-skipab was void for that).
+    pub(crate) fn skip_mode() -> u8 {
+        if !crate::asked!("LEONIDA_EXP_SKIP_EMPTY_INDIRECT") {
+            return 0;
+        }
+        static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TWO.get_or_init(|| std::env::var("LEONIDA_EXP_SKIP_EMPTY_INDIRECT").is_ok_and(|v| v.trim() == "2")) { 2 } else { 1 }
+    }
+
+    /// With mode 2: the records skipped, by their list of ours (kind, address), until it is submitted.
+    static SKIPPED: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<(u32, u64)>>>> = std::sync::Mutex::new(None);
+    static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Since the last line, mode 2: records skipped, read again at their list's submission, drawing something then.
+    static MISSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn nothing_at(kind: u32, arguments: u64) -> bool {
+        let mut w = [0u32; 3];
+        crate::host::copy_mapped(w.as_mut_ptr().cast(), arguments as *const u8, 12, false);
+        w[0] == 0 || w[1] == 0 || kind == 10 && w[2] == 0
+    }
+
+    pub(super) fn skipped(list: &super::HostList, kind: u32, arguments: u64) {
+        MISSED[0].fetch_add(1, Relaxed);
+        ANY.store(true, Relaxed);
+        let mut all = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+        // (By the host's list object: ours is moved when its submission takes it.)
+        let key = windows::core::Interface::as_raw(&list.list) as usize;
+        all.get_or_insert_with(Default::default).entry(key).or_default().push((kind, arguments));
+    }
+
+    /// The list is submitted (its steps are about to run), or with `forget` reset: its skipped records
+    /// are read again.
+    pub(crate) fn submitted(list: usize, forget: bool) {
+        if !ANY.load(Relaxed) {
+            return;
+        }
+        let Some(records) = SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|all| all.remove(&list)) else {
+            return;
+        };
+        if forget {
+            return;
+        }
+        MISSED[1].fetch_add(records.len() as u64, Relaxed);
+        MISSED[2].fetch_add(records.iter().filter(|&&(kind, at)| !nothing_at(kind, at)).count() as u64, Relaxed);
+    }
+
+    pub(crate) fn line(frames: f64) -> Option<String> {
+        if ANY.load(Relaxed) {
+            let m = MISSED.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
+            tracing::info!(
+                "empty indirect draws skipped in buffers no shader writes per frame (LEONIDA_EXP_SKIP_EMPTY_INDIRECT=2): {:.0} skipped, \
+                 {:.0} read again when their list was submitted, {:.1} of them drew something then (missed)",
+                m[0], m[1], m[2]
+            );
+        }
+        on().then(|| {
+            let n = N.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
+            format!(
+                "{:.0} indirect draws; {:.0} of one record and no count: {:.0} read as drawing nothing when translated and {:.0} more so but \
+                 written by their list's shaders (of both, {:.0} in a buffer shaders were ever declared to write, {:.0} under a submission \
+                 not copied back yet); {:.0} with a count: {:.0} counts read 0 and {:.0} more so but written by their list's shaders",
+                n[0], n[1], n[2], n[3], n[7], n[8], n[4], n[5], n[6]
+            )
+        })
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -7698,8 +8298,9 @@ struct FreshTable {
 /// they hold, the slots made for the first are bound for the others in the list, and the title's own slots of each
 /// place are still made a table's, out of the queue of textures picked by index, and the textures read made in place
 /// ([`title_slots_tabled`]). From crossducking/RAZDA4A-XEN (GPL-3.0), its content-addressed tables (wave 15's notes:
-/// the tables' mirroring 24.8 ms a frame to 4.4-10.6); written here anew. Off unless `LEONIDA_CONTENT_TABLES=1`; by
-/// turns under A/B.
+/// the tables' mirroring 24.8 ms a frame to 4.4-10.6); written here anew. On in dev from 15 to 16 Dec 2026 (BTA, the owner's
+/// call). Off again unless `LEONIDA_CONTENT_TABLES=1` since 16 Dec 2026: known-good settings after the owner's play (the
+/// picture runs showed nothing against it); by turns under A/B.
 fn content_tables() -> bool {
     crate::asked!("LEONIDA_CONTENT_TABLES")
 }
@@ -7888,6 +8489,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
                 SHADER_RESOURCE
             };
             crate::list::ensure_state(list, *resource as This, state);
+            // BTA (17 Dec, diagnostics): `LEONIDA_DUMP_READS=1`: textures shaders read are saved with the targets.
+            #[cfg(feature = "diagnostics")]
+            if crate::switch::on("LEONIDA_DUMP_READS") {
+                crate::capture::note_target(*resource as This);
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -8074,8 +8680,19 @@ fn describe(view: Option<&View>) -> String {
     };
     match view {
         None => "no view".into(),
-        Some(v @ View::Shader(r, _)) => texture(*r as This)
-            .unwrap_or_else(|| format!("buffer {:?}", crate::descriptor::host::buffer_range(v))),
+        Some(v @ View::Shader(r, d)) => texture(*r as This).unwrap_or_else(|| {
+            // BTA (17 Dec): the object and whether it has buffer bytes, when no range is found (the rain's
+            // particle view read "buffer None").
+            match crate::descriptor::host::buffer_range(v) {
+                Some(range) => format!("buffer {range:?}"),
+                None => format!(
+                    "buffer None of {:#x} bytes {:?} desc {:x?}",
+                    *r as usize,
+                    crate::resource::buffer_bytes(*r as crate::object::This).map(|b| b.1),
+                    d
+                ),
+            }
+        }),
         Some(v @ View::Unordered(r, ..)) => match texture(*r as This) {
             Some(t) => format!("uav texture {t}"),
             None => format!(
@@ -8083,21 +8700,56 @@ fn describe(view: Option<&View>) -> String {
                 crate::descriptor::host::buffer_range(v)
             ),
         },
-        Some(View::Placed(u, r, d)) => format!(
-            "placed uav={u} dim {} {}x{} f{} layout {:#x} at {:#x}",
-            r[0],
-            u64::from(r[4]) | u64::from(r[5]) << 32,
-            r[6],
-            r[8],
-            r[11],
-            u64::from(d[10]) | u64::from(d[11]) << 32
-        ),
+        Some(View::Placed(u, r, d)) => {
+            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let width = u64::from(r[4]) | u64::from(r[5]) << 32;
+            // BTA (17 Dec): a buffer of 64 bytes or less shows the title's bytes as floats (the rain streak draws'
+            // per-frame matrix).
+            let small = if r[0] == 1 && width <= 64 && crate::texture::committed(at as *const u8, width as usize) {
+                // SAFETY: `width` committed bytes of title memory.
+                let b = unsafe { std::slice::from_raw_parts(at as *const u8, width as usize) };
+                let f: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                // And the host copy of it now (before this submission's refresh): whether one holds it, and how many
+                // bytes differ.
+                let copy = crate::shadow::find_any(at, width).and_then(|s| s.copy_bytes(at, width as usize));
+                let differ = copy.as_ref().map(|c| c.iter().zip(b).filter(|(x, y)| x != y).count());
+                #[cfg(windows)]
+                if width == 64 {
+                    crate::rainprobe::MATRIX.store(at, std::sync::atomic::Ordering::Relaxed);
+                }
+                format!(" holds {f:?} copy differs {differ:?}")
+            } else {
+                String::new()
+            };
+            format!(
+                "placed uav={u} dim {} {}x{} f{} layout {:#x} at {:#x}{small}",
+                r[0], width, r[6], r[8], r[11], at
+            )
+        }
         // The first four values, as a colour rectangle's constants are.
         // BTA: all of the constants of the title's exposure (1392 bytes): which limits and curve it runs with.
         Some(View::Constant(address, 1392)) if crate::texture::committed(*address as *const u8, 1392) => {
             // SAFETY: 1392 committed bytes of title memory.
             let v = unsafe { (*address as *const [f32; 348]).read_unaligned() };
             format!("Exposure({address:#x}) {v:?}")
+        }
+        // BTA (17 Dec): a 480-byte view block whole (the rain streak draws' view-projection, registers 22-25).
+        Some(View::Constant(address, 480)) if crate::texture::committed(*address as *const u8, 480) => {
+            // SAFETY: 480 committed bytes of title memory.
+            let v = unsafe { (*address as *const [f32; 120]).read_unaligned() };
+            // SAFETY: as above.
+            let b = unsafe { std::slice::from_raw_parts(*address as *const u8, 480) };
+            let copy = crate::shadow::find_any(*address, 480).and_then(|s| s.copy_bytes(*address, 480));
+            let differ = copy.as_ref().map(|c| c.iter().zip(b).filter(|(x, y)| x != y).count());
+            #[cfg(windows)]
+            crate::rainprobe::VIEW.store(*address, std::sync::atomic::Ordering::Relaxed);
+            format!("Constant({address:#x}, 480) copy differs {differ:?} all {v:?}")
+        }
+        // BTA (17 Dec): a 128-byte block whole, as words: the rain streak draws' (offset, stride, index switch).
+        Some(View::Constant(address, 128)) if crate::texture::committed(*address as *const u8, 128) => {
+            // SAFETY: 128 committed bytes of title memory.
+            let v = unsafe { (*address as *const [u32; 32]).read_unaligned() };
+            format!("Constant({address:#x}, 128) words {v:x?}")
         }
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
@@ -8331,5 +8983,16 @@ mod wait_tests {
         state.waited = true;
         state.reset(std::ptr::null());
         assert!(!state.waited);
+    }
+}
+
+/// BTA (2026-12-09): a fixed-function state call (topology, viewports,
+/// scissors, blend factor, stencil reference, depth bounds), and whether it
+/// set what the list's state already held: what larp's #1557 leaves out.
+#[cfg(feature = "diagnostics")]
+fn fixed_call(repeat: bool) {
+    crate::copystat::add(crate::copystat::C::FixedCalls, 1);
+    if repeat {
+        crate::copystat::add(crate::copystat::C::FixedRepeats, 1);
     }
 }

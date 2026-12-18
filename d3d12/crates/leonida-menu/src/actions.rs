@@ -80,7 +80,7 @@ impl GameActions for Player {
                 let hook = hook()?;
                 (hook.ready)()?;
                 (hook.place)("vice").map(|_| ()).ok_or_else(|| {
-                    "No city position: set LEONIDA_VICE_CITY=x,y,z (docs/mod-menu.md).".into()
+                    "No Vice City position: set LEONIDA_VICE_CITY=x,y,z (docs/mod-menu.md).".into()
                 })
             }
             _ => NotYet.available(id),
@@ -116,7 +116,7 @@ impl GameActions for Player {
                 (hook.teleport)(to, HOLD_MS / 3).map(Some)
             }
             "teleport.vice" => {
-                let to = (hook.place)("vice").ok_or("No city position.")?;
+                let to = (hook.place)("vice").ok_or("No Vice City position.")?;
                 (hook.teleport)(to, HOLD_MS * 2).map(Some)
             }
             _ => NotYet.apply(id, value),

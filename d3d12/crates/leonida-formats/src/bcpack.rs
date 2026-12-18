@@ -264,6 +264,18 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, true)
+}
+
+/// [`decode`]; `two_threads` false: a BC6 or BC7 stream is decoded on this
+/// thread alone, as before ([`SIDE_BY_SIDE`]).
+pub fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    two_threads: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -283,10 +295,33 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     };
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
+    if two_threads && bc >= 6 && blocks >= SIDE_BY_SIDE {
+        return side_by_side(
+            bc,
+            src,
+            dst,
+            tables,
+            widths,
+            per,
+            blocks,
+            block,
+            &mut records,
+        );
+    }
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
+    blocks_of(bc, records, out, tables)
+}
+
+/// The blocks from their records, by format.
+fn blocks_of<'a>(
+    bc: u8,
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    tables: &Tables,
+) -> Result<(), Error> {
     let t = tables;
     match bc {
         1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
@@ -296,6 +331,143 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
+}
+
+/// From this many blocks on, a BC6 or BC7 stream's lanes are decoded on a thread of
+/// their own while this one builds the blocks behind them. Each half needs
+/// the one before it in its own order (the lanes' schedule, the blocks'
+/// references to earlier blocks), but not the other's: so a stream takes
+/// about as long as its slower half instead of both. (BTA 11 Dec: of BC7 on
+/// the title's streams the lanes are about two thirds; driving waits for
+/// its textures, and 3-4 of the 20 streaming workers were busy. BC1, BC4
+/// and BC5, whose blocks are quick to build, went slower so: 73 to 50 MB/s.)
+const SIDE_BY_SIDE: usize = 1024;
+
+/// Records written by the lane thread and read behind it: how many blocks'
+/// records are whole, published now and then.
+struct Shared {
+    records: *mut u8,
+    len: usize,
+    /// Whole blocks; `usize::MAX`: the lanes failed.
+    ready: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: the lane thread writes only records of blocks not yet published;
+// the other reads only published ones (release and acquire on `ready`).
+unsafe impl Sync for Shared {}
+
+/// [`Records`] that publish progress to the block thread.
+struct Publishing<'a> {
+    shared: &'a Shared,
+    per: usize,
+    said: usize,
+}
+
+impl Records for Publishing<'_> {
+    #[inline]
+    fn put(&mut self, at: usize, sym: u8) {
+        assert!(at < self.shared.len);
+        // SAFETY: in bounds; a record not yet published, which only this thread touches.
+        unsafe { *self.shared.records.add(at) = sym };
+    }
+
+    #[inline]
+    fn reached(&mut self, pos: usize) {
+        let blocks = pos / self.per;
+        if blocks >= self.said + 64 {
+            self.said = blocks;
+            self.shared
+                .ready
+                .store(blocks, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn side_by_side(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    block: usize,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+    let stride = widths.len() * per;
+    let shared = Shared {
+        records: records.as_mut_ptr(),
+        len: records.len(),
+        ready: 0.into(),
+    };
+    std::thread::scope(|scope| {
+        let lanes_done = scope.spawn(|| {
+            let mut next = src.iter().copied();
+            let mut sink = Publishing {
+                shared: &shared,
+                per,
+                said: 0,
+            };
+            let done = lanes_into(tables, widths, per, blocks, |_| next.next(), &mut sink);
+            shared.ready.store(
+                if done.is_ok() { blocks } else { usize::MAX },
+                Ordering::Release,
+            );
+            done
+        });
+        let failed = std::cell::Cell::new(false);
+        let records = (0..blocks).map_while(|i| {
+            let mut spins = 0u32;
+            loop {
+                let ready = shared.ready.load(Ordering::Acquire);
+                if ready == usize::MAX {
+                    failed.set(true);
+                    return None;
+                }
+                if ready > i {
+                    break;
+                }
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            // SAFETY: block `i`'s record is published and no longer written.
+            Some(unsafe {
+                std::slice::from_raw_parts(shared.records.add(i * stride).cast_const(), stride)
+            })
+        });
+        let built = blocks_of(bc, records, dst.chunks_exact_mut(block), tables);
+        let lanes = lanes_done
+            .join()
+            .unwrap_or(Err(Error("the lane thread failed")));
+        lanes?;
+        if failed.get() {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+        built
+    })
+}
+
+/// Where [`lanes_into`] puts its symbols, told as the lanes go on.
+trait Records {
+    fn put(&mut self, at: usize, sym: u8);
+    /// `pos` symbols of every lane are delivered.
+    fn reached(&mut self, pos: usize);
+}
+
+impl Records for [u8] {
+    #[inline]
+    fn put(&mut self, at: usize, sym: u8) {
+        self[at] = sym;
+    }
+
+    #[inline]
+    fn reached(&mut self, _: usize) {}
 }
 
 // Lanes.
@@ -320,10 +492,11 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    #[inline(always)]
+    fn step(&mut self, t: &Tables) {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
-                return Ok(());
+                return;
             };
             self.need = true;
             match self.phase {
@@ -349,7 +522,7 @@ impl Lane {
                     self.phase = 3;
                 }
             }
-            return Ok(());
+            return;
         }
         let mut x = self.x;
         if x < LOW
@@ -390,7 +563,6 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
@@ -419,11 +591,39 @@ fn lanes(
     widths: &[u8],
     per: usize,
     blocks: usize,
-    mut fetch: impl FnMut(usize) -> Option<u8>,
+    fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
+    lanes_into(t, widths, per, blocks, fetch, records)
+}
+
+/// [`lanes`], into any [`Records`].
+fn lanes_into<R: Records + ?Sized>(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut R,
+) -> Result<(), Error> {
+    // The lane count as a constant: the round's loop is unrolled.
+    match widths.len() {
+        12 => lanes_n::<12, R>(t, widths, per, blocks, fetch, records),
+        16 => lanes_n::<16, R>(t, widths, per, blocks, fetch, records),
+        _ => Err(Error("unsupported lane count")),
+    }
+}
+
+fn lanes_n<const N: usize, R: Records + ?Sized>(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    mut fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut R,
+) -> Result<(), Error> {
+    let mut lanes = [Lane::default(); N];
+    let lanes = &mut lanes[..];
     for (lane, &width) in lanes.iter_mut().zip(widths) {
         lane.width = width;
         lane.need = true;
@@ -439,7 +639,7 @@ fn lanes(
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -453,13 +653,14 @@ fn lanes(
             if !lane.stalled
                 && let Some(sym) = lane.out.take()
             {
-                records[at + j * per] = sym;
+                records.put(at + j * per, sym);
                 done |= bit;
                 moved = true;
             }
         }
         if done == full {
             pos += 1;
+            records.reached(pos);
             at += if pos.is_multiple_of(per) {
                 stride - per + 1
             } else {
@@ -1481,7 +1682,7 @@ mod tests {
                             left: 1,
                             ..Default::default()
                         };
-                        lane.step(&t).unwrap();
+                        lane.step(&t);
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
                             (lane.out, lane.x),
@@ -1575,6 +1776,58 @@ mod tests {
         }
     }
 
+    /// Times and checks the decoder on streams the title streamed, dumped on the
+    /// PC that runs it (`LEONIDA_BCPACK_DUMP` in the runtime; they never go in the
+    /// repository): `LEONIDA_BCPACK_DUMPED=<folder>`, and `LEONIDA_BCPACK_GOLD=<folder>`
+    /// for the outputs: written where missing, else compared byte for byte.
+    #[test]
+    #[ignore = "needs streams dumped from the title"]
+    fn dumped_streams() {
+        let dir = std::env::var_os("LEONIDA_BCPACK_DUMPED").expect("LEONIDA_BCPACK_DUMPED");
+        let gold = std::path::PathBuf::from(
+            std::env::var_os("LEONIDA_BCPACK_GOLD").expect("LEONIDA_BCPACK_GOLD"),
+        );
+        std::fs::create_dir_all(&gold).unwrap();
+        let t = Tables::builtin().unwrap();
+        let mut by: std::collections::BTreeMap<u8, (usize, usize, f64, usize)> = Default::default();
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let bytes = std::fs::read(&path).unwrap();
+            let bc = bytes[0];
+            let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let src = &bytes[8..];
+            let mut out = vec![0u8; size];
+            let runs = 3;
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                decode(bc, std::hint::black_box(src), &mut out, &t).unwrap();
+            }
+            let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            let g = gold.join(path.file_name().unwrap());
+            let e = by.entry(bc).or_default();
+            match std::fs::read(&g) {
+                Ok(want) => {
+                    e.3 += usize::from(want != out);
+                }
+                Err(_) => std::fs::write(&g, &out).unwrap(),
+            }
+            e.0 += 1;
+            e.1 += size;
+            e.2 += secs;
+        }
+        for (bc, (n, bytes, secs, bad)) in by {
+            println!(
+                "BC{bc}: {n} streams, {:.1} MB, {:.1} MB out/s, {bad} unlike the gold",
+                bytes as f64 / 1e6,
+                bytes as f64 / secs / 1e6
+            );
+        }
+    }
+
     /// Compares with reference outputs made outside the repository:
     /// `LEONIDA_BCPACK_TABLES` (the table file) and `LEONIDA_BCPACK_CASES`, a
     /// directory of `<name>.bc<n>` packed chunks with `<name>.out` beside them.
@@ -1618,7 +1871,11 @@ mod tests {
         assert_eq!(ix0.ix[1], [0; 16]);
         for (k, (_, ix)) in t.bc7.iter().enumerate().skip(1) {
             let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
-            assert!(ix.bits[1] == 0 && ix.ix[0][0] == widths, "entry {k}: {:?}", ix.ix);
+            assert!(
+                ix.bits[1] == 0 && ix.ix[0][0] == widths,
+                "entry {k}: {:?}",
+                ix.ix
+            );
         }
     }
 }

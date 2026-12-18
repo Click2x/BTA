@@ -146,6 +146,13 @@ pub const USER_PACK_GROUPS: u32 = 0x109;
 /// free; here it is [`USER_PACK_Y`].)
 pub const USER_PIXEL_MASK: u32 = 0x10a;
 
+/// BTA (2026-12-09, after larp #2811): a user-data dword the host always sets to 0, added to the
+/// row of every user-data read of a non-compute program under `LEONIDA_USER_ROW_ZERO=1`
+/// (`Lower::user_at`). On NVIDIA a read at a constant `cbufferLoadLegacy` row of a mesh-shader
+/// pipeline's pixel program sometimes returns an older draw's words (objects turn black, grey or
+/// flash over a session); a row the driver cannot know is always read right. Off by default.
+pub const USER_ZERO: u32 = 0x10b;
+
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
 /// `16 * i` to `16 * i + 15` (as RDNA's `PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1` hold them, in
@@ -218,6 +225,8 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// Inline ray queries (`crate::emit::sites`). (As VODKA 0.7.0, GPL-3.0.)
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
 }
 
 pub(crate) struct Types {
@@ -263,6 +272,47 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Entries of the loop report's buffer ([`loop_report_slot`]), a power of two; an entry is four
+/// dwords. (VODKA 0.7.0, GPL-3.0, larp-shader/src/emit/shader.rs:121-150, as are the three
+/// functions below and `Shader::report_loop`.)
+pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`loop_report_slot`].
+    pub(crate) static LOOP_REPORT_SLOT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The view-heap slot of the loop report's buffer (`super::loop_report`): the slot before the
+/// null slot every host view heap ends with ([`view_heap_limit`]), the same in every shader
+/// translated under one limit. A host view heap keeps it out of its dynamic slots while the
+/// report is on and shows the buffer there, writable (`leonida-gpu`'s `loopreport`). None
+/// without a limit: then nothing is stored.
+pub fn loop_report_slot() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(slot) = LOOP_REPORT_SLOT_HERE.get() {
+        return Some(slot);
+    }
+    view_heap_limit().checked_sub(1).filter(|&s| s > 0)
+}
+
+/// What the loop at console offset `offset` of program `hash` stores when a lane of it is
+/// stopped by the iteration limit: the entry it stores to, and the entry's dwords (the hash's
+/// halves, the offset, and the three exclusive-ored with a mark, by which [`loop_report_read`]
+/// tells an entry two programs wrote at once from a whole one).
+pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
+    let (hi, lo) = ((hash >> 32) as u32, hash as u32);
+    let entry = (lo ^ offset.wrapping_mul(0x9e37_79b1)) & (LOOP_REPORT_ENTRIES - 1);
+    (entry, [hi, lo, offset, hi ^ lo ^ offset ^ LOOP_REPORT_MARK])
+}
+
+const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
+
+/// The program and loop offset of a loop report entry, if it is whole ([`loop_report_entry`]).
+pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
+    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -531,6 +581,35 @@ impl Shader {
         h
     }
 
+    /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
+    /// (`crate::emit::sites::SLOT_RTAS`), made in the entry block. (As VODKA 0.7.0,
+    /// GPL-3.0, `emit/shader.rs` `rtas_handle`.)
+    pub fn rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // (shape 16: a ray-tracing structure)
+        let h = self.annotate(block, h, 16, 0);
+        // (not `RAW_BUFFERS`, which VODKA sets here: a structure is no raw buffer, and with no
+        // other raw buffer in the program dxil.dll refuses the flag, "Flags must match usage")
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -669,6 +748,26 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
+    /// Stores, in `block`, the loop report's entry of the loop at console offset `offset` of
+    /// program `hash` ([`loop_report_entry`]) through the view at `slot`
+    /// ([`loop_report_slot`]). Every lane that gets here stores the same dwords.
+    pub fn report_loop(&mut self, block: usize, slot: u32, hash: u64, offset: u32) {
+        let (entry, d) = loop_report_entry(hash, offset);
+        let slot = self.m.i32(slot);
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        // (not `flags::RAW_BUFFERS`: the validator does not count a view picked from the heap)
+        self.flags |= flags::RESOURCE_HEAP;
+        let at = self.m.i32(entry * 16);
+        let undef = self.m.undef(self.t.i32);
+        let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
+        let (all, align) = (self.m.i8(15), self.m.i32(4));
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
@@ -697,6 +796,20 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // LEONIDA_FAST_FLAGS=1: `fast` flags outside the position and depth
+        // cone (VODKA 0.7.0, GPL-3.0, shader.rs:875-884; its kinds 3, 4, 5
+        // and 17-19 kept as they are).
+        if super::lower::fast_flags_on() {
+            self.m.set_fast_flags(true);
+            let strict_outputs: Vec<u32> = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+                .map(|(id, _)| id as u32)
+                .collect();
+            self.m.set_strict_outputs(strict_outputs);
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -795,6 +908,17 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
+                    // type (tag 0) i32 (4), as the HLSL compiler declares one. (As VODKA 0.7.0.)
+                    let rtas = super::sites::is_rtas_slot(slot);
+                    let (u, shape, extra) = if rtas {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -802,16 +926,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1068,6 +1192,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

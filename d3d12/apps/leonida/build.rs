@@ -11,6 +11,7 @@
 //!
 //! From trustno1-coder/VIctory-NVIDIA (GPL-3.0-or-later), commit 0f0ada1 there.
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(leonida_pgo)");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

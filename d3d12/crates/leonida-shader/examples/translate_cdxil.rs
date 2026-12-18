@@ -6,6 +6,12 @@
 //! (`TRANSLATE_VALIDATE=1` with `--census` runs each translation through dxil.dll's validator and
 //! prints `INVALID` lines for the ones it refuses.)
 //!
+//! `LEONIDA_RT_SITES=<hash>,<hash>` (and `LEONIDA_RT_6D7F=1`, `LEONIDA_RT_SHADOWS=1`): as in a run
+//! (`leonida-gpu`'s `shader_cache`), the listed
+//! structure walks of these programs become host ray queries (`FormsFor::rt_sites`). Here a
+//! program's hash is the first 16 hex digits of its file's name, as `LEONIDA_SHADER_SAVE`
+//! names them.
+//!
 //! `translate_cdxil <out dir> <file.cdxil>...` writes `<stem>.dxil` (the
 //! translation) and `<stem>.s` (the console code in SP3 text, with the
 //! program's wave size, threads and LDS in a header) and prints a line of
@@ -68,7 +74,13 @@ fn main() {
         }
         let t = std::time::Instant::now();
         // `TRANSLATE_MESH_RECORDS=1`: as a writer of mesh dispatch records (`FormsFor::mesh_records`).
-        let forms = emit::FormsFor { mesh_records: std::env::var_os("TRANSLATE_MESH_RECORDS").is_some(), ..Default::default() };
+        let forms = emit::FormsFor {
+            mesh_records: std::env::var_os("TRANSLATE_MESH_RECORDS").is_some(),
+            rt_sites: rt_sites(&stem),
+            // `TRANSLATE_TEXEL_CENTRES=1`: level samples at texel centres (`FormsFor::texel_centres`).
+            texel_centres: std::env::var_os("TRANSLATE_TEXEL_CENTRES").is_some(),
+            ..Default::default()
+        };
         match emit::with_forms_for(forms, || emit::translate(&bytes)) {
             Ok(h) if census_only => {
                 #[cfg(windows)]
@@ -101,4 +113,31 @@ fn main() {
             Err(e) => println!("{stem}: {head} native_insts={native_insts} ERROR {e}"),
         }
     }
+}
+
+/// The program's hash when `LEONIDA_RT_SITES` names it and the translator lists it
+/// (`FormsFor::rt_sites`): the file's name begins with the hash.
+fn rt_sites(stem: &str) -> Option<u64> {
+    let hash = stem.get(..16)?;
+    // (`LEONIDA_RT_6D7F=1`: 6d7fe7745ab9c6d8 as if named, as in a run)
+    if hash == "6d7fe7745ab9c6d8" && std::env::var("LEONIDA_RT_6D7F").is_ok_and(|v| v.trim() == "1") {
+        return Some(0x6d7f_e774_5ab9_c6d8).filter(|&h| emit::rt_sites_listed(h));
+    }
+    // (`LEONIDA_RT_SHADOWS=1`: the shadow programs, as in a run)
+    const SHADOWS: [&str; 7] = [
+        "0873f80dd84a3c5c",
+        "32ed072b9f845048",
+        "559d9f0184e15fe3",
+        "17829ac71aab4e8d",
+        "a1b20bc47e3c9597",
+        "afeea48bbb9913ad",
+        "e8c962358d862e3f",
+    ];
+    if SHADOWS.contains(&hash) && std::env::var("LEONIDA_RT_SHADOWS").is_ok_and(|v| v.trim() == "1") {
+        return u64::from_str_radix(hash, 16).ok().filter(|&h| emit::rt_sites_listed(h));
+    }
+    let names = std::env::var("LEONIDA_RT_SITES").ok()?;
+    let named = names.split(',').map(|h| h.trim().to_ascii_lowercase()).any(|h| !h.is_empty() && hash.starts_with(h.as_str()) && h.len() >= 8);
+    let hash = u64::from_str_radix(hash, 16).ok()?;
+    (named && emit::rt_sites_listed(hash)).then_some(hash)
 }

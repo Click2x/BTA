@@ -308,6 +308,15 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     }
     let Some(feature) = dlss.feature.as_ref() else { return false };
     let mv = env_f("LEONIDA_DLSS_MV_SIGN", 1.0);
+    // BTA (2026-12-17): `LEONIDA_DLSS_MV_SCALE=<x>,<y>` multiplies the motion vector scale per axis (test switch for
+    // the Series X ghosting: motion in other units than pixels).
+    let mvs: [f32; 2] = std::env::var("LEONIDA_DLSS_MV_SCALE")
+        .ok()
+        .and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+        })
+        .unwrap_or([1.0, 1.0]);
     let jit = env_f("LEONIDA_DLSS_JITTER_SIGN", 1.0);
     let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), |r| r.as_raw());
     let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
@@ -320,8 +329,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("ExposureTexture"), raw(inputs.exposure));
         NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.X"), jit * inputs.jitter[0]);
         NVSDK_NGX_Parameter_SetF(p, name!("Jitter.Offset.Y"), jit * inputs.jitter[1]);
-        NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.X"), mv * scale(inputs.motion_scale[0]));
-        NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.Y"), mv * scale(inputs.motion_scale[1]));
+        NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.X"), mv * mvs[0] * scale(inputs.motion_scale[0]));
+        NVSDK_NGX_Parameter_SetF(p, name!("MV.Scale.Y"), mv * mvs[1] * scale(inputs.motion_scale[1]));
         NVSDK_NGX_Parameter_SetI(p, name!("Reset"), inputs.reset as c_int);
         NVSDK_NGX_Parameter_SetF(p, name!("Sharpness"), env_f("LEONIDA_DLSS_SHARPNESS", 0.0));
         NVSDK_NGX_Parameter_SetF(p, name!("DLSS.Pre.Exposure"), if inputs.pre_exposure > 0.0 { inputs.pre_exposure } else { 1.0 });

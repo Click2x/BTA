@@ -32,7 +32,7 @@
 //! and lands it (the fork marks the hashes stale instead, and loses those bytes;
 //! that Leonida's compare heals is read from `Host::card_before`, not measured).
 
-use super::{Arc, CARDED, EXACT, LOOSE, Shadow, WINDOW, buffers_read};
+use super::{Arc, EXACT, LOOSE, Shadow, WINDOW, buffers_read};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The state of a copy ([`Shadow::elide`]).
@@ -77,11 +77,17 @@ pub(super) fn on() -> bool {
 }
 
 /// `1`: a copy is promoted when nothing was uploaded to it while it was watched. `2`: also one whose
-/// uploaded pieces and fetched pieces are apart (`LEONIDA_COPYBACK_ELIDE=2`).
+/// uploaded pieces and fetched pieces are apart (`LEONIDA_COPYBACK_ELIDE=2`). `3` (10 Dec 2026): the title's own
+/// buffer objects made for shaders to write (`memlabel::shader_object`, so with the buffer census and
+/// `LEONIDA_EXP_GPU_BUFFERS_KIND=shader`), of any size, and uploads do not count against them: those bring what the
+/// title's copies and fills wrote, and only dwords that changed go up. Leaving out every such buffer from its first
+/// write (`LEONIDA_EXP_GPU_BUFFERS_OWNED`) drew a wall black in one film of three: what shaders write once and
+/// something else reads has to come back, and here it does, through the warm-up and the demotions.
 fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var(SWITCH).as_deref().map(str::trim) {
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 1,
     })
 }
@@ -96,6 +102,13 @@ fn min_bytes() -> u64 {
 /// The lowest start and the highest end of copies that are watched (`[0, 0]`: none), to let the
 /// readers that are not near one pass without a lock.
 static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The copies that are watched, by (start, id), with their ends; and the longest of them. Every list step that
+/// reads title memory asks for the ones it touches: going through all card-side copies for that took 23 ms a frame
+/// once small copies were watched too (`3`, 10 Dec 2026).
+type Watched = std::collections::BTreeMap<(u64, u64), (u64, std::sync::Weak<Shadow>)>;
+static WATCHED: std::sync::RwLock<Watched> = std::sync::RwLock::new(Watched::new());
+static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// Promoted copies, their bytes, demotions so far, and the declarations and bytes skipped since the last line.
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -136,7 +149,7 @@ impl Tracker {
 
     /// Pieces `[first, last)` were uploaded to the copy. Whether it is demoted for good.
     pub(super) fn upload(&mut self, mode: u8, promoted: bool, first: usize, last: usize) -> bool {
-        if first >= last {
+        if first >= last || mode == 3 {
             return false;
         }
         if mode == 1 {
@@ -224,11 +237,12 @@ fn demote_overlapping(start: u64, len: u64, skip: u64, why: &'static str) {
         return;
     }
     let copies: Vec<Arc<Shadow>> = {
-        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        carded
-            .values()
-            .filter_map(std::sync::Weak::upgrade)
-            .filter(|s| s.id != skip && s.start < end && s.start.saturating_add(s.len) > start)
+        let watched = WATCHED.read().unwrap_or_else(|e| e.into_inner());
+        let from = start.saturating_sub(LONGEST.load(Ordering::Relaxed));
+        watched
+            .range((from, 0)..(end, 0))
+            .filter(|((_, id), (to, _))| *id != skip && *to > start)
+            .filter_map(|(_, (_, weak))| weak.upgrade())
             .collect()
     };
     for shadow in copies {
@@ -295,14 +309,24 @@ pub(crate) fn log(frames: f64) {
 }
 
 impl Shadow {
+    /// Whether this copy is one the elision watches.
+    fn elide_watched(&self) -> bool {
+        if mode() == 3 {
+            return crate::memlabel::shader_object(self.start as usize, self.len as usize);
+        }
+        self.len >= min_bytes()
+    }
+
     /// A new copy (a title buffer's, in the card's memory): the bytes of the ones that are watched are noted.
-    pub(super) fn elide_note_bounds(&self) {
-        if !enabled() || self.window || self.card.is_none() || self.len < min_bytes() {
+    pub(super) fn elide_note_bounds(self: &Arc<Self>) {
+        if !enabled() || self.window || self.card.is_none() || !self.elide_watched() {
             return;
         }
         let end = self.start.saturating_add(self.len);
         let _ = BOUNDS[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(if cur == 0 { self.start } else { cur.min(self.start) }));
         BOUNDS[1].fetch_max(end, Ordering::Relaxed);
+        LONGEST.fetch_max(self.len, Ordering::Relaxed);
+        WATCHED.write().unwrap_or_else(|e| e.into_inner()).insert((self.start, self.id), (end, Arc::downgrade(self)));
     }
 
     /// Whether the declaration of shaders' writes here is left out: the copy is promoted and the elision on.
@@ -330,7 +354,7 @@ impl Shadow {
 
     /// `ranges` (offsets in the copy) went up to the card's side: the CPU wrote them.
     pub(super) fn elide_uploaded(&self, ranges: &[(usize, usize)]) {
-        if !enabled() || self.window || self.len < min_bytes() {
+        if !enabled() || self.window || mode() == 3 || !self.elide_watched() {
             return;
         }
         let state = self.elide.load(Ordering::Acquire);
@@ -351,7 +375,7 @@ impl Shadow {
 
     /// `ranges` (offsets in the copy) were fetched from the card's side: shaders wrote them. May promote.
     pub(super) fn elide_fetched(&self, ranges: &[(usize, usize)]) {
-        if self.window || self.len < min_bytes() || ranges.is_empty() || self.elide.load(Ordering::Acquire) != OBSERVING || self.card.is_none() {
+        if self.window || ranges.is_empty() || self.elide.load(Ordering::Acquire) != OBSERVING || self.card.is_none() || !self.elide_watched() {
             return;
         }
         let mut pieces: Vec<usize> = Vec::with_capacity(ranges.len());
@@ -387,6 +411,12 @@ impl Shadow {
 
     /// Statistics when a copy goes.
     pub(super) fn elide_gone(&self) {
+        if !enabled() {
+            return;
+        }
+        if !self.window && self.card.is_some() {
+            WATCHED.write().unwrap_or_else(|e| e.into_inner()).remove(&(self.start, self.id));
+        }
         if self.elide.load(Ordering::Relaxed) == PROMOTED {
             STATS[0].fetch_sub(1, Ordering::Relaxed);
             STATS[1].fetch_sub(self.len, Ordering::Relaxed);

@@ -151,6 +151,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
+    record_priority();
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -161,6 +162,27 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// With `LEONIDA_RECORD_PRIORITY=1` (off by default), a thread of the title's that records list calls is set to
+/// "highest" at its first call: at the shop its six recording threads are 86-90 % inside list calls (timeline,
+/// 14 Dec), so where cores are short (the 16-thread stand-in for ras's 1700X) a scheduler that parks one of them
+/// holds the frame. After clancy-larp 9be9ccfce (recording-thread priority, "+11 %" claimed on 4-core setups).
+#[cfg(windows)]
+fn record_priority() {
+    use std::cell::Cell;
+    thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
+    if DONE.with(|d| d.replace(true)) {
+        return;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LEONIDA_RECORD_PRIORITY").is_some_and(|v| v == "1")) {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: this thread's own pseudo handle.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
+    tracing::warn!(thread = unsafe { GetCurrentThreadId() }, ok, "LEONIDA_RECORD_PRIORITY: a recording thread set to highest");
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1108,6 +1130,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            // BTA (17 Dec): the Series X ghosting fix's source (crate::xworld::seed).
+            crate::xworld::note_upscaled(output as usize, colour as usize);
             // BTA: frame generation's own copy of the depth and motion vectors this upscale read (crate::fg).
             crate::fg::snapshot(list, up.depth, up.motion);
         }
@@ -2117,6 +2141,17 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    // BTA (14 Dec 2026): not a title sync but our mark for host ray-tracing work (`rt_mark`, only with
+    // `LEONIDA_RT_HOST=shadow`): it is recorded here, in the list's order.
+    #[cfg(windows)]
+    if crate::rt::is_mark(flags, control) {
+        with_state(this, |list, state| {
+            if crate::rt::marked(list, address) {
+                state.host_compute_lost();
+            }
+        });
+        return;
+    }
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -2152,6 +2187,49 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
         }
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// BTA (14 Dec 2026), host ray tracing (`crate::rt`, `LEONIDA_RT_HOST=shadow`): puts mark `id` among
+/// the calls of the title's list `this`, in order, through the list's own pipeline-sync method (slot
+/// 130): written down with the other calls with `LEONIDA_THIN=1`, made at once otherwise. [`sync`]
+/// hands it to `crate::rt::marked` with the host list it is made on.
+#[cfg(windows)]
+pub(crate) fn rt_mark(this: This, id: u64) {
+    if this.is_null() {
+        return;
+    }
+    let slot = if crate::device::newer() { newer_slot(130) } else { 130 };
+    // SAFETY: the title passes one of our lists, whose first word is its table of methods
+    // (`Object`), made with every slot up to 160; slot 130 is a pipeline sync in all of them.
+    let sync: extern "system" fn(This, u32, u32, u64, u64) = unsafe {
+        let table = *this.cast::<*const *const ()>();
+        std::mem::transmute(*table.add(slot))
+    };
+    sync(this, crate::rt::MARK_FLAGS, crate::rt::MARK_CONTROL, id, 0);
+}
+
+/// The cache half of the pipeline syncs (slot 129: the cache write-back or invalidate; slot 130 is
+/// the wait for earlier work). As [`sync`], unless `LEONIDA_SYNC_CACHE_NONE` (off unless set; in-run
+/// A/B with `LEONIDA_AB`): then it records nothing, as VODKA 0.7.0 does (`sync_cache`, its list.rs):
+/// the title orders shader writes before reads with barriers, and the host's barriers make memory
+/// visible.
+extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    if sync_cache_none() {
+        with_state(this, |_, state| state.synced());
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        return;
+    }
+    sync(this, flags, control, address, size);
+}
+
+fn sync_cache_none() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SYNC_CACHE_NONE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_SYNC_CACHE_NONE"))
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -2969,7 +3047,7 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
+    (129, sync_cache as *const ()),
     (130, sync as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];

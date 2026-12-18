@@ -2258,7 +2258,10 @@ impl HostHeap {
             leonida_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { leonida_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        // Leonida: the loop report's slot, before the null slot, is no dynamic one
+        // (`crate::loopreport`; `LEONIDA_LOOP_REPORT=1`): the slots end there.
+        let top = if !sampler && crate::loopreport::slot(null).is_some() { null - 1 } else { null };
+        let extra = if sampler { 0 } else { dynamic_slots(count, top) };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2269,13 +2272,13 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let fitted = if count + extra <= top {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                top - extra
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -2377,6 +2380,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler {
+            crate::loopreport::show(&h, null);
+        }
         Some(h)
     }
 
@@ -3931,6 +3937,28 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            if listed_lean() {
+                let (start, step) = (views.start, views.step);
+                if let Some(made) = views.made.get_mut(&words) {
+                    let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+                    self.copy_listed(index, slot(made.at));
+                    if made.twin && twins {
+                        self.copy_listed(self.raw + index, slot(made.at + 1));
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.clear_twin(index);
+                    }
+                    self.write_stride(index, made.stride_word);
+                    // The list that binds here keeps what the view shows since its last reset, if this view
+                    // had it do so: nothing to ask again (`kept_by_list` would find it seen and do nothing).
+                    let key = if index >= self.count && index < self.count + self.dynamic { keeper_key() } else { None };
+                    if key.is_none() || made.kept_for != key {
+                        self.keep_ref(index, made.kept.as_ref());
+                        made.kept_for = key;
+                    }
+                    return Some(made.listed);
+                }
+            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3948,7 +3976,7 @@ impl HostHeap {
                     tabled: None,
                     aliased: false,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, kept_for: None });
             }
             let made = &views.made[&words];
             self.copy_listed(index, views.slot(made.at));
@@ -4214,6 +4242,28 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 1);
         self.keep_ref(index, Some(buffer));
+    }
+
+    /// Leonida: makes slot `index`, the loop report's (`crate::loopreport`; no title or dynamic
+    /// slot, so nothing else keeps or rewrites it), a raw unordered access view of the first
+    /// `dwords` dwords of `buffer`, which lives as long as the process.
+    pub(crate) fn loop_report_view_at(&self, index: u32, buffer: &ID3D12Resource, dwords: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: dwords,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap (before its null slot) and a live buffer of `dwords` dwords.
+        unsafe { host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), self.cpu(index)) };
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -5468,6 +5518,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless;
     }
+    // A host texture made castable to the view's format: the view keeps the
+    // title's format (`LEONIDA_ALIAS_SHARE`, `crate::resource::alias_share`).
+    if view != own && crate::resource::castable_to(own, view, unordered) && crate::resource::is_castable(texture) {
+        return true;
+    }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
@@ -5694,6 +5749,12 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // The title's view without a description, of a texture whose
+                // host copy is another's castable one (`LEONIDA_ALIAS_SHARE`):
+                // the whole texture in this texture's format, not the copy's.
+                if desc.is_none() {
+                    desc = crate::resource::shared_whole_view(resource, texture);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -8188,6 +8249,37 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// With [`listed_lean`]: the list (and its resets) that was last asked to keep what the view shows
+    /// for a dynamic slot ([`HostHeap::kept_by_list`]).
+    kept_for: Option<(usize, u64)>,
+}
+
+/// Whether a view a recording has made already is copied into a table's slot with one look in the
+/// recording's views and without asking its list again to keep what it shows
+/// (`LEONIDA_LISTED_LEAN=1`; off by default; `LEONIDA_AB=<s>,LEONIDA_LISTED_LEAN` by turns).
+///
+/// BTA (15 Dec 2026). 64,000 slots a frame at the shop take this path ([`HostHeap::make_listed`]), each
+/// with two looks in the recording's views and, to keep what the view shows, three looks in the thread's
+/// memory and a set's insert that finds it there. The slot is written as before. Left out is only the
+/// asking again of [`HostHeap::kept_by_list`] for the same list at the same reset, which found the
+/// resource seen and did nothing (a list keeps what it keeps until its next reset).
+fn listed_lean() -> bool {
+    crate::asked!("LEONIDA_LISTED_LEAN")
+}
+
+/// With [`listed_lean`]: the list that binds on this thread and its resets, if lists keep what their
+/// dynamic slots show ([`keep_by_list`]).
+fn keeper_key() -> Option<(usize, u64)> {
+    if !keep_by_list() {
+        return None;
+    }
+    let list = KEEPER.get();
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: as in `HostHeap::kept_by_list`: set by `keeping` on this thread while its guard lives.
+    let list = unsafe { &*list };
+    Some((std::ptr::from_ref(list) as usize, list.resets()))
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -8297,6 +8389,15 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
+    })
+}
+
+/// What is known of the record `words` in `recording`, if this thread's recording has made its view.
+pub(crate) fn listed_of(recording: u64, words: [u32; 3]) -> Option<Listed> {
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        views.made.get(&words).map(|m| m.listed)
     })
 }
 

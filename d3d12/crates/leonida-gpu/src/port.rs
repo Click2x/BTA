@@ -82,6 +82,92 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("LEONIDA_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `LEONIDA_INPLACE_STREAMED=1`: windows of title memory outside buffers in
+/// the streaming pager's GPU window (window B, `0x7_0000_0000` up to
+/// `0xD_0000_0000`) are used in place when the memory is one run of a
+/// section: a heap opened on that run in our view of the whole section
+/// (`crate::inplace::beside`), one buffer placed over it; the card reads
+/// the title's bytes over the bus and nothing is copied or refreshed for
+/// the window. Let go when the title maps other pages there
+/// (`crate::inplace::title_memory_freeing`). Off (unset): as before.
+pub(crate) fn streamed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_INPLACE_STREAMED").is_ok_and(|v| v.trim() == "1"))
+}
+
+const STREAMED_LO: u64 = 0x7_0000_0000;
+const STREAMED_HI: u64 = 0xD_0000_0000;
+
+/// Since the start: windows placed, their bytes; a copy instead: not one
+/// run of a section, mapping being changed, not committed, refused by the
+/// host; asks.
+static STREAMED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn streamed(at: u64, len: u64) -> bool {
+    streamed_on() && at >= STREAMED_LO && at.checked_add(len).is_some_and(|end| end <= STREAMED_HI && len > 0)
+}
+
+/// [`place_for`] for window B: no region is kept (the pager remaps its pages
+/// all the time); a heap of the window's own pages in our whole view.
+fn place_streamed(start: u64, len: u64) -> Option<Placed> {
+    let count = |i: usize| {
+        STREAMED[i].fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    STREAMED[6].fetch_add(1, Ordering::Relaxed);
+    let host = crate::host::host()?;
+    let at = start & !(K64 - 1);
+    let end = (start + len).next_multiple_of(K64);
+    let bytes = (end - at) as usize;
+    // No mapping changes while the run is found and opened; a change now
+    // leaves the window a copy as before.
+    let Some(_reading) = crate::watch::title_memory_reading_now() else {
+        return count(3);
+    };
+    let Some(ours) = crate::inplace::beside(at as usize, bytes) else {
+        return count(2);
+    };
+    if !committed(ours, bytes) {
+        return count(4);
+    }
+    let heap = match crate::inplace::open(&host.device, crate::inplace::From::Part(ours, bytes)) {
+        Ok(heap) => heap,
+        Err(e) => {
+            if STREAMED[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "streamed window not opened in place: a copy as before");
+            }
+            return None;
+        }
+    };
+    let Ok(buffer) = crate::inplace::place(&host.device, &heap, 0, bytes as u64) else {
+        return count(5);
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    STREAMED[0].fetch_add(1, Ordering::Relaxed);
+    STREAMED[1].fetch_add(len, Ordering::Relaxed);
+    Some(Placed { buffer, heap, gpu, bias: start - at })
+}
+
+/// For the frame-rate line, with [`streamed_on`].
+fn log_streamed() {
+    if !streamed_on() {
+        return;
+    }
+    let s: Vec<u64> = STREAMED.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    tracing::info!(
+        "streamed windows in place (LEONIDA_INPLACE_STREAMED=1), since the start: {} of {} asks placed ({} MB); a copy instead: {} not one run of a section, \
+         {} mapping being changed, {} not committed, {} refused by the host",
+        s[0],
+        s[6],
+        s[1] >> 20,
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+    );
+}
+
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
@@ -116,6 +202,9 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if window && streamed(start, len) {
+        return place_streamed(start, len);
+    }
     if !wanted(start, len) {
         return None;
     }
@@ -290,6 +379,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    log_streamed();
     if !on() {
         return;
     }

@@ -151,6 +151,17 @@ fn mirror(handle: u64) {
     };
     // Renderer port #2: its record is looked at again with the title's own.
     crate::port_descriptors::mark(handle);
+    // BTA (2026-12-10): once the host heap is there it stays, and it is shown only when what waited in `pending` was
+    // made ([`Heap::host`]): no lock to ask for it. Every descriptor the title writes took this one lock, from all
+    // its threads; one stood here 29.7 ms (`LEONIDA_TIMELINE`). `LEONIDA_MIRROR_FREE=0`: asked under it, as before.
+    if crate::toggled!("LEONIDA_MIRROR_FREE")
+        && let Some(host) = heap.host.get()
+    {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),

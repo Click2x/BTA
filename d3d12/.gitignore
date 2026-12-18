@@ -84,3 +84,6 @@ Thumbs.db
 /amd-sdk/
 # Left by the old in-game settings menu
 /leonida-settings.txt*
+
+# BTA: the compiled replacement shaders are part of the build (shaders/replace/README.md).
+!shaders/replace/compiled/*/*.dxil

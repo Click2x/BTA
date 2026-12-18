@@ -21,7 +21,7 @@
 //! - `LEONIDA_TELEPORT_LIFT=<metres>` is added to the target's z (a few metres
 //!   above the ground, so a position slightly under it does not trap the player).
 //! - `LEONIDA_VICE_CITY=<x>,<y>,<z>` (or the file `vice.txt` beside the paths)
-//!   is the place the menu's "To the city" item goes to.
+//!   is the place the menu's "To Vice City" item goes to.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

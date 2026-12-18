@@ -620,6 +620,50 @@ fn unspill(
     moves
 }
 
+/// `p` with its blocks edited by `edit` and in SSA form anew: `edit` is given the blocks
+/// without phis, their instructions' registers as before (the values are renamed
+/// afterwards) and may change instructions and exits; the predecessors are recomputed.
+/// (Ported from VODKA 0.7.0, GPL-3.0, `ir.rs` `rebuilt`, for `emit::sites`.)
+pub(crate) fn rebuilt(
+    p: &Program,
+    edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
+) -> Result<Program, ShaderError> {
+    let mut blocks = p.blocks.clone();
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+    link(&mut blocks);
+    split_irreducible(&mut blocks)?;
+    Ok(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// The IR instruction of `machine`, as [`build`] makes it (values unset); `None` if the IR
+/// drops it. (Ported from VODKA 0.7.0, GPL-3.0, `ir.rs` `inst_of`, for `emit::sites`.)
+pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<Option<Inst>, ShaderError> {
+    let lanes = 1 + u8::from(wave64);
+    let name = machine.name().ok_or(ShaderError::Unsupported {
+        offset: machine.offset,
+        what: "unknown opcode",
+    })?;
+    let fields = machine.fields(wave64);
+    let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? else {
+        return Ok(None);
+    };
+    for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
+        if !reads.contains(w) {
+            reads.push(*w);
+        }
+    }
+    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+    Ok(Some(Inst {
+        machine,
+        fields,
+        reads: unset(reads),
+        writes: unset(writes),
+    }))
+}
+
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
@@ -979,7 +1023,7 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 }
 
 /// Placeholder before renaming.
-const NONE: Value = Value(u32::MAX);
+pub(crate) const NONE: Value = Value(u32::MAX);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
 const REGS: usize = 256 + 1 + 256;
 type RegSet = [u64; REGS.div_ceil(64)];
@@ -1390,6 +1434,10 @@ type Effects = (Vec<Reg>, Vec<Reg>);
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lanes = 1 + u8::from(p.wave64);
+    // (a host ray query of `emit::sites`, not a machine instruction)
+    if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
+        return s.operand_reads(lanes);
+    }
     effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
         .ok()
         .flatten()

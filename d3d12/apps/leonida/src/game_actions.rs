@@ -767,6 +767,30 @@ impl Game {
                 .collect();
             let _ = writeln!(s, "  cheat handlers (offsets in the image): {entries:?}");
         }
+        // BTA (15 Dec 2026): the game configuration's population numbers and the two vehicle density multipliers
+        // made of them, for the 1.0.2.1 executable only (the manager is known by its table of functions).
+        let config = (self.size > 0xabb_eef8)
+            .then(|| mem::read_u64(self.base + 0xabb_eef0))
+            .flatten()
+            .filter(|&manager| manager != 0 && mem::read_u64(manager as usize) == Some((self.base + 0x619_5780) as u64))
+            .and_then(|manager| mem::read_u64(manager as usize + 0x20))
+            .filter(|&config| config != 0);
+        match config {
+            Some(config) => {
+                let at = |offset: usize| read_u32(config as usize + offset).map_or(-1, |v| v as i32);
+                let float = |rva: usize| read_u32(self.base + rva).map(f32::from_bits);
+                let _ = writeln!(
+                    s,
+                    "  game config population (base/boost): scenario peds {}/{}, ambient peds {}/{}, max total peds {}/{}, \
+                     peds for vehicles {}/{}, vehicle ambient density {}/{}, parked {}/{}, low-priority parked {}/{}, \
+                     vehicle upper limit {}/{}, parked upper limit {}/{}; multipliers in use: vehicles {:?}, parked {:?}",
+                    at(0x48), at(0x4c), at(0x50), at(0x54), at(0x58), at(0x5c), at(0x6c), at(0x70), at(0x7c), at(0x80),
+                    at(0x88), at(0x8c), at(0x90), at(0x94), at(0x98), at(0x9c), at(0xa8), at(0xac),
+                    float(0xa4a_7d2c), float(0xa4a_7d30)
+                );
+            }
+            None => s.push_str("  game config population: not read (another build, or not loaded yet)\n"),
+        }
         s.push_str(&format!("  not found: {:?}", self.sites.missing));
         s
     }

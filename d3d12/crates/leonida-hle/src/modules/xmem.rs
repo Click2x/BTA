@@ -208,7 +208,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && gpu_read_only(asked) {
         leonida_gpu::title_memory_gpu_read_only(at as usize, size);
     }
-    // (the title asks for its 32-bit heap with kind 0x42000,
+    // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
@@ -1207,7 +1207,7 @@ fn port_on() -> bool {
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in the title).
+/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Pages given another place in their section so far by [`arrange`], and
@@ -1221,7 +1221,7 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
 ///
-/// the title takes all the pages of its 185 MB heap in one call
+/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
 /// and maps its five pieces in another order than their addresses (run
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
@@ -2212,9 +2212,61 @@ fn commit_limit_message(
     message
 }
 
+/// Diagnostics, taken by [`unmap_said`]: unmaps asked for, views they hit,
+/// views cut in two or three, bytes asked, bytes of the views hit, bytes
+/// mapped again, nanoseconds in [`unmap`].
+#[cfg(feature = "diagnostics")]
+static UNMAPS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Diagnostics: nanoseconds in [`unmap`] by calling thread (its id).
+#[cfg(feature = "diagnostics")]
+static UNMAP_THREADS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`UNMAPS`] since the last asking, as one line (for the streaming log).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn unmap_said() -> String {
+    let n: [u64; 10] = std::array::from_fn(|i| UNMAPS[i].swap(0, Ordering::Relaxed));
+    let mut threads = std::mem::take(&mut *UNMAP_THREADS.lock().unwrap_or_else(|e| e.into_inner()));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let threads: Vec<String> = threads.iter().take(4).map(|(tid, ns)| format!("{tid} {:.1} ms", *ns as f64 / 1e6)).collect();
+    format!(
+        "{} calls, {} views hit, {} cut, {:.1} MB asked, {:.1} MB of views, {:.1} MB mapped again, {:.1} ms          (forget {:.1}, renderer told {:.1}, system call {:.1}); by thread: {}",
+        n[0], n[1], n[2], n[3] as f64 / 1e6, n[4] as f64 / 1e6, n[5] as f64 / 1e6, n[6] as f64 / 1e6,
+        n[7] as f64 / 1e6, n[8] as f64 / 1e6, n[9] as f64 / 1e6, threads.join(", ")
+    )
+}
+
+/// [`unmap_said`], or nothing in a build without diagnostics.
+pub(crate) fn unmaps_or_nothing() -> String {
+    #[cfg(feature = "diagnostics")]
+    return unmap_said();
+    #[cfg(not(feature = "diagnostics"))]
+    String::new()
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    unmap_inner(physical, base, len);
+    #[cfg(feature = "diagnostics")]
+    {
+        UNMAPS[0].fetch_add(1, Ordering::Relaxed);
+        UNMAPS[3].fetch_add(len as u64, Ordering::Relaxed);
+        let ns = started.elapsed().as_nanos() as u64;
+        UNMAPS[6].fetch_add(ns, Ordering::Relaxed);
+        // SAFETY: no arguments.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mut threads = UNMAP_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        match threads.iter_mut().find(|t| t.0 == tid) {
+            Some(t) => t.1 += ns,
+            None => threads.push((tid, ns)),
+        }
+    }
+}
+
+fn unmap_inner(physical: &mut Physical, base: usize, len: usize) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -2238,12 +2290,31 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        #[cfg(feature = "diagnostics")]
+        let part = std::time::Instant::now();
         shown_mut().forget(at, size, &slice);
+        #[cfg(feature = "diagnostics")]
+        {
+            UNMAPS[7].fetch_add(part.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UNMAPS[1].fetch_add(1, Ordering::Relaxed);
+            UNMAPS[4].fetch_add(size as u64, Ordering::Relaxed);
+            if at < base || at + size > end {
+                UNMAPS[2].fetch_add(1, Ordering::Relaxed);
+                let kept = base.saturating_sub(at) + (at + size).saturating_sub(end);
+                UNMAPS[5].fetch_add(kept as u64, Ordering::Relaxed);
+            }
+        }
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             leonida_gpu::title_memory_splitting(at, size);
         }
+        #[cfg(feature = "diagnostics")]
+        let part = std::time::Instant::now();
         leonida_gpu::title_memory_unmapping(at, size);
+        #[cfg(feature = "diagnostics")]
+        UNMAPS[8].fetch_add(part.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let part = std::time::Instant::now();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
@@ -2254,6 +2325,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        #[cfg(feature = "diagnostics")]
+        UNMAPS[9].fetch_add(part.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }

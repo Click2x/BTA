@@ -61,6 +61,102 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// Diagnostics (`LEONIDA_FENCE_TIMES=1`): how long from the title asking
+/// to how long the fence got there. Queue signals: from the title's queue
+/// `Signal` to [`set`]; events: from `SetEventOnCompletion` to the event set.
+/// Said every 5 s (median, p90, longest).
+#[cfg(feature = "diagnostics")]
+mod times {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LEONIDA_FENCE_TIMES").is_some_and(|v| v == "1"))
+    }
+
+    struct State {
+        queued: Vec<(usize, u64, Instant)>,
+        asked: Vec<(usize, u64, Instant)>,
+        queue_us: Vec<u64>,
+        event_us: Vec<u64>,
+        since: Option<Instant>,
+    }
+
+    static STATE: Mutex<State> =
+        Mutex::new(State { queued: Vec::new(), asked: Vec::new(), queue_us: Vec::new(), event_us: Vec::new(), since: None });
+
+    fn state() -> std::sync::MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn queue_signal(fence: usize, value: u64) {
+        if on() {
+            let mut s = state();
+            if s.queued.len() < 4096 {
+                s.queued.push((fence, value, Instant::now()));
+            }
+        }
+    }
+
+    pub(super) fn event_asked(fence: usize, value: u64) {
+        if on() {
+            let mut s = state();
+            if s.asked.len() < 4096 {
+                s.asked.push((fence, value, Instant::now()));
+            }
+        }
+    }
+
+    fn said(v: &mut Vec<u64>) -> String {
+        if v.is_empty() {
+            return "none".into();
+        }
+        v.sort_unstable();
+        let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1000.0;
+        let s = format!("{} median {:.2} p90 {:.2} longest {:.2} ms", v.len(), at(0.5), at(0.9), at(1.0));
+        v.clear();
+        s
+    }
+
+    pub(super) fn set(fence: usize, value: u64) {
+        if !on() {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = state();
+        let s = &mut *s;
+        s.queued.retain(|&(f, v, at)| {
+            let done = f == fence && v <= value;
+            if done {
+                s.queue_us.push(now.duration_since(at).as_micros() as u64);
+            }
+            !done
+        });
+        s.asked.retain(|&(f, v, at)| {
+            let done = f == fence && v <= value;
+            if done {
+                s.event_us.push(now.duration_since(at).as_micros() as u64);
+            }
+            !done
+        });
+        let since = *s.since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f64() >= 5.0 {
+            s.since = Some(now);
+            let q = said(&mut s.queue_us);
+            let e = said(&mut s.event_us);
+            tracing::info!(
+                "fence times, last 5 s: the title's queue signals to set {q}; events asked for to set {e}; still waiting {} signals, {} events",
+                s.queued.len(),
+                s.asked.len()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) use times::queue_signal as queue_signal_timed;
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
@@ -148,6 +244,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
+    #[cfg(feature = "diagnostics")]
+    times::event_asked(this as usize, value);
     waiters.push((value, event as usize));
     S_OK
 }
@@ -158,6 +256,8 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    #[cfg(feature = "diagnostics")]
+    times::set(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {

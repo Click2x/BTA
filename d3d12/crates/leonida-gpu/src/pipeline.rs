@@ -74,6 +74,14 @@ pub(crate) struct Shader {
     /// This shader's masked twins, one for each form asked for.
     #[cfg(windows)]
     masked_twins: Mutex<Vec<Arc<Shader>>>,
+    /// BTA (14 Dec 2026), `LEONIDA_RT_WALK`: a compute shader translated with the title's own
+    /// structure walks although `LEONIDA_RT_SITES` names it ([`Shader::walked`]). Its hash is the
+    /// title's shader's.
+    #[cfg(windows)]
+    pub(crate) walked: bool,
+    /// This shader's walked twin, once asked for.
+    #[cfg(windows)]
+    walked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -82,6 +90,10 @@ impl std::fmt::Debug for Shader {
         #[cfg(windows)]
         if self.mask.is_some() {
             write!(f, " masked")?;
+        }
+        #[cfg(windows)]
+        if self.walked {
+            write!(f, " walked")?;
         }
         Ok(())
     }
@@ -152,6 +164,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mask: None,
                 #[cfg(windows)]
                 masked_twins: Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                walked: false,
+                #[cfg(windows)]
+                walked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -198,7 +214,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container, self.mask);
+                let done = translate(&self.container, self.mask, self.walked);
                 // `LEONIDA_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("LEONIDA_SHADER_SAVE") {
@@ -209,7 +225,9 @@ impl Shader {
                         Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
                         None => String::new(),
                     };
-                    let stem = format!("{}.{}{masked}", self.hash, self.stage);
+                    // (And a walked twin's: `<hash>.compute.walked`.)
+                    let walked = if self.walked { ".walked" } else { "" };
+                    let stem = format!("{}.{}{masked}{walked}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -269,9 +287,32 @@ impl Shader {
             translated: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),
+            walked: false,
+            walked_twin: OnceLock::new(),
         });
         twins.push(twin.clone());
         twin
+    }
+
+    /// BTA (14 Dec 2026), `LEONIDA_RT_WALK`: this compute shader as translated with the title's
+    /// own structure walks (`crate::shader_cache::host_shader_walked`): another shader to
+    /// pipelines and to the pipeline library, made once.
+    pub(crate) fn walked(&self) -> Arc<Shader> {
+        self.walked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: self.hash.clone(),
+                    container: self.container.clone(),
+                    ambient: self.ambient,
+                    translated: OnceLock::new(),
+                    mask: None,
+                    masked_twins: Mutex::new(Vec::new()),
+                    walked: true,
+                    walked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
     }
 
     /// The console programs of the container; `None` if they are not known.
@@ -284,7 +325,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>) -> Result<Translated, String> {
+fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>, walked: bool) -> Result<Translated, String> {
     use leonida_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -295,7 +336,11 @@ fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>) ->
     };
     let host = match mask {
         Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
-        None => crate::shader_cache::host_shader(container)?,
+        // BTA (14 Dec 2026), `LEONIDA_RT_WALK`.
+        None if walked => crate::shader_cache::host_shader_walked(container)?,
+        // BTA (17 Dec 2026), `LEONIDA_REPLACE`: the program's code replaced by a compiled shader of ours when
+        // it is named (after the cache, which holds the translation alone).
+        None => crate::shader_replace::apply(container, crate::shader_cache::host_shader(container)?),
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -718,6 +763,11 @@ struct Pipeline {
     /// the first draw under one ([`host_pipeline_masked`]); `None` without a pixel shader.
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
+    /// BTA (14 Dec 2026), `LEONIDA_RT_WALK`: the host pipeline with its compute shader translated
+    /// with the title's own structure walks ([`host_pipeline_walked`]); `None` for a pipeline
+    /// whose program is not one `LEONIDA_RT_SITES` turns into host ray queries.
+    #[cfg(windows)]
+    walked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -816,6 +866,83 @@ pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) 
         }
     };
     make::masked_for(masked, bound)
+}
+
+/// BTA (14 Dec 2026): `LEONIDA_RT_WALK` (off by default; `LEONIDA_AB` may name it, so that one run
+/// shows both sides at the same moment of the scene): the programs `LEONIDA_RT_SITES`,
+/// `LEONIDA_RT_6D7F` and `LEONIDA_RT_SHADOWS` turn into host ray queries run as the title wrote
+/// them, walking its own structures, which shadow mode still builds. Never with
+/// `LEONIDA_RT_HOST=only` (no title structures there).
+#[cfg(windows)]
+fn walk_on() -> bool {
+    // (Or by the picture comparison's plan for the frame being recorded: `crate::capture::picab`.)
+    #[cfg(feature = "diagnostics")]
+    let planned = crate::capture::walk_at(crate::queue::presented() + 1);
+    #[cfg(not(feature = "diagnostics"))]
+    let planned = false;
+    (planned || crate::asked!("LEONIDA_RT_WALK")) && !walk_refused()
+}
+
+/// `LEONIDA_RT_HOST=only`: the walked form would read structures nobody builds. Said once.
+#[cfg(windows)]
+fn walk_refused() -> bool {
+    if !crate::rt::only() {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("LEONIDA_RT_WALK does nothing with LEONIDA_RT_HOST=only: the title's structures are not built");
+    });
+    true
+}
+
+/// Whether `LEONIDA_RT_WALK` may come on in this run as far as is known now: it is set, or an
+/// A/B set names it. (A set written to `LEONIDA_AB_FILE` later is met at its first dispatch.)
+#[cfg(windows)]
+fn walk_expected() -> bool {
+    // (An A/B set may come by `LEONIDA_AB_FILE` later, a picture comparison by a file in the
+    // capture folder: the twins are made ahead for both.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("LEONIDA_RT_WALK").is_some()
+        || std::env::var_os("LEONIDA_AB_FILE").is_some_and(|v| !v.is_empty())
+        || crate::capture::picab_possible()
+    {
+        return true;
+    }
+    crate::switch::on("LEONIDA_RT_WALK")
+}
+
+/// What the walked twin of the pipeline `p` is made from ([`Pipeline::walked`]), made on first
+/// asking; `None` unless `p` is a compute pipeline of a program whose walks become ray queries.
+#[cfg(windows)]
+fn walked_pending(p: &Pipeline) -> Option<&Arc<make::Pending>> {
+    p.walked
+        .get_or_init(|| {
+            let [cs] = p.shaders.as_slice() else { return None };
+            if cs.stage != "compute" || cs.walked || !crate::shader_cache::rt_swapped(&cs.container) {
+                return None;
+            }
+            tracing::info!(hash = %cs.hash, "LEONIDA_RT_WALK: a second host pipeline with the title's own structure walks");
+            Some(Arc::new(make::Pending::new(vec![cs.walked()], None)))
+        })
+        .as_ref()
+}
+
+/// BTA (14 Dec 2026): the host pipeline of the title's compute pipeline `this` with the title's
+/// own structure walks, while `LEONIDA_RT_WALK` is on ([`walk_on`]). `None` when the switch is off,
+/// for every other pipeline, and while it is being made (its first asking starts that, and the
+/// dispatch does not wait): the dispatch then goes out with [`host_pipeline`]'s.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_walked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    // (Known not to have one: nothing more is asked, the switch neither.)
+    if matches!(p.walked.get(), Some(None)) || !walk_on() {
+        return None;
+    }
+    make::walked(walked_pending(p)?)
 }
 
 /// Why the title pipeline `this` has no host pipeline now, for the drop
@@ -1046,6 +1173,8 @@ fn hand_out(
         #[cfg(windows)]
         masked: OnceLock::new(),
         #[cfg(windows)]
+        walked: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1054,6 +1183,15 @@ fn hand_out(
         #[cfg(all(windows, feature = "diagnostics"))]
         skip_try: std::sync::atomic::AtomicU8::new(0),
     });
+    // BTA (14 Dec 2026), `LEONIDA_RT_WALK`: the walked twin is started with the pipeline, so that
+    // the first phase with the switch on finds it made.
+    #[cfg(windows)]
+    if walk_expected()
+        && !crate::rt::only()
+        && let Some(walked) = walked_pending(&pipeline)
+    {
+        let _ = make::walked(walked);
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 

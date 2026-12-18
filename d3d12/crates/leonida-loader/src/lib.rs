@@ -27,13 +27,20 @@ mod crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
+/// BTA (17 Dec 2026): menus and HUD at their designed proportions on any output (`LEONIDA_HUD_SCALE`), after VODKA.
+#[cfg(windows)]
+mod hudscale;
 mod detour;
 mod heapcount;
 mod heapcatch;
 mod heapfeed;
 mod bufobj;
+/// BTA (12 Dec 2026): streamed chunks, placed and released (`LEONIDA_STREAMED_FINAL`).
+mod streamed;
 /// LOCAL (6 Dec 2026): where the title's heap statements go under `LEONIDA_HEAP_FEED=on`.
 pub use heapfeed::set_sink as set_heap_feed_sink;
+pub use bufobj::set_sink as set_buffer_object_sink;
+pub use streamed::set_sink as set_streamed_sink;
 pub use heapfeed::layer_wrote as heap_layer_wrote;
 pub use heapfeed::set_hooked as set_heap_feed_hooked;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.

@@ -143,7 +143,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the title 1.0.2.1 at +0x2237178 during
+        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -216,7 +216,34 @@ pub fn run(
     let has_create = dlls.iter().any(|(name, dll)| {
         name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER) && dll.export("ffxCreateContext").is_some()
     });
-    show(&exe_name, image.bind_imports(&TakeDispatch(&with_dlls, take, has_create), policy)?);
+    // BTA (14 Dec 2026), `LEONIDA_RT_HOST=shadow`: the title's calls into its ray-tracing structure
+    // builder (build, rehydrate, copy) go through `leonida_gpu::bvh`, which tells the host structures
+    // and calls the DLL's own (ported from VODKA 0.7.0, GPL-3.0). Unset: bound as before.
+    #[cfg(windows)]
+    struct TakeBvh<'a>(&'a dyn leonida_loader::ImportResolver);
+    #[cfg(windows)]
+    impl leonida_loader::ImportResolver for TakeBvh<'_> {
+        fn resolve(&self, dll: &str, symbol: &leonida_pe::ImportSymbol) -> leonida_loader::Resolution {
+            let found = self.0.resolve(dll, symbol);
+            if let (leonida_pe::ImportSymbol::Name { name, .. }, leonida_loader::Resolution::Found { address, provenance }) =
+                (symbol, &found)
+                && let Some(hook) = leonida_gpu::bvh::hook_for(dll, name, *address)
+            {
+                return leonida_loader::Resolution::Found { address: hook, provenance: *provenance };
+            }
+            found
+        }
+    }
+    let take_dispatch = TakeDispatch(&with_dlls, take, has_create);
+    #[cfg(windows)]
+    if leonida_gpu::bvh::wanted() {
+        println!("ray tracing    host structures beside the title's own (LEONIDA_RT_HOST=shadow)");
+        show(&exe_name, image.bind_imports(&TakeBvh(&take_dispatch), policy)?);
+    } else {
+        show(&exe_name, image.bind_imports(&take_dispatch, policy)?);
+    }
+    #[cfg(not(windows))]
+    show(&exe_name, image.bind_imports(&take_dispatch, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -344,7 +371,7 @@ fn watch(base: usize, size: usize) {
 
 /// Debugging aid: `LEONIDA_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (the title: 30 s) runs on
+/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]

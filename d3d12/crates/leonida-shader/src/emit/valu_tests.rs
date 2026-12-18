@@ -2662,3 +2662,47 @@ fn v_fmac_f32_takes_the_accumulator_modifiers() {
         });
     }
 }
+
+/// `LEONIDA_FAST_FLAGS=1` (VODKA 0.7.0's `FAST_FP` flags, GPL-3.0): a plain
+/// product is written `fast`; a sum that feeds a NaN test is not; with the
+/// switch off the DXIL is what it was without the switch.
+#[test]
+fn fast_flags_skip_a_nan_tested_sum_and_change_nothing_when_off() {
+    use super::bitcode::{Bin, TEST_FAST_WRITTEN};
+    let mut body = vop3(0x108, 5, vgpr(1), vgpr(2), 0).to_vec(); // v_mul_f32 v5, v1, v2
+    body.extend_from_slice(&vop3(0x103, 6, vgpr(3), vgpr(4), 0)); // v_add_f32 v6, v3, v4
+    body.extend_from_slice(&vop3(0x008, 20, vgpr(6), vgpr(6), 0x80)); // v_cmp_u_f32 s20, v6, v6
+    body.extend_from_slice(&vop3(0x101, 0, vgpr(5), vgpr(6), sgpr(20))); // v_cndmask_b32 v0, v5, v6, s20
+    let build = |on: Option<bool>| {
+        lower::TEST_FAST_FLAGS.set(on);
+        TEST_FAST_WRITTEN.with_borrow_mut(Vec::clear);
+        let shader = build_valu_cs(&body);
+        lower::TEST_FAST_FLAGS.set(None);
+        (shader, TEST_FAST_WRITTEN.take())
+    };
+    let (unset, unset_ops) = build(None);
+    let (off, off_ops) = build(Some(false));
+    let (on, on_ops) = build(Some(true));
+    assert_eq!(unset.dxil, off.dxil, "off is the unset translation");
+    assert!(unset_ops.iter().chain(&off_ops).all(|w| !w.1), "{off_ops:?}");
+    assert_ne!(on.dxil, off.dxil);
+    assert!(on_ops.contains(&(Bin::Mul, true)), "{on_ops:?}");
+    assert!(on_ops.iter().all(|&(op, fast)| op != Bin::Add || !fast), "the NaN-tested sum stays exact: {on_ops:?}");
+    // (build_cs validated both with dxil.dll where it is present.)
+    let f = f32::to_bits;
+    let cases = [
+        ([f(1.5), f(2.0), f(1.0), f(2.0)], f(3.0)),
+        ([f(-0.25), f(8.0), f(-1.0), f(0.5)], f(-2.0)),
+        ([f(1.5), f(2.0), f32::NAN.to_bits(), f(2.0)], u32::MAX),
+        ([f(1.5), f(2.0), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()], u32::MAX),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+    run_cases(&on, &inputs, |backend, i, _, got| {
+        let want = cases[i].1;
+        if want == u32::MAX {
+            assert!(f32::from_bits(got).is_nan(), "{backend}, case {i}: {got:#010x} is not a NaN");
+        } else {
+            assert_eq!(got, want, "{backend}, case {i}");
+        }
+    });
+}

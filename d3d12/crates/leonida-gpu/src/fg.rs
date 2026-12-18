@@ -58,6 +58,11 @@ pub(crate) fn wanted() -> u32 {
         // generated frames change nothing). `LEONIDA_FG_WITH_RT=1` starts it anyway.
         let rt = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
         let forced = std::env::var_os("LEONIDA_FG_WITH_RT").is_some_and(|v| v == "1");
+        // BTA (17 Dec 2026): with the host structures in place of the title's builder (the
+        // hardware-ray port, `LEONIDA_RT_HOST=only`) the two run together: interview cutscene 2x,
+        // 47.7 shown against 26, p99 32 ms, picture clean.
+        #[cfg(windows)]
+        let forced = forced || crate::rt::only();
         if n > 0 && rt && !forced {
             tracing::warn!("frame generation: not started with ray tracing on (together they run at 0.1 frames a second); LEONIDA_FG_WITH_RT=1 starts it anyway");
             return 0;

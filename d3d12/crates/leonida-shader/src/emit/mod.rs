@@ -100,9 +100,14 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+/// Host ray queries in place of structure walks (`LEONIDA_RT_SITES`; ported from VODKA 0.7.0,
+/// GPL-3.0).
+pub(crate) mod sites;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
+#[cfg(all(test, windows))]
+mod loop_report_tests;
 #[cfg(all(test, windows))]
 mod pack_tests;
 #[cfg(all(test, windows))]
@@ -138,11 +143,13 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
     signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
 }
 pub use rect::rect_list_gs;
+pub use sites::{RTAS_VIEWS, SLOT_RTAS, USER_RT_COPIES, USER_RT_POOL, USER_RTAS, is_rtas_slot, listed as rt_sites_listed};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ZERO, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+pub use shader::{LOOP_REPORT_ENTRIES, loop_report_entry, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -157,6 +164,10 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`leonida-gpu`'s does).
 pub fn loop_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_LOOP_LIMIT.get() {
+        return limit;
+    }
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
@@ -165,6 +176,77 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's iteration limit ([`loop_limit`]), for its thread only.
+    pub(super) static TEST_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`loop_report`], for its thread only.
+    pub(super) static TEST_LOOP_REPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so: with the
+/// `diagnostics` feature and `LEONIDA_LOOP_REPORT=1` (off by default), the back edge (or a mesh
+/// loop's own exit) that stops it stores the program's hash ([`with_program_hash`]) and the loop
+/// header's console offset into the host's report buffer ([`loop_report_slot`],
+/// `shader::Shader::report_loop`), and the host says each loop once (`leonida-gpu`'s
+/// `loopreport`). So one run names every program whose loop ends at the limit and not by its own
+/// test: a count read from data the host has not got, or a translation that does not end. For
+/// finding the loops that run to the limit across big dispatches (a hung card the reset did not
+/// bring back, 0x116). The store changes the translation, so the switch is part of the shader
+/// cache's key; a pixel program with it writes a view, which the card may run without early
+/// depth tests. Without a view heap limit ([`view_heap_limit`]) there is no slot and nothing is
+/// stored.
+///
+/// From VODKA 0.7.0 (GPL-3.0), larp-shader/src/emit/mod.rs:174-191 (`LARP_LOOP_REPORT`).
+pub fn loop_report() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_REPORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && std::env::var("LEONIDA_LOOP_REPORT").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+thread_local! {
+    /// The hash of the program being translated on this thread ([`with_program_hash`]).
+    static PROGRAM_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` (a translation, on this thread) with `hash` as its program's name in the loop report
+/// ([`loop_report`]): the first 16 hex digits of the container's BLAKE3, as the log names
+/// shaders, as a number. The caller's cache keys on the container, so the hash is in the key.
+pub fn with_program_hash<R>(hash: u64, f: impl FnOnce() -> R) -> R {
+    struct Back(u64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PROGRAM_HASH.set(self.0);
+        }
+    }
+    let _back = Back(PROGRAM_HASH.replace(hash));
+    f()
+}
+
+/// See [`with_program_hash`] (0: none given).
+pub(crate) fn program_hash() -> u64 {
+    PROGRAM_HASH.get()
+}
+
+/// BTA: `LEONIDA_LOCAL_FIRST=<hash>,...|all` names program `h` (see its use in the wave64
+/// forms). Part of the translation: the shader cache keys on it.
+fn local_first(h: u64) -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let v = std::env::var("LEONIDA_LOCAL_FIRST").ok()?;
+        if v.trim() == "all" {
+            return Some(Vec::new());
+        }
+        Some(v.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect())
+    });
+    list.as_ref().is_some_and(|l| l.is_empty() || l.contains(&h))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -500,12 +582,25 @@ pub struct FormsFor {
     /// console code says (X, 0, 0): the console reads X alone, D3D12 runs X * Y * Z groups
     /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_MESH_RECORDS_FOR`: the terrain's tessellation).
     pub mesh_records: bool,
+    /// BTA: the program's hash (the first 16 hex digits of its container's BLAKE3, as a number)
+    /// when its structure walks listed in [`sites`] are to be host ray queries (`leonida-gpu`'s
+    /// `shader_cache`, `LEONIDA_RT_SITES`; PLAN-1214-vodka-rt). `None` (the default): translated
+    /// with its walks, as before. A program without an entry there translates as before either
+    /// way.
+    pub rt_sites: Option<u64>,
+    /// BTA: its 2D level samples (`image_sample_l`) read the texel the console's sampler picks:
+    /// each coordinate moved to the centre of the texel `floor(u * size)` at that level. The
+    /// console reads exact texel edges as the texel after; D3D leaves an exact edge to the card,
+    /// and NVIDIA's takes the texel before (Ravana f93a0e115, the sun shadow depth pyramid
+    /// 52a86f2c41d1882b, which samples at u = 2x/W and (2x+1)/W). Right only for point
+    /// samplers (`leonida-gpu`'s `shader_cache`, `LEONIDA_TEXEL_CENTRES_FOR`; none by default).
+    pub texel_centres: bool,
 }
 
 thread_local! {
     /// See [`with_forms_for`].
     static FORMS_FOR: std::cell::Cell<FormsFor> =
-        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false, nan_scrub_off: false, mesh_records: false }) };
+        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false, nan_scrub_off: false, mesh_records: false, rt_sites: None, texel_centres: false }) };
 }
 
 /// Whether the program being translated on this thread takes its LDS accesses as in bounds
@@ -518,6 +613,11 @@ pub(super) fn lds_unbounded() -> bool {
 /// ([`FormsFor::nan_scrub_off`]).
 pub(crate) fn nan_scrub_off() -> bool {
     FORMS_FOR.get().nan_scrub_off
+}
+
+/// Whether the program being translated reads level samples at texel centres ([`FormsFor::texel_centres`]).
+pub(crate) fn texel_centres() -> bool {
+    FORMS_FOR.get().texel_centres
 }
 
 /// Whether the program being translated writes mesh dispatch records ([`FormsFor::mesh_records`]).
@@ -699,13 +799,29 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     let p = crate::spill::build(&native)?;
+    // Host ray queries in place of the listed structure walks ([`sites`]), for a program named
+    // for them ([`FormsFor::rt_sites`]); as before if that form does not translate.
+    // (After VODKA 0.7.0's `translate_for_host`, GPL-3.0.)
+    if let Some(hash) = FORMS_FOR.get().rt_sites
+        && let Some(q) = sites::substituted(hash, &native, &p)
+    {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(hash, &format!("translated with its walks: {e}")),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+/// The rest of [`translate_plain`] on the program as built (`p`).
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -836,6 +952,35 @@ pub fn emit(
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
+        // BTA: `LEONIDA_LOCAL_FIRST=<hash>,...|all`: for these programs, each host wave on its own
+        // (exact: the allocation idiom only, [`lower::wave_local`]) before the forms whose host
+        // waves exchange their lane masks at group barriers. Off unless set.
+        if local_first(program_hash()) {
+            // `LEONIDA_LOCAL_FIRST_ANY=1`: every mask and lane read per host wave, idiom or not
+            // (APPROXIMATE: a measure of what the exchanges cost, not a form to play with).
+            if std::env::var_os("LEONIDA_LOCAL_FIRST_ANY").is_some_and(|v| v == "1") {
+                for (name, f) in &forms {
+                    if let Some((p, st, io, res)) = f {
+                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                        report(&format!("local waves (APPROXIMATE, first), {name}"), &local);
+                        if done(&local) {
+                            return local.map(|(shader, _)| shader);
+                        }
+                    }
+                }
+            }
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f
+                    && idiom(p, st)
+                {
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (idiom, first), {name}"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
+                    }
+                }
+            }
+        }
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);

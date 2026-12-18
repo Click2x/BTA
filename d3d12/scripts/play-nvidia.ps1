@@ -32,7 +32,7 @@
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
 # -RayTracing      the title's real ray tracing (the structure builder runs). Shaders build for minutes the
-#                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
+#                  first time. DLSS frame generation runs with it on the hardware-ray port (LEONIDA_RT_PORT=0: left off).
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -403,7 +403,11 @@ $fgCard = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEa
 $exeDir = Split-Path -Parent $leonida
 $dlssgMod = (Test-Path (Join-Path $exeDir 'winmm.dll')) -and (Test-Path (Join-Path $exeDir 'dlssg_sm86'))
 $dlssFgCard = ($fgCard -match 'RTX\s*(40|50)\d\d') -or ($dlssgMod -and $fgCard -match 'RTX\s*(20|30)\d\d')
-$dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and -not $RayTracing
+# BTA (17 Dec 2026): with the hardware-ray port (the default with -RayTracing) frame generation works with ray tracing:
+# interview cutscene, 2x, 47.7 shown (26 without), p99 32 ms, picture clean. The title's own walk (LEONIDA_RT_PORT=0)
+# still cannot (0.1 frames a second).
+$rtPort = $RayTracing -and $env:LEONIDA_RT_PORT -ne '0'
+$dlssFgHere = $dlssFgCard -and [bool]$StreamlineDir -and (-not $RayTracing -or $rtPort)
 # Asked for (-FrameGen) where it cannot run (no RTX card, an RTX 20 or 30 without the mod, or no Streamline files):
 # FSR 3 in its place if its files are here, not nothing. A card not known by its name is taken at the asker's word.
 $dlssFgCannot = -not $StreamlineDir -or ($fgCard -and -not $dlssFgCard -and ($fgCard -notmatch 'RTX' -or $fgCard -match 'RTX\s*(20|30)\d\d'))
@@ -430,6 +434,13 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not $FsrFrameGen) {
         if (-not $settings.ContainsKey('LEONIDA_FG_LIMIT_FPS')) { $settings.LEONIDA_FG_LIMIT_FPS = '0' }
     }
 }
+# BTA (17 Dec 2026): two of VODKA 0.7.0's program rewrites (GPL-3.0; shaders/replace), the raster light-classification
+# pair: 846 group barriers of our 64-lane form -> 8. Interview cutscene, RT on: 0.25 + 0.31 ms a frame -> under the
+# timer list's floor; picture same. The other six ported stay off (0.15 ms together, picture not settled).
+# LEONIDA_REPLACE=0 runs our translations of all.
+if (-not $settings.ContainsKey('LEONIDA_REPLACE') -and -not $env:LEONIDA_REPLACE) { $settings.LEONIDA_REPLACE = 'eae3498e6553afa8,b8f3f7979d6bbc50' }
+# BTA 18 Dec: shader-write ranges read from the lists' notes, not a walk of every step (exact; ~0.24 ms a frame off the submitting thread). LEONIDA_DECLARED_KEPT=0 turns it off.
+if (-not $settings.ContainsKey('LEONIDA_DECLARED_KEPT') -and -not $env:LEONIDA_DECLARED_KEPT) { $settings.LEONIDA_DECLARED_KEPT = '1' }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
@@ -437,6 +448,15 @@ if ($Quality) { $settings.LEONIDA_RELAY = '1'; $settings.LEONIDA_CARD_STEPS = '0
 if ($RayTracing) {
     # The title's own rays light the picture: no stand-in beside them.
     $settings.LEONIDA_BVH_BUILDER = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+    # BTA: hardware rays (the VODKA 0.7.0 port, GPL-3.0: PLAN-1214-vodka-rt): our own DXR structures, the title's
+    # builder off, its 13 walk programs on ray queries. Interview cutscene 17 Dec: 24-26 fps against 11-16.5 for the
+    # title's walk (28.6 with RT off), 5 GB less RAM; faces equal, some background lighting differs.
+    # LEONIDA_RT_PORT=0 runs the title's own walk as before.
+    if ($env:LEONIDA_RT_PORT -ne '0') {
+        $port = @{ LEONIDA_RT_HOST = 'only'; LEONIDA_RT_HOST_STEPS = 'all'; LEONIDA_RT_6D7F = '1'; LEONIDA_RT_SHADOWS = '1'
+            LEONIDA_RT_SITES = 'f607780aa8e502d0,36f04a4ed0ad1d9b,3592426e3e9142d8,b58eb3ca6ee46427,f22a76fcb967ee59' }
+        foreach ($k in $port.Keys) { if (-not $settings.ContainsKey($k) -and -not (Test-Path "env:$k")) { $settings[$k] = $port[$k] } }
+    }
 } else {
     # Leonida: ray tracing mostly off, as before the renderer changed. Ray walks end at the root (emit/intersect.rs),
     # and rt_off_hashes.txt lists the 1,000 CS_RaytracingResolve and 34 traced-shadow shaders, which are skipped:
@@ -554,7 +574,7 @@ if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
 }
 # DLSS frame generation and real ray tracing do not work together yet (0.1 frames a second): with ray tracing
 # on, frame generation is left off and Smooth Motion can do the extra frames.
-if ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
+if ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1' -and $settings.LEONIDA_RT_HOST -ne 'only') {
     Write-Host 'Ray tracing is on: DLSS frame generation is left off (the two together do not work yet).'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }

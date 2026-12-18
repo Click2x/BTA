@@ -633,10 +633,10 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
@@ -775,9 +775,48 @@ pub(crate) mod stream_log {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Diagnostics: how many workers take requests while `LEONIDA_DSTORAGE_FEW`
+/// is on (`LEONIDA_DSTORAGE_FEW_N`, 8): the others sit out, so that one run
+/// measures few streaming threads against all of them (one a logical
+/// processor), which compete with the title's threads for the cores while
+/// it streams (driving).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn sits_out(index: usize) -> bool {
+    static N: OnceLock<usize> = OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("LEONIDA_DSTORAGE_FEW_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8));
+    index >= n && leonida_gpu::switched("LEONIDA_DSTORAGE_FEW").unwrap_or(false)
+}
+
+fn work(scheduler: &'static Scheduler, index: usize) {
+    let _ = index;
     let mut lanes = scheduler.lock();
+    let mut low = false;
     loop {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if sits_out(index) {
+            drop(lanes);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            lanes = scheduler.lock();
+            continue;
+        }
+        // Diagnostics: `LEONIDA_DSTORAGE_LOW` named in an in-run A/B: the
+        // workers run below normal priority while it is on, so that the
+        // title's own threads come first while it streams (driving).
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let want = leonida_gpu::switched("LEONIDA_DSTORAGE_LOW").unwrap_or(false);
+            if want != low {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+                };
+                // SAFETY: a plain call on this thread.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), if want { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_NORMAL })
+                };
+                low = want;
+            }
+        }
+        let _ = &mut low;
         let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
@@ -819,7 +858,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -828,6 +867,7 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                unmaps = super::xmem::unmaps_or_nothing(),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1438,7 +1478,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => {
             let _unpacking = leonida_gpu::timeline::span("streaming: unpacking BCPack");
             bcpack_dump(bc, &source, out.len());
-            bcpack::decode(bc, &source, out, tables)
+            // Diagnostics: `LEONIDA_BCPACK_ONE` named in an in-run A/B: one
+            // thread a stream, as before the lanes went beside the blocks.
+            #[cfg(feature = "diagnostics")]
+            let two = leonida_gpu::switched("LEONIDA_BCPACK_ONE") != Some(true);
+            #[cfg(not(feature = "diagnostics"))]
+            let two = true;
+            bcpack::decode_with(bc, &source, out, tables, two)
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }

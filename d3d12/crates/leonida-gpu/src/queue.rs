@@ -1026,6 +1026,89 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
 }
+/// BTA (17 Dec, diagnostics): `LEONIDA_PEEK=<address>:<bytes>` (hex address) logs, every 120th present, how many
+/// bytes of that title memory are not zero and its first 12 floats: the rain's particle buffer (static title
+/// memory the streak draws read; their mask stays zero) to tell an empty buffer from one our copy misses.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn peek() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT: std::sync::OnceLock<Option<(u64, usize)>> = std::sync::OnceLock::new();
+    let Some((at, len)) = *AT.get_or_init(|| {
+        let v = std::env::var("LEONIDA_PEEK").ok()?;
+        let (a, n) = v.split_once(':')?;
+        Some((u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, n.parse().ok()?))
+    }) else {
+        return;
+    };
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Relaxed) % 120 != 0 {
+        return;
+    }
+    let mut bytes = vec![0u8; len.min(1 << 20)];
+    if !crate::host::read_into(at as *const u8, &mut bytes) {
+        tracing::warn!(address = format_args!("{at:#x}"), "LEONIDA_PEEK: unreadable");
+        return;
+    }
+    let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+    let floats: Vec<f32> = bytes.chunks_exact(4).take(12).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    tracing::warn!(address = format_args!("{at:#x}"), len, nonzero, ?floats, "LEONIDA_PEEK");
+    // The host copy of the same range, where one is made: how many bytes differ from title memory.
+    match crate::shadow::find_any(at, bytes.len() as u64).and_then(|s| s.copy_bytes(at, bytes.len())) {
+        Some(copy) => {
+            let differ = copy.iter().zip(&bytes).filter(|(a, b)| a != b).count();
+            let copy_nonzero = copy.iter().filter(|&&b| b != 0).count();
+            let first: Vec<f32> = copy.chunks_exact(4).take(6).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            tracing::warn!(differ, copy_nonzero, ?first, "LEONIDA_PEEK: the host copy");
+        }
+        None => tracing::warn!("LEONIDA_PEEK: no host copy holds the range"),
+    }
+    // The whole range, latest each time (temp folder): the rain streak positions, to project offline.
+    let _ = std::fs::write(std::env::temp_dir().join(format!("leonida-peek-{at:x}.bin")), &bytes);
+}
+
+/// BTA (17 Dec, diagnostics): `LEONIDA_PLANE_CENSUS=1` logs, when it changes (12 times at most), how many planes
+/// the title presents and each plane's first resource read at the retail 72-byte stride: to find a plane the
+/// present misses (Series X with the FidelityFX upscaler forced shows the interface plane alone).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn plane_census(planes: u32, parameters: *const Plane) {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LEONIDA_PLANE_CENSUS").is_some_and(|v| v == "1")) || parameters.is_null() {
+        return;
+    }
+    let mut seen = Vec::new();
+    for i in 0..planes.min(4) as usize {
+        let at = parameters.cast::<RetailPlane>().wrapping_add(i).cast::<u8>();
+        let mut prefix = [0; size_of::<Plane>()];
+        if !crate::host::read_into(at, &mut prefix) {
+            seen.push(format!("plane {i}: unreadable"));
+            continue;
+        }
+        // SAFETY: the prefix has the C layout of `Plane` and its bytes were copied.
+        let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
+        let mut pointer = [0; size_of::<This>()];
+        let first = (plane.count > 0
+            && !plane.resources.is_null()
+            && crate::host::read_into(plane.resources.cast(), &mut pointer))
+        .then(|| usize::from_ne_bytes(pointer) as This);
+        let what = first.map_or("none".to_owned(), |r| {
+            crate::resource::host_resource(r).map_or(format!("{r:?} (no host resource)"), |t| {
+                // SAFETY: a live host resource.
+                let d = unsafe { t.GetDesc() };
+                format!("{r:?} {}x{} fmt {}", d.Width, d.Height, d.Format.0)
+            })
+        });
+        seen.push(format!("plane {i}: count {} first {what}", plane.count));
+    }
+    let line = seen.join("; ");
+    let key = line.len() as u64 ^ u64::from(planes) << 32;
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if LAST.swap(key, Relaxed) != key && SAID.fetch_add(1, Relaxed) < 12 {
+        tracing::warn!(planes, %line, "LEONIDA_PLANE_CENSUS: the title presents");
+    }
+}
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
@@ -1060,6 +1143,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    #[cfg(feature = "diagnostics")]
+    crate::fence::queue_signal_timed(fence as usize, value);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -1283,6 +1368,12 @@ extern "system" fn present(
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    plane_census(planes, plane_parameters);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    peek();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::rainprobe::at_present();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]

@@ -114,6 +114,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         let placed = unsafe { crate::bufobj::place(loaded.base()) };
         tracing::info!(placed, "buffer census detours ({}), of 3", crate::bufobj::ENV);
     }
+    // BTA (12 Dec 2026): the streamed resources' chunks, placed and released (LEONIDA_STREAMED_FINAL).
+    if loaded.build_1_0_2_1 && crate::streamed::asked() {
+        // SAFETY: just mapped, and no title code has run.
+        let placed = unsafe { crate::streamed::place(loaded.base()) };
+        tracing::info!(placed, "streamed chunk detours ({}), of 6", crate::streamed::ENV);
+    }
     // SAFETY: just mapped, and no title code has run.
     let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
     if levers > 0 {

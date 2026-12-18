@@ -1,0 +1,20 @@
+# <layout> <hash> <sum of the source and its includes> <sum of the container> <includes...>
+# (FNV-1a 64, line endings left out of the sources; scripts/build-replacements.py writes this file)
+capped 0908c3a85098c08c c0ed3d3509e2acbf 93cd8dea67ae2028 bta_views.hlsli
+capped 2dc364df5d3278b8 972b7e8280b86068 286fec5c3bdc5629 bta_views.hlsli
+capped 34fb51b8a0312e82 cba69af55bd5d095 adb58daca48ed099 bta_views.hlsli
+capped 87bf9e3f2bf2f052 453ec567febf6aa3 619feff4de0ad540 bta_views.hlsli
+capped 940c2635dc1312f4 968836929a9a4b38 bb29f660b60116e7 bta_views.hlsli
+capped a25ed0e3d4d521ba a16becfd1e9cc98a c6b94db781b444a6 bta_views.hlsli
+capped b8f3f7979d6bbc50 153c5abd159c8465 d06461de4e2119ae bta_views.hlsli
+capped eae3498e6553afa8 933b25a1436bf4ae f59408369a437775 bta_views.hlsli
+capped f0c91b4d2578f5bf fc4d91a197df84ad 1c8ef160b502d9e6 bta_views.hlsli
+twins 0908c3a85098c08c c0ed3d3509e2acbf f5cc1b7a2974f2ea bta_views.hlsli
+twins 2dc364df5d3278b8 972b7e8280b86068 4bf35eca193f2a21 bta_views.hlsli
+twins 34fb51b8a0312e82 cba69af55bd5d095 606c61cd17d2a840 bta_views.hlsli
+twins 87bf9e3f2bf2f052 453ec567febf6aa3 16842036cc04c1a2 bta_views.hlsli
+twins 940c2635dc1312f4 968836929a9a4b38 fa5052287e6666c0 bta_views.hlsli
+twins a25ed0e3d4d521ba a16becfd1e9cc98a 1133e581a9ceeccd bta_views.hlsli
+twins b8f3f7979d6bbc50 153c5abd159c8465 6e65ce2e218ee45c bta_views.hlsli
+twins eae3498e6553afa8 933b25a1436bf4ae 4ff0c089d9fb8afb bta_views.hlsli
+twins f0c91b4d2578f5bf fc4d91a197df84ad 94a731f040646ee7 bta_views.hlsli

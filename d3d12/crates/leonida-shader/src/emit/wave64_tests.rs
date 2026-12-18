@@ -1999,3 +1999,48 @@ fn one_d_wave64_group_skips_entry_ticket_barrier_and_keeps_thread_ids() {
         assert_eq!(out[0], want, "{label}: every 1-D console thread 0..127 must write its own slot");
     }
 }
+
+/// A console wave64 program of one wave (64 threads) with LDS, split in two host waves of 32:
+/// one LDS write, then three reads of what it wrote. Every access gets the waves' meeting as
+/// before; with `LEONIDA_LDS_LEFT` the reads past the first, where no write lies since the
+/// waves met, go without (after VODKA 0.7.0's `lds_left_out`).
+#[test]
+fn reads_with_no_write_since_the_waves_met_go_without_a_meeting() {
+    let ds = |op: u32, vdst: u32, data0: u32, addr: u32, offset: u32| [0x36 << 26 | op << 18 | offset, vdst << 24 | data0 << 8 | addr];
+    let mut words = vec![
+        0x7E00_0280, // v_mov_b32 v0, 0 (the LDS address)
+        0x7E02_0281, // v_mov_b32 v1, 1
+    ];
+    words.extend(ds(13, 0, 1, 0, 0)); // ds_write_b32 v0, v1
+    words.extend(ds(54, 2, 0, 0, 0)); // ds_read_b32 v2, v0
+    words.extend(ds(54, 3, 0, 0, 4)); // ds_read_b32 v3, v0 offset:4
+    words.extend(ds(54, 4, 0, 0, 8)); // ds_read_b32 v4, v0 offset:8
+    words.extend([
+        0x4A0A_0702, // v_add_nc_u32 v5, v2, v3
+        0x4A0A_0B04, // v_add_nc_u32 v5, v4, v5
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+    ]);
+    let mut native = native(&words);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let lower_with = |on: bool| {
+        let was = lower::TEST_LDS_LEFT.replace(Some(on));
+        lower::TEST_LDS_MEETINGS.set(0);
+        let shader = lowered(&native, &p, &HashSet::new());
+        let meetings = lower::TEST_LDS_MEETINGS.get();
+        lower::TEST_LDS_LEFT.set(was);
+        (meetings, shader.expect("lower"))
+    };
+    let (off, _) = lower_with(false);
+    let (on, shader) = lower_with(true);
+    assert_eq!(off, 4, "a meeting before each of the four LDS accesses");
+    assert_eq!(on, 2, "the write's and the first read's meetings stay");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    eprintln!("LDS meetings: {off} before, {on} with the reads left out");
+}

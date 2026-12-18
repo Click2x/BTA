@@ -112,6 +112,100 @@ pub(crate) fn alias_owned(at: usize, len: usize) -> bool {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(label) == Some(&(0x2404, 0x23))
 }
 
+/// Title buffer objects by memory: (end, whether the card owns it), from the buffer census's events
+/// ([`title_buffer_event`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+static OBJECTS: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
+/// Objects made the card's, made not so, and taken back by a CPU write lock, since the start.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static OBJECT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A title buffer object event (`leonida_loader` buffer census, `LEONIDA_BUFOBJ_CENSUS`): `event` 0 made, 1 let
+/// go, 2 a write lock on it closed. Made with an unordered-access bind (0x80) or a copy-destination bind (0x104,
+/// 0x108) and not a readback buffer (`(mem_flags >> 3) & 2`), it is the card's until the CPU write-locks it (larp's
+/// rule for its write-combined heap, larpcity/larp v1.2.4 `wcheap.rs`, GPL-3.0; ring members it leaves out by
+/// their maker are left out here by their first write lock instead).
+pub fn title_buffer_event(memory: usize, len: usize, bind: u16, flags: u16, event: u8) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let mut objects = OBJECTS.write().unwrap_or_else(|e| e.into_inner());
+        match event {
+            0 => {
+                // 10 Dec: both kinds together drew all skin black. `LEONIDA_EXP_GPU_BUFFERS_KIND` takes one of them:
+                // `shader` (unordered access) or `copy` (copy destination).
+                static KIND: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+                let (shader, copy) = *KIND.get_or_init(|| match std::env::var("LEONIDA_EXP_GPU_BUFFERS_KIND").as_deref() {
+                    Ok("shader") => (true, false),
+                    Ok("copy") => (false, true),
+                    _ => (true, true),
+                });
+                let owned = (if bind & 0x80 != 0 { shader } else { copy && (bind == 0x104 || bind == 0x108) })
+                    && (flags >> 3) & 2 == 0;
+                OBJECT_COUNTS[usize::from(!owned)].fetch_add(1, Ordering::Relaxed);
+                objects.insert(memory, (memory + len, owned));
+            }
+            1 => {
+                objects.remove(&memory);
+            }
+            _ => {
+                if let Some(o) = objects.get_mut(&memory).filter(|o| o.1) {
+                    o.1 = false;
+                    OBJECT_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (memory, len, bind, flags, event);
+}
+
+/// Experiment (`LEONIDA_EXP_GPU_BUFFERS_OWNED=1`, diagnostics; in-run with the A/B file): a host copy wholly in a
+/// title buffer object the card owns ([`title_buffer_event`]) is not refreshed and not copied back.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn gpu_buffer_owned(at: usize, len: usize) -> bool {
+    const SWITCH: &str = "LEONIDA_EXP_GPU_BUFFERS_OWNED";
+    let on = crate::ab::pick(SWITCH).unwrap_or_else(|| {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var(SWITCH).is_ok_and(|v| v.trim() == "1"))
+    });
+    if !on {
+        return false;
+    }
+    let objects = OBJECTS.read().unwrap_or_else(|e| e.into_inner());
+    matches!(objects.range(..=at).next_back(), Some((_, &(end, true))) if at + len <= end)
+}
+
+/// Whether `[at, at + len)` lies in a title buffer object made for shaders to write and not write-locked by the CPU
+/// since ([`title_buffer_event`]; none without the buffer census), whatever the experiments are set to.
+pub(crate) fn shader_object(at: usize, len: usize) -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let objects = OBJECTS.read().unwrap_or_else(|e| e.into_inner());
+        matches!(objects.range(..=at).next_back(), Some((_, &(end, true))) if at + len <= end)
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = (at, len);
+        false
+    }
+}
+
+/// Whether memory the card owns is still brought up to date from title memory (`LEONIDA_EXP_OWNED_REFRESH=1`): only
+/// the copy back is left out. What the title's own copies and fills put there (done in title memory) reaches the card;
+/// a refresh sends only bytes that changed since the last one, so the card's own writes beside them stay. Without it
+/// (10 Dec 2026) the card took 14.5 ms a frame longer in moving play, and copy destinations drew skin black.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn refresh_owned() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_EXP_OWNED_REFRESH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Either experiment: the alias pool or a buffer object the card owns.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn card_owned(at: usize, len: usize) -> bool {
+    alias_owned(at, len) || gpu_buffer_owned(at, len)
+}
+
 /// For the log, over `frames` frames.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn line(frames: f64) {
@@ -144,8 +238,11 @@ pub(crate) fn line(frames: f64) {
     tracing::info!("copying per frame by the console's label of the memory: {}", rows.join("; "));
     let skipped = ALIAS_SKIPPED.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "alias pool as the card's (LEONIDA_EXP_ALIAS_OWNED): {:.0} refreshes skipped, {:.2} MB of shader writes left on the card, per frame",
+        "alias pool and buffers the card owns as the card's (LEONIDA_EXP_ALIAS_OWNED, LEONIDA_EXP_GPU_BUFFERS_OWNED): {:.0} refreshes skipped, {:.2} MB of shader writes left on the card, per frame; buffer objects since the start: {} the card's, {} not, {} taken back by a CPU write lock",
         skipped[0],
-        skipped[1] / 1e6
+        skipped[1] / 1e6,
+        OBJECT_COUNTS[0].load(Ordering::Relaxed),
+        OBJECT_COUNTS[1].load(Ordering::Relaxed),
+        OBJECT_COUNTS[2].load(Ordering::Relaxed),
     );
 }

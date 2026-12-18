@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use super::record::{kernel, on, standing, stood_at, ticks, title_thread, waited, woken};
 
 type Handle = *mut c_void;
 
@@ -106,6 +106,7 @@ fn released(name: &'static str, object: Handle) {
 
 wrapped! {
     0 WaitForSingleObject(object: Handle, ms: u32) -> u32 => |real: unsafe extern "system" fn(Handle, u32) -> u32| {
+        title_thread();
         // SAFETY: the caller's own call (so below).
         wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
     };
@@ -119,6 +120,7 @@ wrapped! {
         wait("SleepEx", 0, || unsafe { real(ms, alertable) })
     };
     4 SetEvent(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
+        title_thread();
         woken("SetEvent", object as u64);
         unsafe { real(object) }
     };

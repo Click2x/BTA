@@ -175,6 +175,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    picab::tick(frame, drawn.saturating_sub(before));
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -199,7 +200,170 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || recording(n))
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || recording(n) || picab::window(n))
+}
+
+/// BTA (14 Dec 2026): whether the programs on host ray queries run with the title's own structure
+/// walks in frame `n` by the picture comparison's plan ([`picab`]).
+pub(crate) fn walk_at(n: u64) -> bool {
+    picab::walk_at(n)
+}
+
+/// Whether a picture comparison ([`picab`]) may be asked for in this run (a capture folder).
+pub(crate) fn picab_possible() -> bool {
+    folder().is_some()
+}
+
+/// BTA (14 Dec 2026): the same-moment picture comparison of the title's structure walks with the
+/// host ray queries (`LEONIDA_RT_WALK`'s twins, `crate::pipeline::host_pipeline_walked`), by
+/// frame numbers, so that the frames on both sides of a change are known before it comes.
+///
+/// Asked for by a file named `picab` in the capture folder (removed as it is seen; a tour makes it
+/// once the scene stands), or by `LEONIDA_PICAB=<seconds>[,<frames>[,<speed>[,<edges>]]]`: that
+/// many seconds after the first frame of 500 draws or more. The file holds
+/// `[<frames> [<speed> [<edges>]]]` (spaces or commas): the frames of a phase (default 90, at
+/// least 60), the rate of the title's clock meanwhile (default 0.1, 0.05 to 1; the trainer's Game
+/// speed, so both sides show the same moment) and the number of changes (default 6, at most 64).
+///
+/// From the frame after it is seen (F): phase k is the frames F + k * frames on; the walks are
+/// the title's in the odd phases. Frames from 6 before each change to 40 after it are saved
+/// (and no others for it). `picab-edges.txt` in the capture folder lists the changes; when the
+/// last window is over the clock's rate is put back and a file `picab-done` is made.
+mod picab {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The plan's first frame (`u64::MAX`: none), a phase's frames and the number of changes.
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static PERIOD: AtomicU64 = AtomicU64::new(90);
+    static EDGES: AtomicU64 = AtomicU64::new(0);
+    /// The clock's rate before, to put back (bits of an f64; 0: it was not changed).
+    static RATE_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+    /// Frames saved before a change and after it.
+    pub(super) const BEFORE: u64 = 6;
+    pub(super) const AFTER: u64 = 40;
+
+    /// What a `picab` file or the tail of `LEONIDA_PICAB` asks: a phase's frames, the clock's
+    /// rate and the number of changes. Pure, for testing.
+    pub(super) fn parse(text: &str) -> (u64, f64, u64) {
+        let mut parts = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty());
+        let period = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(90).clamp(BEFORE + AFTER + 14, 100_000);
+        let speed = parts.next().and_then(|p| p.parse::<f64>().ok()).filter(|s| s.is_finite()).unwrap_or(0.1).clamp(0.05, 1.0);
+        let edges = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(6).clamp(1, 64);
+        (period, speed, edges)
+    }
+
+    /// The phase frame `n` is in under a plan from `first` with phases of `period` frames and
+    /// `edges` changes, and whether the walks are the title's in it. Pure.
+    pub(super) fn walks(n: u64, first: u64, period: u64, edges: u64) -> bool {
+        n >= first && {
+            let phase = (n - first) / period;
+            phase <= edges && phase % 2 == 1
+        }
+    }
+
+    /// Whether `n` is in the window of one of the plan's changes. Pure.
+    pub(super) fn windowed(n: u64, first: u64, period: u64, edges: u64) -> bool {
+        (1..=edges).any(|e| {
+            let edge = first + e * period;
+            n + BEFORE >= edge && n <= edge + AFTER
+        })
+    }
+
+    pub(super) fn walk_at(n: u64) -> bool {
+        let first = FIRST.load(Relaxed);
+        first != u64::MAX && walks(n, first, PERIOD.load(Relaxed), EDGES.load(Relaxed))
+    }
+
+    pub(super) fn window(n: u64) -> bool {
+        let first = FIRST.load(Relaxed);
+        first != u64::MAX && windowed(n, first, PERIOD.load(Relaxed), EDGES.load(Relaxed))
+    }
+
+    /// `LEONIDA_PICAB`: the seconds after the world's first frame, and the rest of its text.
+    fn asked() -> Option<&'static (f64, String)> {
+        static ASKED: std::sync::OnceLock<Option<(f64, String)>> = std::sync::OnceLock::new();
+        ASKED
+            .get_or_init(|| {
+                let text = std::env::var("LEONIDA_PICAB").ok()?;
+                let (seconds, rest) = text.split_once(',').unwrap_or((&text, ""));
+                let seconds = seconds.trim().parse::<f64>().ok().filter(|s| *s >= 0.0)?;
+                Some((seconds, rest.to_owned()))
+            })
+            .as_ref()
+    }
+
+    /// At the present of `frame`, which ran `draws` draws.
+    pub(super) fn tick(frame: u64, draws: u64) {
+        let Some(folder) = super::folder() else { return };
+        let first = FIRST.load(Relaxed);
+        if first != u64::MAX {
+            // Over: the last window is saved.
+            if frame > first + EDGES.load(Relaxed) * PERIOD.load(Relaxed) + AFTER {
+                FIRST.store(u64::MAX, Relaxed);
+                let before = RATE_BEFORE.swap(0, Relaxed);
+                if before != 0 {
+                    leonida_menu::knobs::clock::set_rate(f64::from_bits(before), leonida_menu::knobs::clock::host_now());
+                }
+                let _ = std::fs::write(folder.join("picab-done"), format!("{frame}\n"));
+                tracing::info!(frame, "picture comparison: over; the walks are host ray queries again, the clock's rate is put back");
+            }
+            return;
+        }
+        // The file, or the time after the world's first frame (once a run).
+        static WORLD_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        static BY_TIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let file = folder.join("picab");
+        let text = if file.exists() {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if std::fs::remove_file(&file).is_err() {
+                return;
+            }
+            text
+        } else if let Some((seconds, rest)) = asked()
+            && !BY_TIME.load(Relaxed)
+        {
+            let mut world = WORLD_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if world.is_none() && draws >= 500 {
+                *world = Some(std::time::Instant::now());
+            }
+            if !world.is_some_and(|at| at.elapsed().as_secs_f64() >= *seconds) {
+                return;
+            }
+            BY_TIME.store(true, Relaxed);
+            rest.clone()
+        } else {
+            return;
+        };
+        let (period, speed, edges) = parse(&text);
+        let clock = &leonida_menu::knobs::clock::HOOKED;
+        let slowed = clock.load(Relaxed);
+        if slowed {
+            RATE_BEFORE.store(leonida_menu::knobs::clock::rate().to_bits(), Relaxed);
+            leonida_menu::knobs::clock::set_rate(speed, leonida_menu::knobs::clock::host_now());
+        }
+        let first = frame + 1;
+        PERIOD.store(period, Relaxed);
+        EDGES.store(edges, Relaxed);
+        let mut lines = format!(
+            "# first {first} period {period} edges {edges} speed {} before {BEFORE} after {AFTER}\n# <first frame of the new side> <side from that frame: walk (title's walks) or rays (host ray queries)>\n",
+            if slowed { speed.to_string() } else { "unchanged (the title's clock is not the runtime's)".to_owned() }
+        );
+        for e in 1..=edges {
+            lines.push_str(&format!("{} {}\n", first + e * period, if e % 2 == 1 { "walk" } else { "rays" }));
+        }
+        let _ = std::fs::remove_file(folder.join("picab-done"));
+        let _ = std::fs::write(folder.join("picab-edges.txt"), lines);
+        FIRST.store(first, Relaxed);
+        tracing::info!(
+            first,
+            period,
+            edges,
+            speed,
+            slowed,
+            "picture comparison: from this frame the walks change sides every {period} frames; frames {BEFORE} before to {AFTER} after each change are saved (picab-edges.txt)"
+        );
+    }
 }
 
 /// Leonida: every presented frame is saved while a file named `rec` is in
@@ -1218,6 +1382,27 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod picab_tests {
+    use super::picab::*;
+
+    /// BTA (14 Dec 2026): the plan by frame numbers: sides, windows and what a file asks.
+    #[test]
+    fn the_picture_comparison_changes_sides_and_saves_windows_by_frame_number() {
+        assert_eq!(parse(""), (90, 0.1, 6));
+        assert_eq!(parse("120, 0.05 4\n"), (120, 0.05, 4));
+        assert_eq!(parse("10 0 0"), (BEFORE + AFTER + 14, 0.05, 1));
+        // first 1000, phases of 90, 2 changes: rays, walk from 1090, rays from 1180 on.
+        let side = |n| walks(n, 1000, 90, 2);
+        assert!(!side(999) && !side(1000) && !side(1089));
+        assert!(side(1090) && side(1179));
+        assert!(!side(1180) && !side(5000));
+        let saved = |n| windowed(n, 1000, 90, 2);
+        assert!(!saved(1083) && saved(1084) && saved(1090) && saved(1130) && !saved(1131));
+        assert!(saved(1174) && saved(1220) && !saved(1221) && !saved(1264));
+    }
 }
 
 #[cfg(test)]

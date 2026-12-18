@@ -66,6 +66,8 @@ fn build() -> [u8; 32] {
             "LEONIDA_BVH_MISS",
             // LOCAL: colours and image stores with NaN made 0.
             "LEONIDA_NAN_SCRUB",
+            // BTA (after larp #2811): user-data rows plus the host's zero.
+            "LEONIDA_USER_ROW_ZERO",
             // LOCAL (fxceless #1216): constant buffer slots marked.
             "LEONIDA_CONSTANT_MARKS",
             "LEONIDA_WAVE_WIDE",
@@ -85,10 +87,17 @@ fn build() -> [u8; 32] {
             "LEONIDA_THREAD_TICKET",
             "LEONIDA_LDS_FLAGS",
             "LEONIDA_EXCHANGE_SITES",
+            "LEONIDA_LDS_LEFT",
+            "LEONIDA_LOCAL_FIRST",
+            "LEONIDA_LOCAL_FIRST_ANY",
+            // Leonida: the loop report's stores (emit/mod.rs loop_report; VODKA 0.7.0's LARP_LOOP_REPORT).
+            "LEONIDA_LOOP_REPORT",
             "LEONIDA_UNIFORM_LOADS",
             // Leonida: group packing changes the program's group size and words (emit/lower.rs group_pack);
             // without it here a run with it set was served the unpacked translations of an earlier run.
             "LEONIDA_GROUP_PACK",
+            // Leonida: fast-math flags (emit/lower.rs fast_flags_on; VODKA 0.7.0's FAST_FP flags).
+            "LEONIDA_FAST_FLAGS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -143,10 +152,44 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
     host_shader_as(container, Some(mask))
 }
 
+/// BTA (14 Dec 2026), `LEONIDA_RT_WALK`: the translation of a program whose structure walks
+/// `LEONIDA_RT_SITES` (or `LEONIDA_RT_6D7F`, `LEONIDA_RT_SHADOWS`) turns into host ray queries, with
+/// the title's own walks kept: what it is without those switches, under the key it has without
+/// them ([`key_for`]), so a cache warmed without them holds it already. For the same-moment
+/// picture comparison (`crate::pipeline::host_pipeline_walked`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_walked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_form(container, None, true)
+}
+
+/// Whether the walks of `container`'s program become host ray queries in this run
+/// (`FormsFor::rt_sites`): it has a walked form of its own ([`host_shader_walked`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn rt_swapped(container: &[u8]) -> bool {
+    forms_for(container).rt_sites.is_some()
+}
+
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
-    let forms = forms_for(container);
+    host_shader_form(container, mask, false)
+}
+
+fn host_shader_form(container: &[u8], mask: Option<PixelMask>, walked: bool) -> Result<HostShader, String> {
+    let mut forms = forms_for(container);
+    if walked {
+        forms.rt_sites = None;
+    }
     let translate = |c: &[u8]| {
-        let run = || leonida_shader::emit::with_forms_for(forms, || leonida_shader::emit::translate(c));
+        let run = || {
+            let translate = || leonida_shader::emit::with_forms_for(forms, || leonida_shader::emit::translate(c));
+            if leonida_shader::emit::loop_report() {
+                // (the loop report names programs as the log does: the first 16 hex digits of the BLAKE3)
+                let hash = blake3::hash(c);
+                let first: [u8; 8] = hash.as_bytes()[..8].try_into().expect("8 bytes");
+                leonida_shader::emit::with_program_hash(u64::from_be_bytes(first), translate)
+            } else {
+                translate()
+            }
+        };
         match mask {
             Some(mask) => leonida_shader::emit::with_pixel_mask(mask, run),
             None => run(),
@@ -195,15 +238,23 @@ fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 /// And `LEONIDA_LDS_BOUNDS_EXEMPT=<hash>,<hash>`: the programs whose LDS accesses are taken as in
 /// bounds (`FormsFor::lds_unbounded`); unset, the face programs ([`FACE_PROGRAMS`]); `0` or
 /// empty, none.
+///
+/// BTA: and `LEONIDA_RT_SITES=<hash>,<hash>` (unset, empty or `0`: none, the default): the
+/// programs whose structure walks listed in the translator's table become host ray queries
+/// (`FormsFor::rt_sites`, `leonida_shader::emit::sites`; PLAN-1214-vodka-rt, ported from VODKA
+/// 0.7.0). A named program the table does not list is translated, and keyed, as before. Phase 1:
+/// the host does not bind the structures yet (`t248`+), so this is for offline checks only.
 fn forms_for(container: &[u8]) -> FormsFor {
-    static NAMED: OnceLock<[Vec<String>; 5]> = OnceLock::new();
-    let [paired, wide, unbounded, unscrubbed, records] = NAMED.get_or_init(|| {
+    static NAMED: OnceLock<[Vec<String>; 7]> = OnceLock::new();
+    let [paired, wide, unbounded, unscrubbed, records, rt_sites, centres] = NAMED.get_or_init(|| {
         [
             "LEONIDA_PAIRED_FOR",
             "LEONIDA_WAVE_WIDE_FOR",
             "LEONIDA_LDS_BOUNDS_EXEMPT",
             "LEONIDA_NAN_SCRUB_EXEMPT",
             "LEONIDA_MESH_RECORDS_FOR",
+            "LEONIDA_RT_SITES",
+            "LEONIDA_TEXEL_CENTRES_FOR",
         ]
         .map(|switch| {
             let value = std::env::var(switch).ok();
@@ -223,18 +274,58 @@ fn forms_for(container: &[u8]) -> FormsFor {
             named
         })
     });
-    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() && unscrubbed.is_empty() && records.is_empty() {
+    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() && unscrubbed.is_empty() && records.is_empty() && rt_sites.is_empty() && centres.is_empty() && !rt_6d7f() && !rt_shadows() {
         return FormsFor::default();
     }
-    let hash = blake3::hash(container).to_hex();
+    let digest = blake3::hash(container);
+    let hash = digest.to_hex();
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
+    // (the program's name as a number, as the translator's table holds it)
+    let number = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
     FormsFor {
         paired_first: is(paired),
         wide: is(wide),
         lds_unbounded: is(unbounded),
         nan_scrub_off: is(unscrubbed),
         mesh_records: is(records),
+        texel_centres: is(centres),
+        rt_sites: ((is(rt_sites) || (number == RT_6D7F && rt_6d7f()) || (RT_SHADOWS.contains(&number) && rt_shadows())) && leonida_shader::emit::rt_sites_listed(number))
+            .then_some(number),
     }
+}
+
+/// BTA (PLAN-1214-vodka-rt phase 5): `RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`,
+/// whose walks the translator's own table entry turns into host ray queries.
+const RT_6D7F: u64 = 0x6d7f_e774_5ab9_c6d8;
+
+/// `LEONIDA_RT_6D7F=1` (unset or anything else: off, the default): [`RT_6D7F`] as if
+/// `LEONIDA_RT_SITES` named it. Its corners come from the host's triangle pool
+/// (`leonida_shader::emit::USER_RT_POOL`); without one its hits take the title's path for a
+/// triangle without corners. Only that program's key changes ([`key_for`]).
+fn rt_6d7f() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_RT_6D7F").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// BTA (PLAN-1214-vodka-rt phase 6): the shadow programs whose walks the translator's table
+/// turns into host ray queries: CS_RaytraceShadows_Mixed, CS_LaserLightShadowRaytracing (VODKA's
+/// entries), CS_TraceShadowRays_Checkerboard and CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+/// (BTA's; its alpha bodies run once per candidate instance). None reads corners.
+const RT_SHADOWS: [u64; 7] = [
+    0x0873_f80d_d84a_3c5c,
+    0x32ed_072b_9f84_5048,
+    0x559d_9f01_84e1_5fe3,
+    0x1782_9ac7_1aab_4e8d,
+    0xa1b2_0bc4_7e3c_9597,
+    0xafee_a48b_bb99_13ad,
+    0xe8c9_6235_8d86_2e3f,
+];
+
+/// `LEONIDA_RT_SHADOWS=1` (unset or anything else: off, the default): [`RT_SHADOWS`] as if
+/// `LEONIDA_RT_SITES` named them. Only those programs' keys change ([`key_for`]).
+fn rt_shadows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_RT_SHADOWS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LEONIDA_MESH_RECORDS_FOR` unset (`0` or empty: none): the programs that write mesh dispatch
@@ -286,6 +377,15 @@ fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
     // BTA: `LEONIDA_MESH_RECORDS_FOR`.
     if forms.mesh_records {
         hash.update(b"mesh records (X, 1, 1)");
+    }
+    // BTA: `LEONIDA_TEXEL_CENTRES_FOR`.
+    if forms.texel_centres {
+        hash.update(b"level samples at texel centres");
+    }
+    // BTA: `LEONIDA_RT_SITES` (the table's entry itself is in the translator's source hash).
+    if let Some(program) = forms.rt_sites {
+        hash.update(b"ray queries at the listed walk sites");
+        hash.update(&program.to_le_bytes());
     }
     *hash.finalize().as_bytes()
 }
@@ -610,6 +710,8 @@ mod tests {
             key_for(build, FormsFor { paired_first: true, wide: true, ..Default::default() }),
             key_for(build, unbounded),
             key_for(build, FormsFor { paired_first: true, ..unbounded }),
+            // BTA: `LEONIDA_RT_SITES`
+            key_for(build, FormsFor { rt_sites: Some(0xf607_780a_a8e5_02d0), ..Default::default() }),
         ];
         for (i, k) in keys.iter().enumerate() {
             assert_ne!(*k, build);

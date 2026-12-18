@@ -162,7 +162,15 @@ fn set() -> Set {
 pub(crate) fn on() -> bool {
     // Leonida: `LEONIDA_AB=<s>,LEONIDA_AMBIENT_ON` measures what the passes cost on the card in one run
     // (off: the title's shading as it is with the rays off); unset, as `LEONIDA_AMBIENT` says.
-    set() != Set::Off && !crate::pipeline::builder_runs() && crate::toggled!("LEONIDA_AMBIENT_ON")
+    set() != Set::Off && !crate::pipeline::builder_runs() && switched_on()
+}
+
+fn switched_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_ON") {
+        return on;
+    }
+    crate::toggled!("LEONIDA_AMBIENT_ON")
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -258,6 +266,12 @@ fn frame_ms(role: Role) -> f32 {
 /// probes hold the sky's light indoors too; at 4 times the estimate a room
 /// looked towards a window or the sky goes very bright.
 fn most() -> f32 {
+    #[cfg(feature = "diagnostics")]
+    for (name, value) in [("MOST_4", 4.0), ("MOST_8", 8.0), ("MOST_16", 16.0), ("MOST_32", 32.0)] {
+        if crate::ab::pick(name) == Some(true) {
+            return value;
+        }
+    }
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("LEONIDA_AMBIENT_MOST").unwrap_or_default();

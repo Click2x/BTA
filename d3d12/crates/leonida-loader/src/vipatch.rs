@@ -263,9 +263,339 @@ pub(crate) const SHADOW_MAP_1024: GamePatch = GamePatch {
     }],
 };
 
+/// `mov ecx, 0 ; nop`: in place of `mov ecx, [rsi+disp32]`, a quality read from the live settings, so the setter
+/// called next gets the lowest tier.
+const ECX_ZERO: &[u8] = &[0xB9, 0x00, 0x00, 0x00, 0x00, 0x90];
+
+/// Comparison knob, off by default (7 Dec, to run our build as JustCity's play mode draws the title): the lowest
+/// tier of grass shadows, volumetric raymarching and lighting, trees, foliage distance, tessellation and deep
+/// surfaces; no alpha-tinted or particle shadows; the small volumetric/reflection map. The places, in
+/// `CSettingsManager::ApplySettings` (+0x22434a0) and the shadow settings (+0x5ad0a00), were found by
+/// JustNowaa/JustCity and Darner (`darner-loader` `detail.rs`, GPL-3.0-or-later); checked here against the 1.0.2.1
+/// executable, the bytes written are this file's own. Each call's displacement is in its pattern: the load alone is
+/// far from unique.
+pub(crate) const LOW_DETAIL: GamePatch = GamePatch {
+    name: "low detail",
+    env: Some("LEONIDA_VIPATCH_LOW_DETAIL"),
+    sites: &[
+        Site {
+            what: "low detail: volumetric raymarch quality 0",
+            pattern: "8B 8E 94 01 00 00 C5 F8 77 E8 CB 44 C9 03",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x22436c7,
+        },
+        Site {
+            what: "low detail: volumetric lighting quality 0",
+            pattern: "8B 8E 90 01 00 00 E8 D0 44 C9 03 8B 46 44",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x22436d5,
+        },
+        Site {
+            what: "low detail: grass shadows off",
+            pattern: "8B 8E 54 01 00 00 E8 11 81 68 03 8B 8E 78",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x22436f4,
+        },
+        Site {
+            what: "low detail: tree quality 0 (first setter)",
+            pattern: "8B 8E 78 01 00 00 E8 66 41 C7 03 8B 8E 80",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x22436ff,
+        },
+        Site {
+            what: "low detail: foliage distance tier 0",
+            pattern: "8B 8E 80 01 00 00 E8 BB 41 C7 03 8B 8E 78",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x224370a,
+        },
+        Site {
+            what: "low detail: tree quality 0 (second setter)",
+            pattern: "8B 8E 78 01 00 00 E8 70 82 C7 03 C5 FA 10",
+            at: 0,
+            new: ECX_ZERO,
+            rva: 0x2243715,
+        },
+        Site {
+            what: "low detail: tessellation and deep surfaces 0 (`mov ecx, 0 ; nop ; mov edx, 0 ; nop`)",
+            pattern: "8B 8E 80 00 00 00 8B 96 B8 00 00 00 E8 B7 42 3C 00",
+            at: 0,
+            new: &[0xB9, 0x00, 0x00, 0x00, 0x00, 0x90, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x90],
+            rva: 0x2243738,
+        },
+        Site {
+            what: "low detail: no alpha-tinted shadows (`mov cl, 0`)",
+            pattern: "8A 8E 50 01 00 00 E8 F2 4E 53 FA 88 05 A1 C3 A0 02 45 31 C9 8A 86 59 01 00 00 88 05",
+            at: 0,
+            new: &[0xB1, 0x00, 0x90, 0x90, 0x90, 0x90],
+            rva: 0x5ad0a73,
+        },
+        Site {
+            what: "low detail: no particle shadows (`mov al, 0`)",
+            pattern: "8A 8E 50 01 00 00 E8 F2 4E 53 FA 88 05 A1 C3 A0 02 45 31 C9 8A 86 59 01 00 00 88 05",
+            at: 20,
+            new: &[0xB0, 0x00, 0x90, 0x90, 0x90, 0x90],
+            rva: 0x5ad0a73,
+        },
+        Site {
+            what: "low detail: the small volumetric/reflection map (its `setg al` left out)",
+            pattern: "31 C0 85 C9 B9 80 00 00 00 C6 05 ?? ?? ?? ?? 01 0F 9F C0 C4 E2 79 F7 C9",
+            at: 16,
+            new: &[0x90, 0x90, 0x90],
+            rva: 0x1c9bea0,
+        },
+    ],
+};
+
+/// The load of the sun shadow's far distance setting in the shadow settings (+0x5ad09f0), after its first call:
+/// `vmovss xmm0, [rsi+1C4h]`, then the load of 1.0 it is held under (`vmovss xmm1, [rip+disp32]`). The code after
+/// holds the value in 0..1 and blends two pairs of the title's own ends by it.
+const SHADOW_FAR_PATTERN: &str = "E8 F3 00 00 00 C5 FA 10 86 C4 01 00 00 C5 FA 10 0D CB 64 4F 00 C5 E8 57 D2";
+/// The load of the distance setting of the four cascades in the same function, `vmovss xmm0, [rsi+0BCh]`, and the
+/// call of the function (+0x5ad0b50) that holds it in 0..1 and blends the cascades' pairs by it.
+const SHADOW_NEAR_PATTERN: &str = "C5 FA 10 86 BC 00 00 00 E8 DD 00 00 00 8A 8E 50 01 00 00";
+/// `vxorps xmm0, xmm0, xmm0`, then a four-byte `nop`: 0.0 in place of an eight-byte `vmovss xmm0, [rsi+disp32]`.
+const XMM0_ZERO: &[u8] = &[0xC5, 0xF8, 0x57, 0xC0, 0x0F, 0x1F, 0x40, 0x00];
+
+/// TEST knob, off by default (BTA, 15 Dec 2026): both of the sun shadow's distance settings read as 0.0, the
+/// short end of the title's own blends, whatever the settings hold. The places were found by JustNowaa/JustCity
+/// (`DARNER_SHADOW_DIST`, GPL-3.0-or-later; read from its site table, what it writes is not known); checked here
+/// against the 1.0.2.1 executable, the bytes written are this file's own. Not with [`SHADOW_DIST_HALF`].
+pub(crate) const SHADOW_DIST_MIN: GamePatch = GamePatch {
+    name: "shadow distance min",
+    env: Some("LEONIDA_VIPATCH_SHADOW_DIST_MIN"),
+    sites: &[
+        Site {
+            what: "shadow distance min: the far distance setting",
+            pattern: SHADOW_FAR_PATTERN,
+            at: 5,
+            new: XMM0_ZERO,
+            rva: 0x5ad09f8,
+        },
+        Site {
+            what: "shadow distance min: the cascades' distance setting",
+            pattern: SHADOW_NEAR_PATTERN,
+            at: 0,
+            new: XMM0_ZERO,
+            rva: 0x5ad0a66,
+        },
+    ],
+};
+
+/// As [`SHADOW_DIST_MIN`] with 0.5, halfway along the title's blends. The first place takes the load of 1.0 too:
+/// `mov eax, 3F000000h ; vmovd xmm0, eax ; vmovaps xmm1, xmm0 ; nop` (`eax` is free after the call before; the
+/// `vminss` and the mask that follow leave 0.5). At the second place `xmm0` still holds that 0.5 (the code between
+/// only reads it), so its load becomes an eight-byte `nop`.
+pub(crate) const SHADOW_DIST_HALF: GamePatch = GamePatch {
+    name: "shadow distance half",
+    env: Some("LEONIDA_VIPATCH_SHADOW_DIST_HALF"),
+    sites: &[
+        Site {
+            what: "shadow distance half: the far distance setting",
+            pattern: SHADOW_FAR_PATTERN,
+            at: 5,
+            new: &[0xB8, 0x00, 0x00, 0x00, 0x3F, 0xC5, 0xF9, 0x6E, 0xC0, 0xC5, 0xF8, 0x28, 0xC8, 0x0F, 0x1F, 0x00],
+            rva: 0x5ad09f8,
+        },
+        Site {
+            what: "shadow distance half: the cascades' distance setting",
+            pattern: SHADOW_NEAR_PATTERN,
+            at: 0,
+            new: &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            rva: 0x5ad0a66,
+        },
+    ],
+};
+
+/// TEST knob, off by default (BTA, 15 Dec 2026): the population settings (`rage__fwPopulationSettings`, the
+/// `<population>` section of the settings: `pedDensity`, `vehicleDensity`) are made with both at Low (0), not High
+/// (2). Their constructor at +0x5812b10 is `mov rax, rcx ; lea r8, [vtable] ; mov rdx, 200000002h ; mov dword
+/// [rcx+8], 0 ; mov [rax], r8 ; mov [rax+10h], rdx ; ret`: the eight bytes of the `mov rdx`'s value become zero.
+/// Found here in the 1.0.2.1 executable (the structure by its name's hash in the parser's tables). Whether the
+/// title reads the two values is not known; settings that name them still win.
+pub(crate) const DENSITY_LOW: GamePatch = GamePatch {
+    name: "density low",
+    env: Some("LEONIDA_VIPATCH_DENSITY_LOW"),
+    sites: &[Site {
+        what: "density low: the population settings' ped and vehicle density as they are made",
+        pattern: "48 BA 02 00 00 00 02 00 00 00 C7 41 08 00 00 00 00 4C 89 00 48 89 50 10 C3",
+        at: 2,
+        new: &[0, 0, 0, 0, 0, 0, 0, 0],
+        rva: 0x5812b1a,
+    }],
+};
+
+/// `mov edx, 30 ; mov ecx, edx`: the two numbers (base, boost) the title's pick at +0x4e4bcc0 takes, both 30.
+const BOTH_30: [u8; 7] = [0xBA, 30, 0, 0, 0, 0x89, 0xD1];
+
+/// TEST of a detail cut, off by default (BTA, 15 Dec 2026): the traffic and parked-car density multipliers are 0.30,
+/// whatever the game configuration holds. The vehicle population's set-up at +0x5bb1390 takes the configuration
+/// (`[[+0xabbeef0]+20h]`), loads `VehicleAmbientDensityMultiplier` (+7Ch base, +80h boost) and
+/// `VehicleParkedDensityMultiplier` (+88h, +8Ch), has +0x4e4bcc0 pick of each pair, and stores the pick times 0.01
+/// (+0xa4a7d2c, +0xa4a7d30). Both pairs of loads become 30. Found here in the 1.0.2.1 executable, by the member
+/// names' hashes in the parser's tables (`CGameConfig`, its `ConfigPopulation` at +48h).
+pub(crate) const TRAFFIC_30: GamePatch = GamePatch {
+    name: "traffic 30",
+    env: Some("LEONIDA_VIPATCH_TRAFFIC_30"),
+    sites: &[
+        Site {
+            what: "traffic 30: the ambient vehicle density multiplier",
+            pattern: TRAFFIC_MOVING_PATTERN,
+            at: 4,
+            new: &[BOTH_30[0], BOTH_30[1], BOTH_30[2], BOTH_30[3], BOTH_30[4], BOTH_30[5], BOTH_30[6], 0x66, 0x90],
+            rva: 0x5bb13a2,
+        },
+        Site {
+            what: "traffic 30: the parked vehicle density multiplier",
+            pattern: TRAFFIC_PARKED_PATTERN,
+            at: 8,
+            new: &[BOTH_30[0], BOTH_30[1], BOTH_30[2], BOTH_30[3], BOTH_30[4], BOTH_30[5], BOTH_30[6], 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            rva: 0x5bb13c4,
+        },
+    ],
+};
+
+/// The loads of `VehicleAmbientDensityMultiplier` in the vehicle population's set-up: `mov rsi, [rax+20h] ; mov edx,
+/// [rsi+7Ch] ; mov ecx, [rsi+80h] ; call pick`. Moving traffic.
+const TRAFFIC_MOVING_PATTERN: &str = "48 8B 70 20 8B 56 7C 8B 8E 80 00 00 00 E8 0C A9 29 FF";
+/// The loads of `VehicleParkedDensityMultiplier` there: `vmovss [ambient], xmm0 ; mov edx, [rsi+88h] ; mov ecx,
+/// [rsi+8Ch] ; call pick`. Parked cars.
+const TRAFFIC_PARKED_PATTERN: &str = "C5 FA 11 05 ?? ?? ?? ?? 8B 96 88 00 00 00 8B 8E 8C 00 00 00 E8 E3 A8 29 FF";
+
+/// TEST of a detail cut, off by default (BTA, 15 Dec 2026): as [`TRAFFIC_30`] for moving traffic alone, 0.30; parked
+/// cars as the game configuration has them. One of the moving switches at most (a second one finds the bytes changed).
+pub(crate) const TRAFFIC_MOVING_30: GamePatch = GamePatch {
+    name: "traffic moving 30",
+    env: Some("LEONIDA_VIPATCH_TRAFFIC_MOVING_30"),
+    sites: &[
+        Site {
+            what: "traffic moving 30: the ambient vehicle density multiplier",
+            pattern: TRAFFIC_MOVING_PATTERN,
+            at: 4,
+            new: &[0xBA, 30, 0, 0, 0, 0x89, 0xD1, 0x66, 0x90],
+            rva: 0x5bb13a2,
+        },
+    ],
+};
+
+/// As [`TRAFFIC_MOVING_30`] with 0.50.
+pub(crate) const TRAFFIC_MOVING_50: GamePatch = GamePatch {
+    name: "traffic moving 50",
+    env: Some("LEONIDA_VIPATCH_TRAFFIC_MOVING_50"),
+    sites: &[
+        Site {
+            what: "traffic moving 50: the ambient vehicle density multiplier",
+            pattern: TRAFFIC_MOVING_PATTERN,
+            at: 4,
+            new: &[0xBA, 50, 0, 0, 0, 0x89, 0xD1, 0x66, 0x90],
+            rva: 0x5bb13a2,
+        },
+    ],
+};
+
+/// TEST of a detail cut, off by default (BTA, 15 Dec 2026): parked cars alone at 0.50 (the configuration read 50 base,
+/// 100 boost, and the boost is what the pick answers); moving traffic as the configuration has it. Not with [`TRAFFIC_30`].
+pub(crate) const TRAFFIC_PARKED_50: GamePatch = GamePatch {
+    name: "traffic parked 50",
+    env: Some("LEONIDA_VIPATCH_TRAFFIC_PARKED_50"),
+    sites: &[
+        Site {
+            what: "traffic parked 50: the parked vehicle density multiplier",
+            pattern: TRAFFIC_PARKED_PATTERN,
+            at: 8,
+            new: &[0xBA, 50, 0, 0, 0, 0x89, 0xD1, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            rva: 0x5bb13c4,
+        },
+    ],
+};
+
+/// `push 20 ; pop rdx ; mov ecx, edx ; nop`: over `mov edx, [rax+58h] ; mov ecx, [rax+5Ch]`, six bytes.
+const BOTH_20: &[u8] = &[0x6A, 20, 0x5A, 0x89, 0xD1, 0x90];
+
+/// TEST of a detail cut, off by default (BTA, 15 Dec 2026): the configuration's `MaxTotalPeds` (+58h base, +5Ch
+/// boost) reads as 20 at the three places that load it for the pick at +0x4e4bcc0. A fixed number, not half: the
+/// six bytes of the two loads have no room for a division, and the file's own value is not known.
+pub(crate) const PEDS_CAP: GamePatch = GamePatch {
+    name: "peds cap",
+    env: Some("LEONIDA_VIPATCH_PEDS_CAP"),
+    sites: &[
+        Site {
+            what: "peds cap: the most peds, where it is held against a count",
+            pattern: "49 8B 40 20 8B 50 58 8B 48 5C E8 88 B6 E0 04 39 F0 0F 4C F0",
+            at: 4,
+            new: BOTH_20,
+            rva: 0x40629,
+        },
+        Site {
+            what: "peds cap: the most peds, where the room left is worked out",
+            pattern: "48 8B 40 20 8B 50 58 8B 48 5C E8 26 00 00 00 89 C1 E8 FF F2 1E FB",
+            at: 4,
+            new: BOTH_20,
+            rva: 0x4e4bc8b,
+        },
+        Site {
+            what: "peds cap: the most peds, the third reader",
+            pattern: "48 8B 40 20 8B 50 58 8B 48 5C E8 46 29 FF FF 89 C1 48 83 C4 28",
+            at: 4,
+            new: BOTH_20,
+            rva: 0x4e5936b,
+        },
+    ],
+};
+
+/// `cvttss2si eax, xmm0 ; sar eax, 1 ; xor ecx, ecx ; test eax, eax ; cmovs eax, ecx ; nop`: over
+/// `cvttss2si eax, xmm0 ; mov ecx, eax ; sar ecx, 31 ; andn eax, ecx, eax`, fourteen bytes. Still never below zero.
+const HALF_COUNT: &[u8] = &[0xC5, 0xFA, 0x2C, 0xC0, 0xD1, 0xF8, 0x31, 0xC9, 0x85, 0xC0, 0x0F, 0x48, 0xC1, 0x90];
+
+/// TEST of a detail cut, off by default (BTA, 15 Dec 2026): half the number of peds the population asks for. The
+/// two functions that work it out (+0x40610 and its sister by kind at +0x4e592d0) end the same way: the most peds
+/// (configuration, pool size, a floor by kind) less the reserved ones, times the density (+0x40580: the zone's and
+/// the scripts' multipliers), to a whole number that is not below zero. The patch halves that whole number, so the
+/// floor that undid `PEDS_CAP` cannot undo this.
+pub(crate) const PEDS_HALF: GamePatch = GamePatch {
+    name: "peds half",
+    env: Some("LEONIDA_VIPATCH_PEDS_HALF"),
+    sites: &[
+        Site {
+            what: "peds half: the number of peds wanted",
+            pattern: "C5 FA 2A F6 E8 0B FF FF FF C5 FA 59 C6 C5 F8 28 74 24 20 C5 FA 2C C0 89 C1 C1 F9 1F C4 E2 70 F2 C0 48 83 C4 30 5E C3",
+            at: 19,
+            new: HALF_COUNT,
+            rva: 0x4066c,
+        },
+        Site {
+            what: "peds half: the number of peds wanted, by kind",
+            pattern: "C5 FA 2A F7 E8 6D 72 1E FB C5 FA 59 C6 C5 F8 28 74 24 20 C5 FA 2C C0 89 C1 C1 F9 1F C4 E2 70 F2 C0 48 83 C4 30 5B",
+            at: 19,
+            new: HALF_COUNT,
+            rva: 0x4e5930a,
+        },
+    ],
+};
+
 /// Every patch, in the order they are applied.
-pub(crate) const PATCHES: &[&GamePatch] =
-    &[&FPS_60, &SCRIPTS_59, &NO_VIGNETTE, &SHADOW_CASCADES_3, &SHADOW_CASCADES_2, &SHADOW_MAP_1024];
+pub(crate) const PATCHES: &[&GamePatch] = &[
+    &FPS_60,
+    &SCRIPTS_59,
+    &NO_VIGNETTE,
+    &SHADOW_CASCADES_3,
+    &SHADOW_CASCADES_2,
+    &SHADOW_MAP_1024,
+    &LOW_DETAIL,
+    &SHADOW_DIST_MIN,
+    &SHADOW_DIST_HALF,
+    &DENSITY_LOW,
+    &TRAFFIC_30,
+    &TRAFFIC_MOVING_30,
+    &TRAFFIC_MOVING_50,
+    &TRAFFIC_PARKED_50,
+    &PEDS_CAP,
+    &PEDS_HALF,
+];
 
 /// One change to make: `new` over `expect` at `rva` of the image.
 #[derive(Debug, PartialEq, Eq)]
@@ -630,6 +960,93 @@ mod tests {
             assert!(site.at + 2 + distance >= len, "{}", site.what);
         }
         assert_eq!(NO_VIGNETTE.env, Some("LEONIDA_VIPATCH_NO_VIGNETTE"));
+    }
+
+    #[test]
+    fn the_shadow_distance_patches_put_a_constant_for_the_two_loads() {
+        for patch in [&SHADOW_DIST_MIN, &SHADOW_DIST_HALF] {
+            assert_eq!(patch.sites.len(), 2);
+            let (far, near) = (&patch.sites[0], &patch.sites[1]);
+            // Both places begin at an eight-byte `vmovss xmm0, [rsi + disp32]`.
+            for (site, disp) in [(far, 0x1C4u32), (near, 0xBC)] {
+                let old = pattern(site.pattern).fixed(site.at, 8).expect("the load");
+                assert_eq!(old[..4], [0xC5, 0xFA, 0x10, 0x86], "{}", site.what);
+                assert_eq!(u32::from_le_bytes(old[4..].try_into().unwrap()), disp);
+            }
+            // The plan over both patterns at their known offsets: the writes begin at the loads.
+            let a: Vec<u8> = pattern(far.pattern).0.iter().map(|b| b.unwrap()).collect();
+            let b: Vec<u8> = pattern(near.pattern).0.iter().map(|b| b.unwrap()).collect();
+            let writes = plan(patch, &[(0x5ad09f8, &a[..]), (0x5ad0a66, &b[..])]).expect("both");
+            assert_eq!((writes[0].rva, writes[1].rva), (0x5ad09fd, 0x5ad0a66));
+            assert!(!patch.wanted() || std::env::var_os(patch.env.unwrap()).is_some());
+        }
+        assert_eq!(SHADOW_DIST_MIN.sites[0].new, SHADOW_DIST_MIN.sites[1].new);
+        assert_eq!(XMM0_ZERO.len(), 8);
+        // Half: the constant is 0.5, and the write ends where the load of 1.0 ends (two loads of eight bytes).
+        let half = SHADOW_DIST_HALF.sites[0].new;
+        assert_eq!(half.len(), 16);
+        assert_eq!(f32::from_bits(u32::from_le_bytes(half[1..5].try_into().unwrap())), 0.5);
+        assert_eq!(SHADOW_DIST_HALF.sites[1].new.len(), 8);
+    }
+
+    #[test]
+    fn the_density_patch_zeroes_the_two_levels_the_constructor_stores() {
+        let site = &DENSITY_LOW.sites[0];
+        let p = pattern(site.pattern);
+        // `mov rdx, imm64` with High (2) twice, stored whole at +10h just before the `ret`.
+        assert_eq!(p.fixed(0, 2), Some(vec![0x48, 0xBA]));
+        let old = p.fixed(site.at, 8).expect("the value");
+        assert_eq!(u64::from_le_bytes(old.try_into().unwrap()), 0x2_0000_0002);
+        assert_eq!(p.fixed(p.0.len() - 5, 5), Some(vec![0x48, 0x89, 0x50, 0x10, 0xC3]));
+        assert_eq!(site.new, [0u8; 8]);
+        let bytes: Vec<u8> = p.0.iter().map(|b| b.unwrap()).collect();
+        let writes = plan(&DENSITY_LOW, &[(0x5812b1a, &bytes[..])]).expect("found");
+        assert_eq!(writes[0].rva, 0x5812b1c);
+    }
+
+    #[test]
+    fn the_traffic_and_ped_patches_put_a_number_for_both_loads_of_a_pair() {
+        // Traffic: `mov edx, [rsi+disp] ; mov ecx, [rsi+disp+4]` of 9 and 12 bytes become `mov edx, 30 ; mov ecx, edx`.
+        for (site, base, len) in [(&TRAFFIC_30.sites[0], 0x7Cu32, 9usize), (&TRAFFIC_30.sites[1], 0x88, 12)] {
+            let p = pattern(site.pattern);
+            let old = p.fixed(site.at, len).expect("the loads");
+            assert_eq!(site.new.len(), len, "{}", site.what);
+            assert_eq!(old[0], 0x8B, "{}", site.what);
+            let boost = u32::from_le_bytes(old[len - 4..].try_into().unwrap());
+            assert_eq!(boost, base + 4, "{}", site.what);
+            assert_eq!(site.new[..7], BOTH_30);
+            assert_eq!(u32::from_le_bytes(site.new[1..5].try_into().unwrap()), 30);
+            // The call of the pick follows the loads.
+            assert_eq!(p.fixed(site.at + len, 1), Some(vec![0xE8]), "{}", site.what);
+        }
+        // The switches for one of the two: the same places and bytes as `TRAFFIC_30`'s, with their own numbers.
+        for (patch, of, number) in [(&TRAFFIC_MOVING_30, 0, 30), (&TRAFFIC_MOVING_50, 0, 50), (&TRAFFIC_PARKED_50, 1, 50)] {
+            let (site, both) = (&patch.sites[0], &TRAFFIC_30.sites[of]);
+            assert_eq!(patch.sites.len(), 1);
+            assert_eq!((site.pattern, site.at, site.rva), (both.pattern, both.at, both.rva), "{}", patch.name);
+            assert_eq!(site.new.len(), both.new.len(), "{}", patch.name);
+            assert_eq!(u32::from_le_bytes(site.new[1..5].try_into().unwrap()), number, "{}", patch.name);
+            assert_eq!((site.new[0], &site.new[5..]), (both.new[0], &both.new[5..]), "{}", patch.name);
+        }
+        // Peds: `mov edx, [rax+58h] ; mov ecx, [rax+5Ch]` at three places, then the call.
+        assert_eq!(PEDS_CAP.sites.len(), 3);
+        for site in PEDS_CAP.sites {
+            let p = pattern(site.pattern);
+            assert_eq!(p.fixed(site.at, 6), Some(vec![0x8B, 0x50, 0x58, 0x8B, 0x48, 0x5C]), "{}", site.what);
+            assert_eq!(p.fixed(site.at + 6, 1), Some(vec![0xE8]), "{}", site.what);
+            assert_eq!(site.new, [0x6A, 20, 0x5A, 0x89, 0xD1, 0x90]);
+        }
+        // Half the peds: the conversion stays, the fourteen bytes of the clamp become halve-and-clamp, the epilogue follows.
+        assert_eq!(PEDS_HALF.sites.len(), 2);
+        for site in PEDS_HALF.sites {
+            let p = pattern(site.pattern);
+            let old = p.fixed(site.at, 14).expect("the conversion and the clamp");
+            assert_eq!(old, [0xC5, 0xFA, 0x2C, 0xC0, 0x89, 0xC1, 0xC1, 0xF9, 0x1F, 0xC4, 0xE2, 0x70, 0xF2, 0xC0], "{}", site.what);
+            assert_eq!(site.new.len(), 14, "{}", site.what);
+            assert_eq!(site.new[..4], old[..4], "{}", site.what);
+            assert_eq!(site.new[4..6], [0xD1, 0xF8], "{}", site.what);
+            assert_eq!(p.fixed(site.at + 14, 4), Some(vec![0x48, 0x83, 0xC4, 0x30]), "{}", site.what);
+        }
     }
 
     /// With `LEONIDA_GAME_DIR` set to the folder of the Xbox package: every place's pattern is in the code of

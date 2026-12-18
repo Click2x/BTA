@@ -248,6 +248,9 @@ pub(crate) const SUBMITTED: usize = 3;
 /// Notes one piece of work of `what` in a list (or a queue) of `kind`.
 pub(crate) fn by_kind(what: usize, kind: u32) {
     if wanted() {
+        if ON.load(Relaxed) {
+            super::switches::ensure();
+        }
         BY_KIND[what][(kind as usize).min(3)].fetch_add(1, Relaxed);
     }
 }
@@ -263,6 +266,8 @@ pub(crate) fn report(frames: f64) {
         }
         return;
     }
+    super::switches::ensure();
+    super::switches::report(frames, name);
     let Some(map) = BY_SITE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let mut all = Tally::default();
     for t in map.values() {

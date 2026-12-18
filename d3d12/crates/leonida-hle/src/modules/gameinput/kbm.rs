@@ -1,4 +1,4 @@
-//! Leonida: the keyboard and mouse as the title's pad, in a common PC action-game layout.
+//! Leonida: the keyboard and mouse as the title's pad, in Grand Theft Auto V's PC layout.
 //!
 //! The title reads an Xbox pad only, and a pad button means different things on foot and in a vehicle: the right
 //! trigger shoots on foot and accelerates in a car, the left trigger aims and brakes. One table of keys cannot be
@@ -8,7 +8,7 @@
 //! the title), and while nobody tells, the on-foot table with Caps Lock as the switch to the driving one by hand
 //! (only then: Caps Lock is GTA V's special ability, and a press out of habit must not change the keys).
 //!
-//! The keys are a common PC action game's defaults (its Settings > Key Bindings, as listed in BisectHosting's and
+//! The keys are Grand Theft Auto V's defaults (its Settings > Key Bindings, as listed in BisectHosting's and
 //! StrategyWiki's control guides); the pad button of each action is the title's own default pad layout as far as
 //! it is known (`docs/gameinput.md`). A GTA V key whose action has no known pad button here is left out.
 //!
@@ -163,7 +163,7 @@ const fn act(name: &'static str, scope: Scope, to: To, keys: &'static [u8]) -> A
 
 const VK_NUMPAD0: u8 = 0x60;
 
-/// Every action and its default keys (a common PC action game's, as listed in the module's documentation). With no
+/// Every action and its default keys (Grand Theft Auto V's, as listed in the module's documentation). With no
 /// `keys.ini` the tables built from this are the ones of before it existed, entry for entry.
 const ACTIONS: &[Action] = &[
     // Move, steer (the left stick's x in a vehicle).

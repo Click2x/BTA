@@ -275,6 +275,10 @@ pub(crate) fn experiments() -> u32 {
     #[cfg(feature = "diagnostics")]
     {
         let on = |name: &str| crate::ab::pick(name).unwrap_or(false);
+        // (14 Dec: `LEONIDA_EXP_EMPTY_ALL` is all three at once, as one switch of an A/B.)
+        if on("LEONIDA_EXP_EMPTY_ALL") {
+            return 7;
+        }
         u32::from(on("LEONIDA_EXP_EMPTY_MESH"))
             | u32::from(on("LEONIDA_EXP_EMPTY_DRAWS")) << 1
             | u32::from(on("LEONIDA_EXP_EMPTY_DISPATCHES")) << 2

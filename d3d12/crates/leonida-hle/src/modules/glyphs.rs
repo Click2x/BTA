@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn the_title_s_read_is_recognised_by_file_offset_and_size() {
         assert!(is_movie(r"G:\data.rpf", MOVIE_OFFSET, MOVIE_SIZE));
-        assert!(is_movie("C:/Games/Title/DATA.RPF", MOVIE_OFFSET, MOVIE_SIZE));
+        assert!(is_movie("C:/Games/GTA6/DATA.RPF", MOVIE_OFFSET, MOVIE_SIZE));
         assert!(is_movie("data.rpf", MOVIE_OFFSET, MOVIE_SIZE));
         assert!(!is_movie(r"G:\data.rpf", MOVIE_OFFSET + 0x1000, MOVIE_SIZE));
         assert!(!is_movie(r"G:\data.rpf", MOVIE_OFFSET, MOVIE_SIZE + 1));
