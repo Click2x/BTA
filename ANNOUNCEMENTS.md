@@ -7,6 +7,15 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 19 Dec 2026 (night): ray-traced objects no longer drop out, and the launcher suggests settings for your PC
+
+- ✅ **Fixed** (live now): on long drives with ray tracing on, objects could drop out of reflections and shadows. On a 6-minute boat drive the dropped objects went to **zero**, and the speed is unchanged
+- ✅ **The launcher now suggests settings from your processor** as well as your graphics card and RAM. On older or 8-thread processors it suggests Low and says the processor sets the pace. Ray tracing is suggested only where it should run well (RTX 30 or newer, 12 GB or more, a recent processor)
+- ℹ️ The suggestions are a rule of thumb from two PCs so far. Your numbers make them better
+- 🧠 Next: measuring where the game's own processor time goes, for the low-end plan
+
+---
+
 ## 19 Dec 2026: where we are, and the plan for low-end PCs
 
 - ✅ **Ray tracing frames about 2 ms faster** (live now): we cut about 3.5 ms of our own processor work per frame
