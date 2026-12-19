@@ -7,6 +7,15 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 19 Dec 2026 (morning): less processor work per frame
+
+- ✅ **Our translation work is about 9% lighter** (live now): the threads that turn the game's drawing commands into PC ones use about 15 ms less processor time per frame
+- 📍 On a fast PC that shows as **+1-2 fps** without ray tracing; with ray tracing the frame rate is unchanged. Slower processors should gain more, since that's where this time hurts
+- ℹ️ Faces in cutscenes and ray-traced scenes checked: they look the same
+- 🧠 Next: more cuts to the same work, one at a time, each measured the same way
+
+---
+
 ## 19 Dec 2026 (night): ray-traced objects no longer drop out, and the launcher suggests settings for your PC
 
 - ✅ **Fixed** (live now): on long drives with ray tracing on, objects could drop out of reflections and shadows. On a 6-minute boat drive the dropped objects went to **zero**, and the speed is unchanged
