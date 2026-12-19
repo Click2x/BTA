@@ -516,7 +516,7 @@ function facts(s) {
     : s.dlss_mode ? "DLSS " + MODE_NAMES[s.dlss_mode]
     : s.resolution ? "Held at " + s.resolution + " lines"
     : lighter ? (rtx ? "720 lines, taken to 1080 by DLSS" : "720 lines, stretched") : "720 to 1440 lines, the game picks";
-  const frames = (s.frame_gen < 0 || s.ray_tracing ? "Only the ones the game draws" : "Frame generation " + (s.frame_gen || 2) + "x") + (s.smooth_motion ? ", Smooth Motion" : "");
+  const frames = (s.frame_gen < 0 ? "Only the ones the game draws" : "Frame generation " + (s.frame_gen || 2) + "x") + (s.smooth_motion ? ", Smooth Motion" : "");
   const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", black bars") : "16:9";
   const start = s.precompile ? "Shaders prepared first" : "Starts at once";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
@@ -526,8 +526,7 @@ function notes(s, checks) {
   const n = [];
   if (s.dlss && ["balanced", "performance", "ultra"].includes(s.dlss_mode) && consoleOf(s) === "s") n.push("On Series S only Default and Quality work: " + MODE_NAMES[s.dlss_mode] + " crashed the game about a minute in, so the game renders its own 720 instead.");
   if (s.dlss && s.dlss_mode && consoleOf(s) === "x") n.push("On Series X the world is not lit with a DLSS mode yet: pick Default, or Series S.");
-  if (s.smooth_motion && s.frame_gen >= 0 && !s.ray_tracing) n.push("Smooth Motion is left off while Frame generation is on: set that to Off to use it.");
-  if (s.frame_gen > 0 && s.ray_tracing) n.push("Frame generation is left off with ray tracing: the two do not work together yet.");
+  if (s.smooth_motion && s.frame_gen >= 0) n.push("Smooth Motion is left off while Frame generation is on: set that to Off to use it.");
   if (s.resolution && s.dlss && s.dlss_mode) n.push("Render height is not used with a DLSS mode.");
   const dlss = checks.find(c => c.id === "dlss");
   if (dlss && dlss.state !== "ok" && s.dlss && (s.dlss_mode || s.frame_gen > 0 || consoleOf(s) === "s")) n.push("NVIDIA's DLSS files are missing: Tools fetches them.");
@@ -684,6 +683,7 @@ function renderPresets() {
     h("b", null, on ? "What " + on.name + " does" : "Your own mix"),
     on ? h("ul", null, on.changes.map(c => h("li", null, c))) : p("Every option by itself is in Settings."),
     sug.warn ? p(sug.warn) : null,
+    sug.frames ? p(sug.frames) : null,
     linux ? p("On Linux only the console profile of a preset is used.") : null,
     h("p", { class: "quietnote" }, "On the author's RTX 3090, standing still: Low 52, Medium 48 and High 43 frames a second shown (short runs, with 2x frame generation). Change it when the game is closed.")));
 }

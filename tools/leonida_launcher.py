@@ -105,23 +105,76 @@ PRESETS = (
 )
 
 
-def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "") -> dict:
-    """{id, why, warn} for this PC: cards as graphics_cards() gives them. A rule of thumb after README.md's table of what
-    to expect (the game wants about 14 GB of card memory, and more further in), not a measurement."""
+def processor() -> dict:
+    """{name, threads} of this PC's processor: the name Windows keeps for it ("" where it is not read), and the threads
+    the system runs at once."""
+    name = ""
+    if WINDOWS:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        except OSError:
+            name = ""
+    return {"name": re.sub(r"\s+", " ", name), "threads": os.cpu_count() or 0}
+
+
+def processor_tier(cpu: dict | None) -> str:
+    """"slow", "mid" or "strong" by a rule of thumb (19 Dec 2026): on a PC like a Ryzen 7 1700X the game's own
+    processor work sets the pace (RAS WATCH, 14-15 Dec), so 8 threads or fewer, Ryzen 1000 and 2000, and Intel Core
+    to the 8th generation count as slow; 12 threads or more of a later one as strong. "" when nothing was read."""
+    if not cpu or not (cpu.get("name") or cpu.get("threads")):
+        return ""
+    name, threads = cpu.get("name", "").upper(), cpu.get("threads") or 0
+    old = bool(re.search(r"RYZEN \d+ (PRO )?[12]\d{3}", name) or re.search(r"\bI[3579]-[2-8]\d{3}", name)
+               or re.search(r"\bI[3579]-[2-9]\d{2}\b", name))
+    if old or (threads and threads <= 8):
+        return "slow"
+    return "strong" if threads >= 12 else "mid"
+
+
+def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "", cpu: dict | None = None) -> dict:
+    """{id, why, warn, ray_tracing, frames} for this PC: cards as graphics_cards() gives them, cpu as processor() does. A
+    rule of thumb after README.md's table of what to expect (the game wants about 14 GB of card memory, and more further
+    in) and two PCs measured (an RTX 3090 with a 16-thread processor; a Ryzen 7 1700X with an RTX 3070), not a
+    measurement of this one."""
     chosen = [c for c in cards if adapter and adapter.lower() in c["name"].lower()] or cards
+    tier = processor_tier(cpu)
+    cpu_text = ""
+    if cpu and cpu.get("name"):
+        cpu_text = f"{cpu['name']} ({cpu.get('threads') or '?'} threads)"
     if not chosen or not max(c["memory_gb"] or 0 for c in chosen):
-        return {"id": "low", "why": "The graphics card could not be read, so this is the careful choice.", "warn": ""}
+        return {"id": "low", "why": "The graphics card could not be read, so this is the careful choice.", "warn": "",
+                "ray_tracing": False, "frames": ""}
     card = max(chosen, key=lambda c: c["memory_gb"] or 0)
     memory = card["memory_gb"]
-    pc = f"{card['name']}, {memory:.0f} GB" + (f", and {ram_gb:.0f} GB of RAM" if ram_gb else "")
     ram = ram_gb or 0
-    # A card or a PC reports a little under its nominal size. High is never suggested: it needs the most memory.
+    parts = [p for p in (cpu_text, f"{card['name']}, {memory:.0f} GB", f"{ram_gb:.0f} GB of RAM" if ram_gb else "") if p]
+    pc = ", ".join(parts)
+    # A card or a PC reports a little under its nominal size. High is never suggested: it costs a fifth of the frames.
     pick = "medium" if memory >= 9.5 and ram >= 22 else "low"
+    notes = []
+    if tier == "slow":
+        # On such a processor the game's own work holds the frame: the lighter profile is the one that helps.
+        pick = "low"
+        notes.append("Your processor sets the pace here: lower picture settings add little"
+                     + (", frame generation helps most." if card_kind(chosen) in ("rtx", "rtx-old") else "."))
     warn = ""
     if memory < 9.5 or (ram_gb and ram_gb < 17):
         warn = ("This PC is under what the game needs to run well: 10 GB or more on the graphics card and more than "
                 "16 GB of RAM. It may start, but expect it to be slow.")
-    return {"id": pick, "why": pc, "warn": warn}
+    # Ray tracing: an RTX 30 or newer with room for it, and a processor that keeps up (it costs processor time too).
+    rtx_new = bool(re.search(r"RTX\s*[3-9]0\d\d", card["name"].upper()))
+    rt = rtx_new and memory >= 11.5 and ram >= 22 and tier == "strong"
+    if rt:
+        notes.append("Ray tracing should run well here: turn it on in Settings if you want it.")
+    elif rtx_new:
+        notes.append("Ray tracing is left off: it needs " + ("a faster processor" if tier != "strong" else "12 GB or more on the card and 24 GB of RAM") + " to run well.")
+    kind = card_kind([card])
+    frames = {"rtx": "Frame generation: built into your card's DLSS.", "rtx-old": "Frame generation: the DLSS mod for RTX 20 and 30 cards.",
+              "other": "Frame generation needs an RTX card: on this one the game shows the frames it draws."}.get(kind, "")
+    why = pc + ("." if pc else "") + ("" if not notes else " " + " ".join(notes))
+    return {"id": pick, "why": why, "warn": warn, "ray_tracing": rt, "frames": frames}
 
 
 def memory_gb() -> float | None:

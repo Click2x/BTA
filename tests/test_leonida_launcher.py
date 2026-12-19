@@ -184,6 +184,26 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(launcher.suggest_preset(two, 64.0)["id"], "medium")
         self.assertEqual(launcher.suggest_preset(two, 64.0, adapter="uhd")["id"], "low")
 
+    def test_suggested_by_processor(self):
+        rtx = [{"name": "NVIDIA GeForce RTX 3090", "memory_gb": 24.0}]
+        ras = launcher.suggest_preset([{"name": "NVIDIA GeForce RTX 3070", "memory_gb": 7.99}], 31.9,
+                                      cpu={"name": "AMD Ryzen 7 1700X Eight-Core Processor", "threads": 16})
+        self.assertEqual((ras["id"], ras["ray_tracing"]), ("low", False))
+        self.assertIn("processor sets the pace", ras["why"])
+        self.assertIn("1700X", ras["why"])
+        strong = launcher.suggest_preset(rtx, 63.7, cpu={"name": "AMD Ryzen 9 5950X 16-Core Processor", "threads": 32})
+        self.assertEqual((strong["id"], strong["ray_tracing"]), ("medium", True))
+        self.assertIn("DLSS mod", strong["frames"])
+        old_intel = launcher.suggest_preset(rtx, 63.7, cpu={"name": "Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz", "threads": 12})
+        self.assertEqual((old_intel["id"], old_intel["ray_tracing"]), ("low", False))
+        new_intel = launcher.suggest_preset(rtx, 63.7, cpu={"name": "Intel(R) Core(TM) i7-12700K", "threads": 20})
+        self.assertEqual((new_intel["id"], new_intel["ray_tracing"]), ("medium", True))
+        few = launcher.suggest_preset(rtx, 63.7, cpu={"name": "Some CPU", "threads": 8})
+        self.assertEqual(few["id"], "low")
+        self.assertEqual(launcher.suggest_preset(rtx, 63.7)["ray_tracing"], False)    # no processor read: no ray tracing
+        self.assertEqual(launcher.processor_tier(None), "")
+        self.assertIsInstance(launcher.processor()["threads"], int)
+
     def test_whose_files(self):
         kind = lambda name: launcher.card_kind([{"name": name, "memory_gb": 8}])
         self.assertEqual([kind(n) for n in ("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce RTX 5070",
