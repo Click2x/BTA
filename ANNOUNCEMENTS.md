@@ -7,6 +7,19 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 19 Dec 2026: where we are, and the plan for low-end PCs
+
+- ✅ **Ray tracing frames about 2 ms faster** (live now): we cut about 3.5 ms of our own processor work per frame
+- 📍 Boat drive with ray tracing: about **28-31 fps rendered** (RTX 3090, 720p upscaled), about **47-53 fps on screen** with frame generation
+- 🔧 Known issue: on long drives with ray tracing on, a few objects can drop out of reflections and shadows for a moment. Found tonight, fix in progress
+- 🧠 **Low-end plan (RAS WATCH):** first, measure where the game's own processor time goes, system by system (world detail, people and traffic, animation, streaming). The detail settings we tried so far barely moved the number, so no more guessing
+- 🔧 Then turn down what costs the most for the least you'd notice. Anything that changes the look (fewer people or cars, shorter view distance) will be an option you choose
+- 🔧 Move work to the graphics card where it fits: on most PCs the card sits idle for a big part of each frame
+- 🎯 Hitching comes first for low-end players. A hitch log from a real low-end PC shows us what the long frames are made of
+- ℹ️ This week's processor savings should help slower processors more than they help ours
+
+---
+
 ## 18 Dec 2026 (evening): ray tracing frames about 2 ms faster
 
 - ✅ With ray tracing on, **each frame is about 2 ms faster** (boat drive, RTX 3090, 720p upscaled): we cut about 3.5 ms of our own processor work per frame
