@@ -3826,6 +3826,18 @@ unsafe impl Send for ReadBack {}
 
 static READ_BACKS: Mutex<Vec<ReadBack>> = Mutex::new(Vec::new());
 
+/// How far back [`sweep`]'s eviction horizon may sit (a read back never comes: idle counted from here).
+const HORIZON_MOST: u64 = 600;
+
+fn evict_horizon() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_RT_EVICT_HORIZON") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_RT_EVICT_HORIZON").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The read backs due ([`GRAVE_FRAMES`] and a second after their list was recorded): the misses
 /// counted by why, the missed addresses said ([`missed`]), and every row an instance named stays in
 /// use; the top level then holds exactly the bottom levels it named (kept in use while it is bound,
@@ -4158,6 +4170,16 @@ fn sweep() {
     // newer build at the same address replaced goes once the newer one's build is submitted (lists
     // recorded since read the newer one; its memory then waits [`GRAVE_FRAMES`] for the ones in
     // flight, and a top level that names it holds it until that top level is built anew).
+    // Idle is counted to the oldest read back still to come (LEONIDA_RT_EVICT_HORIZON, on unless =0): a
+    // bottom level a GPU top level named is marked used only when its read back comes, a second or more
+    // later, so one named since then looked idle, went under memory pressure and stayed masked (19 Dec
+    // 2026: ~1.4M masked instances on a long drive). At most [`HORIZON_MOST`] frames back.
+    let horizon = if evict_horizon() {
+        let oldest = READ_BACKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| b.top_frame.min(b.frame)).min();
+        oldest.map_or(frame, |o| o.max(frame.saturating_sub(HORIZON_MOST)).min(frame))
+    } else {
+        frame
+    };
     let evicted = {
         let mut m = map_write();
         let Some(m) = m.as_mut() else { return };
@@ -4211,7 +4233,7 @@ fn sweep() {
             let mut idle: Vec<(u64, u64, u64)> = m
                 .iter()
                 .map(|(&k, e)| (e.now.used.load(Ordering::Relaxed), k, e.now.storage.len))
-                .filter(|e| frame.saturating_sub(e.0) >= keep_for)
+                .filter(|e| horizon.saturating_sub(e.0) >= keep_for)
                 .collect();
             idle.sort_unstable();
             let mut over = placed.saturating_sub(relieved_bytes());
