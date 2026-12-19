@@ -7,6 +7,14 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 18 Dec 2026 (evening): ray tracing frames about 2 ms faster
+
+- ✅ With ray tracing on, **each frame is about 2 ms faster** (boat drive, RTX 3090, 720p upscaled): we cut about 3.5 ms of our own processor work per frame
+- 🧠 Measured over three test runs, frame time checked on and off every 20 seconds; the picture is unchanged
+- ℹ️ Slower processors should gain more, since this is processor work. More ray tracing processor cuts are next
+
+---
+
 ## 18 Dec 2026: ray tracing about 50% faster, with frame generation
 
 - ✅ **Ray tracing** (`-RayTracing`) now runs through a new path of our own: the interview cutscene went from **about 16 to about 25 fps** rendered (RTX 3090, 720p upscaled)

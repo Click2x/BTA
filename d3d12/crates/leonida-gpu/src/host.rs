@@ -7991,6 +7991,8 @@ impl Host {
         // list the submission names again has the one prelude for all its
         // runs, recorded anew at each, and what a run found stays in it.
         let mut uploaded: Vec<(usize, Vec<crate::texture::Upload>)> = Vec::new();
+        let threaded_preludes = crate::toggled!("LEONIDA_PRELUDE_THREADS");
+        let mut plans = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             #[cfg(feature = "diagnostics")]
@@ -8011,12 +8013,24 @@ impl Host {
                 None => {}
             }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if threaded_preludes {
+                if let Some(plan) = list.prelude_plan(&uploads) {
+                    plans.push((lists.len(), key, plan));
+                    lists.push(None);
+                    #[cfg(feature = "diagnostics")]
+                    STEPS_SPLIT[9].fetch_add(1, Ordering::Relaxed);
+                }
+            } else if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
                 #[cfg(feature = "diagnostics")]
                 STEPS_SPLIT[9].fetch_add(1, Ordering::Relaxed);
             }
             lists.push(list.list.cast().ok());
+            #[cfg(feature = "diagnostics")]
+            steps_lap(&mut lap, 5);
+        }
+        if !plans.is_empty() {
+            record_preludes(plans, &mut lists);
             #[cfg(feature = "diagnostics")]
             steps_lap(&mut lap, 5);
         }
@@ -9221,6 +9235,21 @@ impl HostList {
     /// reads that this submission found changed
     /// ([`HostList::prelude_uploads`]).
     fn prelude(&self, uploads: &[crate::texture::Upload]) -> Option<ID3D12CommandList> {
+        self.prelude_plan(uploads).and_then(PreludePlan::record)
+    }
+
+    /// [`HostList::prelude`] worked out, not recorded: the states move as the prelude says, in submission
+    /// order; the recording ([`PreludePlan::record`]) may follow on another thread.
+    fn prelude_plan(&self, uploads: &[crate::texture::Upload]) -> Option<PreludePlan<'_>> {
+        #[cfg(feature = "diagnostics")]
+        let mut lap = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut part = |i: usize| {
+            let now = std::time::Instant::now();
+            PRELUDE_SPLIT[i].fetch_add((now - std::mem::replace(&mut lap, now)).as_nanos() as u64, Ordering::Relaxed);
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let part = |_: usize| {};
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -9314,8 +9343,16 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+            part(0);
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            PRELUDE_SPLIT[6].fetch_add(barriers.len() as u64 + to_copy.len() as u64, Ordering::Relaxed);
+            PRELUDE_SPLIT[7].fetch_add(uploads.len() as u64, Ordering::Relaxed);
+            PRELUDE_SPLIT[8].fetch_add(syncs.len() as u64, Ordering::Relaxed);
+        }
+        part(0);
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude))
@@ -9323,41 +9360,7 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let (allocator, made) = &mut *allocator;
-        // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again.)
-        let fresh = allocator_refresh(allocator, made, 1);
-        let allocator = &*allocator;
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live; a fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                // (The list holds their staging buffers and host copies
-                // until it is reset.)
-                for upload in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        Some(PreludePlan { allocator, list, aliasing, to_copy, syncs, uploads: uploads.to_vec(), barriers })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -10863,6 +10866,144 @@ static LIGHT_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 #[cfg(feature = "diagnostics")]
 static STEPS_SPLIT: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
+/// A prelude worked out ([`HostList::prelude_plan`]), to be recorded into its list.
+struct PreludePlan<'a> {
+    allocator: &'a Mutex<(ID3D12CommandAllocator, u64)>,
+    list: &'a ID3D12GraphicsCommandList,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    uploads: Vec<crate::texture::Upload>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; a plan's list and allocator are recorded by one thread at a time
+// (plans of one list are recorded in order by one thread, `record_preludes`), and the barriers' resource
+// pointers are borrowed from textures the plan holds or the submission keeps alive until it is sent.
+unsafe impl Send for PreludePlan<'_> {}
+
+impl PreludePlan<'_> {
+    fn record(self) -> Option<ID3D12CommandList> {
+        #[cfg(feature = "diagnostics")]
+        let mut lap = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut part = |i: usize| {
+            let now = std::time::Instant::now();
+            PRELUDE_SPLIT[i].fetch_add((now - std::mem::replace(&mut lap, now)).as_nanos() as u64, Ordering::Relaxed);
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let part = |_: usize| {};
+        let PreludePlan { allocator, list, aliasing, to_copy, syncs, uploads, barriers } = self;
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
+        // before the prelude records again.)
+        let fresh = allocator_refresh(allocator, made, 1);
+        let allocator = &*allocator;
+        // SAFETY: the prelude is not executing (every submission is waited
+        // for); the textures are live; a fresh allocator is new and empty.
+        let recorded = unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                part(1);
+                list.Reset(allocator, None)?;
+                part(2);
+                if !aliasing.is_empty() {
+                    list.ResourceBarrier(&aliasing);
+                }
+                if !to_copy.is_empty() {
+                    list.ResourceBarrier(&to_copy);
+                }
+                for (depth, twin, colour) in &syncs {
+                    record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                part(3);
+                // (The list holds their staging buffers and host copies
+                // until it is reset.)
+                for upload in &uploads {
+                    upload.record(list);
+                }
+                part(4);
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+                let closed = list.Close();
+                part(5);
+                closed
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        list.cast().ok()
+    }
+}
+
+/// BTA (18 Dec 2026): `LEONIDA_PRELUDE_THREADS=1` (an `LEONIDA_AB` switch too): the submission's preludes
+/// recorded by a few threads at once instead of one after another on the submitting thread (their driver
+/// calls, list and allocator resets, barriers and closes, were ~2.9 ms of its frame at the RT balcony). Plans
+/// of the same list stay in order on one thread. On unless `=0` (since 18 Dec 2026).
+fn record_preludes(plans: Vec<(usize, usize, PreludePlan<'_>)>, lists: &mut [Option<ID3D12CommandList>]) {
+    let mut groups: Vec<Vec<(usize, PreludePlan<'_>)>> = Vec::new();
+    let mut by_list: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (at, key, plan) in plans {
+        let g = *by_list.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push((at, plan));
+    }
+    // (`LEONIDA_PRELUDE_THREAD_COUNT`, 0 unless set: the kept helpers; n = n threads made; 1 = all on one
+    // helper, the submitting thread waiting.)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let count = *COUNT.get_or_init(|| std::env::var("LEONIDA_PRELUDE_THREAD_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let threads = (if count == 0 { 4 } else { count }).min(groups.len()).max(1);
+    let mut shares: Vec<Vec<Vec<(usize, PreludePlan<'_>)>>> = (0..threads).map(|_| Vec::new()).collect();
+    for (i, g) in groups.into_iter().enumerate() {
+        shares[i % threads].push(g);
+    }
+    struct Done(Vec<(usize, Option<ID3D12CommandList>)>);
+    // SAFETY: closed command lists, handed back to the submitting thread.
+    unsafe impl Send for Done {}
+    let done: Mutex<Vec<Done>> = Mutex::new(Vec::new());
+    if count == 0 {
+        // (`LEONIDA_PRELUDE_THREAD_COUNT=0`: the kept helper threads of `crate::shadow::wide`, no thread made.)
+        let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = shares
+            .into_iter()
+            .map(|share| {
+                let done = &done;
+                Box::new(move || {
+                    let out = Done(share.into_iter().flatten().map(|(at, plan)| (at, plan.record())).collect());
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+                }) as Box<dyn FnOnce() + Send + '_>
+            })
+            .collect();
+        crate::shadow::wide_scoped(jobs);
+    } else {
+        let run = |share: Vec<Vec<(usize, PreludePlan<'_>)>>| -> Vec<(usize, Option<ID3D12CommandList>)> {
+            share.into_iter().flatten().map(|(at, plan)| (at, plan.record())).collect()
+        };
+        let mut shares = shares.into_iter();
+        let mine = if count == 1 { Vec::new() } else { shares.next().unwrap_or_default() };
+        let made: Vec<Done> = std::thread::scope(|scope| {
+            let others: Vec<_> = shares.map(|share| scope.spawn(move || Done(run(share)))).collect();
+            let mut all = vec![Done(run(mine))];
+            all.extend(others.into_iter().map(|h| h.join().unwrap_or_else(|_| fail(format_args!("a prelude thread panicked")))));
+            all
+        });
+        done.lock().unwrap_or_else(|e| e.into_inner()).extend(made);
+    }
+    let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    for (at, list) in done.into_iter().flat_map(|d| d.0) {
+        lists[at] = list;
+    }
+}
+
+/// BTA (18 Dec 2026): [`HostList::prelude`] by part, ns since the last line: the states and barriers worked out,
+/// the allocator taken and reset, the list reset, the first barriers and twin copies, the uploads recorded,
+/// the last barriers and the close; then counts: transitions, uploads, twin copies.
+#[cfg(feature = "diagnostics")]
+static PRELUDE_SPLIT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
 /// A lap of [`STEPS_SPLIT`]: what came since `since` was part `i`.
 #[cfg(feature = "diagnostics")]
 fn steps_lap(since: &mut std::time::Instant, i: usize) {
@@ -10962,6 +11103,21 @@ fn split_line(frames: f64) {
             t[7] / 1e6,
             (ms[2] - timed).max(0.0),
             ms[2],
+        );
+        let p: Vec<f64> = PRELUDE_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "of the preludes, per frame: {:.2} ms states and barriers worked out, {:.2} the allocator reset, {:.2} the list reset, \
+             {:.2} first barriers and twin copies, {:.2} uploads recorded, {:.2} last barriers and close; {:.0} transitions, {:.0} uploads, \
+             {:.1} twin copies",
+            p[0] / 1e6,
+            p[1] / 1e6,
+            p[2] / 1e6,
+            p[3] / 1e6,
+            p[4] / 1e6,
+            p[5] / 1e6,
+            p[6],
+            p[7],
+            p[8],
         );
     }
     {

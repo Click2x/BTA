@@ -1641,8 +1641,13 @@ impl Entry {
 
 static MAP: RwLock<Option<HashMap<u64, Entry>>> = RwLock::new(None);
 
+/// Bumped under the map's write lock at each taking of it ([`TableBase`]).
+static MAP_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn map_write() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<u64, Entry>>> {
-    MAP.write().unwrap_or_else(|e| e.into_inner())
+    let m = MAP.write().unwrap_or_else(|e| e.into_inner());
+    MAP_GEN.fetch_add(1, Ordering::AcqRel);
+    m
 }
 
 fn map_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<u64, Entry>>> {
@@ -1730,6 +1735,9 @@ fn gone(dest: u64) {
 /// Cleared past a million.
 static LEFT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
+/// Bumped under [`LEFT`]'s lock at each change of it ([`TableBase`]).
+static LEFT_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn left_map(keys: impl IntoIterator<Item = u64>) {
     let frame = crate::frame::current();
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1738,6 +1746,7 @@ fn left_map(keys: impl IntoIterator<Item = u64>) {
         left.clear();
     }
     left.extend(keys.into_iter().map(|k| (k, frame)));
+    LEFT_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The frame `key` left the map, if it did and is not back.
@@ -1760,8 +1769,10 @@ fn left_since(since: u64, most: usize) -> Vec<u64> {
 }
 
 fn back_in_map(key: u64) {
-    if let Some(left) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        left.remove(&key);
+    if let Some(left) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && left.remove(&key).is_some()
+    {
+        LEFT_GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -3541,6 +3552,21 @@ fn gpu_top(list: &HostList, step: usize, job: &Job, top: &Arc<Built>, on: (usize
     })
 }
 
+/// BTA (18 Dec 2026): a table's rows and copy words made in our memory and written to the upload
+/// memory in two runs, each copy word read under its lock without taking the copy (off: 16 and 4
+/// bytes at a time, an `Arc` taken and let go a row). The same bytes. The writes were 2.1 ms of the
+/// submitting thread a frame at 4 tables (`LEONIDA_RT_CPU_TIMES`, boat drive).
+/// On unless `LEONIDA_RT_FILL_STAGED=0` (also an `LEONIDA_AB` switch; default on since 18 Dec 2026, with
+/// [`table_base`] and the threaded preludes: frame -2.1 ms on the RT boat drive).
+fn fill_staged() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_RT_FILL_STAGED") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_RT_FILL_STAGED").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A GPU top level's table as made at its list's submission ([`fill_table`]).
 #[derive(Default)]
 struct Fill {
@@ -3560,19 +3586,95 @@ fn fill_table(data: usize, capacity: usize, on: (usize, u64), top: &Arc<Built>, 
     if fill.done.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut table: Vec<(u64, u64, Option<Arc<Built>>)> = Vec::new();
+    let mut t = cpu::start();
+    let all = t;
+    let frame = crate::frame::current();
+    let based = table_base();
+    let mut table: Vec<Row> = Vec::new();
+    let mut open: Vec<u64> = Vec::new();
+    let mut gens = (0, 0);
+    let mut reused = false;
     {
         let map = map_read();
+        // (Read under the map's lock: no write is under way.)
+        gens = (MAP_GEN.load(Ordering::Acquire), LEFT_GEN.load(Ordering::Acquire));
         if let Some(m) = map.as_ref() {
-            for (&key, e) in m {
-                match e.readable_before(on, top.seq) {
-                    Some(b) if !b.top => table.push((key, b.storage.gpu, Some(b.clone()))),
-                    _ => table.push((key, UNUSABLE | if e.now.top { 2 } else { 1 }, Some(e.now.clone()))),
+            let base = based.then(|| TABLE_BASE.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(b) = base.as_ref().and_then(|g| g.as_ref()).filter(|b| b.gens == gens && b.frame == frame && b.on == on && b.capacity == capacity) {
+                // Nothing that makes a table changed since the last: only its rows whose structures may
+                // since have become readable are made again, for this top level's place.
+                table = b.rows.clone();
+                for &(i, key) in &b.open {
+                    if let Some(e) = m.get(&key) {
+                        table[i] = table_row(key, e, on, top.seq);
+                    }
+                }
+                reused = true;
+            } else {
+                drop(base);
+                for (&key, e) in m {
+                    table.push(table_row(key, e, on, top.seq));
+                    if based && (!e.now.storage.built.load(Ordering::Acquire) || e.before.as_ref().is_some_and(|b| !b.storage.built.load(Ordering::Acquire))) {
+                        open.push(key);
+                    }
                 }
             }
         }
     }
-    if table.len() > capacity {
+    if reused {
+        cpu::lap(cpu::F_REUSE, &mut t);
+    } else {
+        cpu::lap(cpu::F_WALK, &mut t);
+        table = sorted_table(table, capacity, frame, based.then_some(&open), gens, on);
+        cpu::lap(cpu::F_SORT, &mut t);
+    }
+    write_table(data, capacity, top, fill, table, &mut t);
+    let mut all = all;
+    cpu::lap(cpu::FILL, &mut all);
+}
+
+/// A row of a GPU top level's table: the address, the structure's GPU address or why none
+/// ([`UNUSABLE`] and 1 bottom, 2 top, 3 left), its structure (`None`: an address that left the map).
+type Row = (u64, u64, Option<Arc<Built>>);
+
+/// [`fill_table`]'s row for the map's `key`, for a top level of place `seq` on `on`.
+fn table_row(key: u64, e: &Entry, on: (usize, u64), seq: u64) -> Row {
+    match e.readable_before(on, seq) {
+        Some(b) if !b.top => (key, b.storage.gpu, Some(b.clone())),
+        _ => (key, UNUSABLE | if e.now.top { 2 } else { 1 }, Some(e.now.clone())),
+    }
+}
+
+/// The last table [`fill_table`] made in full (LEONIDA_RT_TABLE_BASE): the next on the same list in
+/// the same frame takes it while neither the map nor the left set changed ([`MAP_GEN`],
+/// [`LEFT_GEN`]), making again only `open`'s rows (index, address): those whose structure, or the one
+/// before it, was not yet built (a build is the only change of a row's readability then: the flag
+/// never goes back). Not kept for a table past its room.
+struct TableBase {
+    gens: (u64, u64),
+    frame: u64,
+    on: (usize, u64),
+    capacity: usize,
+    rows: Vec<Row>,
+    open: Vec<(usize, u64)>,
+}
+
+static TABLE_BASE: Mutex<Option<TableBase>> = Mutex::new(None);
+
+fn table_base() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_RT_TABLE_BASE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_RT_TABLE_BASE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`fill_table`]'s walk made into the table: at most `capacity` rows, the left ones added, sorted;
+/// kept as the [`TableBase`] when `open` is given and it fit.
+fn sorted_table(mut table: Vec<Row>, capacity: usize, frame: u64, open: Option<&Vec<u64>>, gens: (u64, u64), on: (usize, u64)) -> Vec<Row> {
+    let full = table.len() > capacity;
+    if full {
         // (The rows past the room: their instances are masked as unknown.)
         count(C::TableFull);
         table.sort_unstable_by_key(|r| std::cmp::Reverse(r.2.as_ref().map_or(0, |b| b.used.load(Ordering::Relaxed))));
@@ -3581,7 +3683,6 @@ fn fill_table(data: usize, capacity: usize, on: (usize, u64), top: &Arc<Built>, 
     table.sort_unstable_by_key(|r| r.0);
     // Left rows only for addresses not in the map (a live row is never shadowed by one).
     let room = capacity.saturating_sub(table.len()).min(LEFT_ROWS_MOST);
-    let frame = crate::frame::current();
     let left: Vec<u64> = left_since(frame.saturating_sub(LEFT_ROWS_FRAMES), room)
         .into_iter()
         .filter(|k| table.binary_search_by_key(k, |r| r.0).is_err())
@@ -3590,29 +3691,63 @@ fn fill_table(data: usize, capacity: usize, on: (usize, u64), top: &Arc<Built>, 
     table.extend(left.into_iter().map(|k| (k, UNUSABLE | 3, None)));
     table.sort_unstable_by_key(|r| (r.0, r.2.is_none()));
     table.dedup_by_key(|r| r.0);
-    let data = data as *mut u8;
-    for (n, r) in table.iter().enumerate() {
-        let row = [r.0, r.1];
-        // SAFETY: 16 bytes a row past the header, within the `16 + 16 * capacity` bytes of the
-        // list's upload memory, held until it is reset; the card reads it only after this.
-        unsafe { std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add(16 + 16 * n), 16) };
+    match open {
+        Some(open) if !full => {
+            let open = open.iter().filter_map(|&k| table.binary_search_by_key(&k, |r| r.0).ok().map(|i| (i, k))).collect();
+            *TABLE_BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TableBase { gens, frame, on, capacity, rows: table.clone(), open });
+        }
+        Some(_) => *TABLE_BASE.lock().unwrap_or_else(|e| e.into_inner()) = None,
+        None => {}
     }
-    // Each row's copy word, past the rows' room.
-    for (n, r) in table.iter().enumerate() {
-        let word = match &r.2 {
-            Some(b) if r.1 & UNUSABLE != UNUSABLE => b.copy().map_or(0, |c| c.word()),
-            _ => 0,
-        };
-        // SAFETY: a dword a row past the `16 * capacity` bytes of rows, within the `20 * capacity`
-        // after the header.
-        unsafe { std::ptr::copy_nonoverlapping((&raw const word).cast::<u8>(), data.add(16 + 16 * capacity + 4 * n), 4) };
+    table
+}
+
+/// [`fill_table`]'s rows written to the list's upload memory at `data`, and held.
+fn write_table(data: usize, capacity: usize, top: &Arc<Built>, fill: &Fill, table: Vec<Row>, t: &mut Option<std::time::Instant>) {
+    let data = data as *mut u8;
+    if fill_staged() {
+        // The same bytes, made in our memory and written to the upload memory in two runs (each
+        // row's copy word read under its lock, its copy not taken).
+        let rows: Vec<[u64; 2]> = table.iter().map(|r| [r.0, r.1]).collect();
+        let words: Vec<u32> = table
+            .iter()
+            .map(|r| match &r.2 {
+                Some(b) if r.1 & UNUSABLE != UNUSABLE => b.copy.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.word()),
+                _ => 0,
+            })
+            .collect();
+        // SAFETY: as below: `16 * rows` bytes from 16, and `4 * rows` from `16 + 16 * capacity`, both
+        // within the `16 + 20 * capacity` bytes of the list's upload memory (rows <= capacity).
+        unsafe {
+            std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), data.add(16), 16 * rows.len());
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data.add(16 + 16 * capacity), 4 * words.len());
+        }
+    } else {
+        for (n, r) in table.iter().enumerate() {
+            let row = [r.0, r.1];
+            // SAFETY: 16 bytes a row past the header, within the `16 + 16 * capacity` bytes of the
+            // list's upload memory, held until it is reset; the card reads it only after this.
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), data.add(16 + 16 * n), 16) };
+        }
+        // Each row's copy word, past the rows' room.
+        for (n, r) in table.iter().enumerate() {
+            let word = match &r.2 {
+                Some(b) if r.1 & UNUSABLE != UNUSABLE => b.copy().map_or(0, |c| c.word()),
+                _ => 0,
+            };
+            // SAFETY: a dword a row past the `16 * capacity` bytes of rows, within the `20 * capacity`
+            // after the header.
+            unsafe { std::ptr::copy_nonoverlapping((&raw const word).cast::<u8>(), data.add(16 + 16 * capacity + 4 * n), 4) };
+        }
     }
     let head = [table.len() as u32, 0, 0, 0];
     // SAFETY: the header, as above.
     unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), data, 16) };
+    cpu::lap(cpu::F_WRITE, t);
     let usable: Vec<Arc<Built>> = table.iter().filter(|r| r.1 & UNUSABLE != UNUSABLE).filter_map(|r| r.2.clone()).collect();
     *top.holds.lock().unwrap_or_else(|e| e.into_inner()) = usable;
     *fill.rows.lock().unwrap_or_else(|e| e.into_inner()) = table.into_iter().map(|r| r.2).collect();
+    cpu::lap(cpu::F_KEEP, t);
 }
 
 /// Records [`INSTANCES`] for `tops` (a clear of the feedback, then the translation), makes the
@@ -3706,6 +3841,7 @@ fn read_backs(frame: u64) {
         *backs = wait;
         due
     };
+    let mut t = cpu::start();
     for b in due {
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: b.len as usize };
@@ -3717,6 +3853,7 @@ fn read_backs(frame: u64) {
         let words: Vec<u32> = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (b.len / 4) as usize) }.to_vec();
         // SAFETY: as mapped above; nothing written.
         unsafe { b.back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        cpu::lap(cpu::R_MAP, &mut t);
         add(C::GpuMissUnknown, u64::from(words[0]));
         add(C::GpuMissNotReadable, u64::from(words[1]));
         add(C::GpuMissTop, u64::from(words[2]));
@@ -3731,6 +3868,7 @@ fn read_backs(frame: u64) {
                 missed(&b, address, slot[3], slot[4], slot[5], slot[6]);
             }
         }
+        cpu::lap(cpu::R_MISSED, &mut t);
         let mut named = Vec::new();
         let rows = std::mem::take(&mut *b.fill.rows.lock().unwrap_or_else(|e| e.into_inner()));
         let traced = pool_on() && is_traced(b.title);
@@ -3749,6 +3887,8 @@ fn read_backs(frame: u64) {
             *top.holds.lock().unwrap_or_else(|e| e.into_inner()) = named;
             top.gpu_instances.store(false, Ordering::Relaxed);
         }
+        drop(rows);
+        cpu::lap(cpu::R_ROWS, &mut t);
         count(C::GpuReadBacks);
     }
 }
@@ -4003,8 +4143,11 @@ fn sweep() {
         return;
     }
     let frame = crate::frame::current();
+    let mut t = cpu::start();
     read_backs(frame);
+    cpu::lap(cpu::S_BACKS, &mut t);
     compared_backs(frame);
+    cpu::lap(cpu::S_COMPARED, &mut t);
     let keep_for = keep_frames();
     // Idle structures go only when memory is short: one no top level named lately may be named
     // again (the title builds ahead of use and keeps what it built; its frees are not seen), and
@@ -4089,6 +4232,7 @@ fn sweep() {
         out
     };
     drop(evicted);
+    cpu::lap(cpu::S_MAP, &mut t);
     // Marks a recording left behind (never submitted, or cut short).
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (asked, _)| frame.saturating_sub(*asked) < STALE_FRAMES);
     // Memory let go long enough ago.
@@ -5082,12 +5226,31 @@ mod cpu {
     pub(super) const T_SCRATCH: usize = 13;
     pub(super) const T_OUT: usize = 14;
     pub(super) const T_BACK: usize = 15;
-    const NAMES: [&str; 16] = [
+    pub(super) const S_BACKS: usize = 16;
+    pub(super) const S_COMPARED: usize = 17;
+    pub(super) const S_MAP: usize = 18;
+    pub(super) const R_MAP: usize = 19;
+    pub(super) const R_MISSED: usize = 20;
+    pub(super) const R_ROWS: usize = 21;
+    pub(super) const FILL: usize = 22;
+    pub(super) const F_WALK: usize = 23;
+    pub(super) const F_SORT: usize = 24;
+    pub(super) const F_WRITE: usize = 25;
+    pub(super) const F_KEEP: usize = 26;
+    pub(super) const F_REUSE: usize = 27;
+    const NAMES: [&str; 28] = [
         "sweep", "report", "plan (inputs)", "refit", "decode passes", "sizes+memory", "map", "top levels", "corners",
         "builds", "tlas lookups", "(top: peek", "map size", "table room", "out buffer", "read back)",
+        "(sweep: read-backs", "compared read-backs", "map walk + evictions dropped)",
+        "(read-backs: map+copy", "misses", "rows)",
+        "table fills at submission", "(fill: map walk", "sorts + left rows", "writes", "held lists",
+        "base reused)",
     ];
-    static NS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-    static CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    static NS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+    static CALLS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+    /// The longest single lap of each part since the last line (18 Dec: the sweep runs once a
+    /// second, so its per-frame average hides one long stall).
+    static MAX: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
     static FROM: AtomicU64 = AtomicU64::new(u64::MAX);
     fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -5099,7 +5262,9 @@ mod cpu {
     pub(super) fn lap(part: usize, t: &mut Option<Instant>) {
         if let Some(at) = t {
             let now = Instant::now();
-            NS[part].fetch_add((now - *at).as_nanos() as u64, Ordering::Relaxed);
+            let ns = (now - *at).as_nanos() as u64;
+            NS[part].fetch_add(ns, Ordering::Relaxed);
+            MAX[part].fetch_max(ns, Ordering::Relaxed);
             CALLS[part].fetch_add(1, Ordering::Relaxed);
             *at = now;
         }
@@ -5123,8 +5288,11 @@ mod cpu {
             .map(|k| {
                 let ms = NS[k].swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
                 let n = CALLS[k].swap(0, Ordering::Relaxed) as f64 / f;
-                total += ms;
-                format!("{} {ms:.2} ms ({n:.1}/f)", NAMES[k])
+                let most = MAX[k].swap(0, Ordering::Relaxed) as f64 / 1e6;
+                if k < S_BACKS || k == FILL {
+                    total += ms;
+                }
+                format!("{} {ms:.2} ms ({n:.1}/f, longest {most:.1})", NAMES[k])
             })
             .collect();
         tracing::info!(target: "leonida_gpu::rt", "host ray tracing CPU per frame over {f:.0} frames (LEONIDA_RT_CPU_TIMES): {total:.2} ms: {}", parts.join(", "));

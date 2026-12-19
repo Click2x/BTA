@@ -2427,6 +2427,14 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// BTA (18 Dec 2026): [`wide`] for jobs that borrow from the caller: it returns only when every job is done,
+/// so what they borrow outlives them. The jobs must not panic (as for [`wide`]).
+pub(crate) fn wide_scoped<'a>(jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+    // SAFETY: `wide` waits for every job before it returns, so no job runs after `'a` ends.
+    let jobs: Vec<Job> = jobs.into_iter().map(|j| unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'a>, Job>(j) }).collect();
+    wide(jobs);
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
