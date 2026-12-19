@@ -8034,7 +8034,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 }
 
 /// Whether a table found again that is gone through again leaves out the entries the list has up to date
-/// (`LEONIDA_TABLE_RECHECK_SKIP=1`; off by default; `LEONIDA_AB=<s>,LEONIDA_TABLE_RECHECK_SKIP` by turns).
+/// (on unless `LEONIDA_TABLE_RECHECK_SKIP=0`, since 19 Dec 2026: list threads -9 % processor time, off/on/on/off; `LEONIDA_AB=<s>,LEONIDA_TABLE_RECHECK_SKIP` by turns).
 ///
 /// BTA (14 Dec 2026). A table found again by a reader that has not read it at this epoch of the list had
 /// every entry looked up and brought up to date again ([`readable`]): 8,300 tables a frame at the shop,
@@ -8045,7 +8045,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// stage writes, the entries a shader picks by index, a view of an aliased texture with
 /// [`list_alias_exact`], a view the recording has not made, and one whose staging was put off.
 fn table_recheck_skip() -> bool {
-    crate::asked!("LEONIDA_TABLE_RECHECK_SKIP")
+    crate::toggled!("LEONIDA_TABLE_RECHECK_SKIP")
 }
 
 /// Since the last line, with [`table_recheck_skip`]: entries left as the list had them, entries brought

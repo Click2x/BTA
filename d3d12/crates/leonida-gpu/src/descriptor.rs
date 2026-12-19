@@ -1251,11 +1251,12 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// Every slot a draw reads through a table in place, and every view of placed memory, took the [`VIEWS`] read lock:
 /// two changes of one count that all the list threads change, `view_at` 2.2 % of their samples on its own (profile
 /// `listdrs`, 2026-11-29). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later): the cache of table entries checked by
-/// generation and the shapes per thread (242d0c6). Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B.
+/// generation and the shapes per thread (242d0c6). On unless `LEONIDA_VIEW_CACHE=0` (19 Dec 2026, with the two other
+/// translation cuts: list threads -9 % processor time); by turns under A/B.
 fn view_cache() -> bool {
     #[cfg(windows)]
     {
-        crate::asked!("LEONIDA_VIEW_CACHE")
+        crate::toggled!("LEONIDA_VIEW_CACHE")
     }
     #[cfg(not(windows))]
     {

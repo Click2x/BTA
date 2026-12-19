@@ -8256,7 +8256,7 @@ struct ListView {
 
 /// Whether a view a recording has made already is copied into a table's slot with one look in the
 /// recording's views and without asking its list again to keep what it shows
-/// (`LEONIDA_LISTED_LEAN=1`; off by default; `LEONIDA_AB=<s>,LEONIDA_LISTED_LEAN` by turns).
+/// (on unless `LEONIDA_LISTED_LEAN=0`, since 19 Dec 2026; `LEONIDA_AB=<s>,LEONIDA_LISTED_LEAN` by turns).
 ///
 /// BTA (15 Dec 2026). 64,000 slots a frame at the shop take this path ([`HostHeap::make_listed`]), each
 /// with two looks in the recording's views and, to keep what the view shows, three looks in the thread's
@@ -8264,7 +8264,7 @@ struct ListView {
 /// asking again of [`HostHeap::kept_by_list`] for the same list at the same reset, which found the
 /// resource seen and did nothing (a list keeps what it keeps until its next reset).
 fn listed_lean() -> bool {
-    crate::asked!("LEONIDA_LISTED_LEAN")
+    crate::toggled!("LEONIDA_LISTED_LEAN")
 }
 
 /// With [`listed_lean`]: the list that binds on this thread and its resets, if lists keep what their
