@@ -194,6 +194,13 @@ pub fn pages() -> Vec<Page> {
     pages[SPAWN] = Page {
         title: "Spawn vehicle",
         items: vec![
+            Item::new(
+                "spawn.model",
+                "Vehicle",
+                "Left and Right pick a vehicle (your vehicles.txt).",
+                Kind::Choice(crate::vehicles::shown()),
+            ),
+            action("spawn.go", "Spawn it", "The picked vehicle beside the player."),
             action(
                 "spawn.sports",
                 "Sports car",

@@ -41,7 +41,8 @@ pub struct Pads {
 }
 
 impl Pads {
-    pub fn buttons(&mut self) -> u16 {
+    /// XInput's buttons, with the triggers pulled past half as [`crate::input::PAD_LT`] and `PAD_RT`.
+    pub fn buttons(&mut self) -> u32 {
         let mut all = 0;
         for slot in 0..4 {
             if self.empty_until[slot].is_some_and(|t| Instant::now() < t) {
@@ -53,7 +54,13 @@ impl Pads {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_RECHECK);
                 continue;
             }
-            all |= state.Gamepad.wButtons;
+            all |= u32::from(state.Gamepad.wButtons);
+            if state.Gamepad.bLeftTrigger > 128 {
+                all |= crate::input::PAD_LT;
+            }
+            if state.Gamepad.bRightTrigger > 128 {
+                all |= crate::input::PAD_RT;
+            }
         }
         all
     }

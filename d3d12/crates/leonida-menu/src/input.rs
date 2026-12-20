@@ -45,7 +45,18 @@ pub const PAD_UP: u16 = 0x0001;
 pub const PAD_DOWN: u16 = 0x0002;
 pub const PAD_LEFT: u16 = 0x0004;
 pub const PAD_RIGHT: u16 = 0x0008;
+pub const PAD_START: u16 = 0x0010;
+pub const PAD_BACK: u16 = 0x0020;
+pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
+/// BTA: the triggers as buttons (pulled past half), above XInput's 16 bits.
+pub const PAD_LT: u32 = 0x1_0000;
+pub const PAD_RT: u32 = 0x2_0000;
+/// BTA (20 Dec 2026): the shoulders held together; with Start and Back too, they open and close the menu.
+pub const PAD_SHOULDERS: u32 = PAD_LT | PAD_RT | PAD_LB as u32 | PAD_RB as u32;
+pub const PAD_TOGGLE: u32 = PAD_SHOULDERS | PAD_START as u32 | PAD_BACK as u32;
+/// While the shoulders are held, Start and Back are kept from the title: Start alone opens its pause menu.
+pub const PAD_TOGGLE_KEPT: u16 = PAD_START | PAD_BACK;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
 
@@ -97,11 +108,11 @@ impl Held {
         })
     }
 
-    /// The inputs of pad `buttons`: RB with Left opens and closes; the
-    /// d-pad moves, A selects and B goes back.
-    pub fn of_pad(buttons: u16) -> Held {
+    /// The inputs of pad `buttons` (XInput's, with [`PAD_LT`] and [`PAD_RT`]): LT, RT, LB, RB, Start and Back
+    /// together open and close; the d-pad moves, A selects and B goes back.
+    pub fn of_pad(buttons: u32) -> Held {
         let mut held = Held::default();
-        if buttons & PAD_RB != 0 && buttons & PAD_LEFT != 0 {
+        if buttons & PAD_TOGGLE == PAD_TOGGLE {
             return held.with(Input::Toggle);
         }
         for (bit, input) in [
@@ -112,7 +123,7 @@ impl Held {
             (PAD_A, Input::Select),
             (PAD_B, Input::Back),
         ] {
-            if buttons & bit != 0 {
+            if buttons & u32::from(bit) != 0 {
                 held = held.with(input);
             }
         }
@@ -272,9 +283,14 @@ mod tests {
         assert!(h.has(Input::Up) && h.has(Input::Select) && !h.has(Input::Down));
         assert!(Held::of_keys([VK_F4]).has(Input::Toggle));
         assert!(Held::of_keys([VK_NUMPAD0]).has(Input::Back));
-        let p = Held::of_pad(PAD_RB | PAD_LEFT);
+        assert!(Held::of_pad(PAD_TOGGLE).has(Input::Toggle));
+        // Any one of the six missing: no toggle.
+        for bit in [PAD_LT, PAD_RT, PAD_LB.into(), PAD_RB.into(), PAD_START.into(), PAD_BACK.into()] {
+            assert!(!Held::of_pad(PAD_TOGGLE & !bit).has(Input::Toggle), "{bit:#x}");
+        }
+        let p = Held::of_pad(PAD_TOGGLE | u32::from(PAD_LEFT));
         assert!(p.has(Input::Toggle) && !p.has(Input::Left));
-        let p = Held::of_pad(PAD_LEFT | PAD_A);
+        let p = Held::of_pad(u32::from(PAD_LEFT | PAD_A));
         assert!(p.has(Input::Left) && p.has(Input::Select));
     }
 

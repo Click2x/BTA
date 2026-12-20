@@ -150,6 +150,50 @@ pub fn joaat(name: &str) -> u32 {
     h.wrapping_add(h << 15)
 }
 
+/// BTA (20 Dec 2026): the 64-bit id the title looks a model up by: MurmurHash3 x64 128 of the lower-cased name,
+/// seed 0, its first 64 bits (found by Fable; it gives the title's own vehicle cheats' ids).
+pub fn model_id(name: &str) -> u64 {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+    let data = name.to_ascii_lowercase().into_bytes();
+    let (mut h1, mut h2) = (0u64, 0u64);
+    let blocks = data.len() / 16;
+    let word = |b: &[u8]| b.iter().rev().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+    for i in 0..blocks {
+        let k1 = word(&data[16 * i..16 * i + 8]);
+        let k2 = word(&data[16 * i + 8..16 * i + 16]);
+        h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        h2 ^= k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+    }
+    let tail = &data[16 * blocks..];
+    if tail.len() > 8 {
+        h2 ^= word(&tail[8..]).wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    }
+    if !tail.is_empty() {
+        h1 ^= word(&tail[..tail.len().min(8)]).wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    }
+    let len = data.len() as u64;
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1.wrapping_add(h2)
+}
+
+/// BTA: the vehicle picked on the Spawn page (an index of `leonida_menu::vehicles::all()`).
+static PICKED: AtomicU64 = AtomicU64::new(0);
+
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
 /// the hashes of its types' names, loaded from the title's data), in the order of the menu's list.
 pub const WEATHER_NAMES: [&str; 9] = [
@@ -1065,6 +1109,14 @@ fn available(id: &str) -> Option<Result<(), String>> {
     Some(match id {
         "player.heal" => game.ready(CHEAT_SITES, true),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        "spawn.model" => Ok(()),
+        "spawn.go" => game.ready(&[Site::VehicleSpawn, Site::ModelTable, Site::PlayerPed], true).and_then(|()| {
+            if leonida_menu::vehicles::all().is_empty() {
+                Err("No vehicles.txt: put one in %LOCALAPPDATA%\\BananaTheftAuto.".to_owned())
+            } else {
+                Ok(())
+            }
+        }),
         "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
@@ -1098,6 +1150,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Index(shown.unwrap_or(0))
         }
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
+        "spawn.model" => Value::Index(PICKED.load(Ordering::Relaxed) as usize),
         _ => return None,
     })
 }
@@ -1119,6 +1172,15 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 Request::Cheat(number),
                 format!("Asked the title for its vehicle cheat {number}. Which vehicle each of the nine holds is not known yet."),
             )
+        }
+        ("spawn.model", Value::Index(choice)) => {
+            PICKED.store(choice as u64, Ordering::Relaxed);
+            Ok(None)
+        }
+        ("spawn.go", _) => {
+            let picked = PICKED.load(Ordering::Relaxed) as usize;
+            let Some(v) = leonida_menu::vehicles::all().get(picked) else { return Some(Err("No vehicle picked.".into())) };
+            asked(Request::Spawn(model_id(v.model)), format!("Asked for {}.", v.shown))
         }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
@@ -1358,6 +1420,10 @@ mod tests {
     #[test]
     fn the_spawn_items_are_the_nine_vehicle_cheats() {
         assert_eq!(SPAWNS.len() as u32, places::CHEATS - CHEAT_VEHICLES);
+        // The title's own cheats' ids (the 20 Dec 2026 table read).
+        assert_eq!(model_id("Sanchez"), 0x10d3_23d5_55ac_74db);
+        assert_eq!(model_id("comet"), 0xc39f_87f8_ecbd_a3fb);
+        assert_eq!(model_id("jetmax"), 0x71c4_65a1_4056_5342);
         assert!(CHEAT_HEALTH < CHEAT_VEHICLES);
         // The menu's own ids, each once.
         let pages = leonida_menu::tree::pages();

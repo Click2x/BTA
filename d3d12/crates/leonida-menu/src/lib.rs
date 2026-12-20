@@ -1,5 +1,5 @@
 //! Leonida's in-game trainer menu (`LEONIDA_MENU=0` turns it off; F4, or
-//! RB with d-pad Left, opens and closes it; `LEONIDA_MENU_OPEN=1` starts it
+//! LT+RT+LB+RB+Start+Back on a pad, opens and closes it; `LEONIDA_MENU_OPEN=1` starts it
 //! open). It stands beside the renderer's own F1 settings menu and F3
 //! numbers panel (`leonida-gpu`, `host/menu.rs` and `host/panel.rs`).
 //!
@@ -37,6 +37,7 @@ pub mod png;
 #[cfg(windows)]
 mod poll;
 pub mod tree;
+pub mod vehicles;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, is_open, preview, scale_for, set_height, start,

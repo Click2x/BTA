@@ -238,7 +238,13 @@ fn run() {
         let mask = withheld.update(open, |vk| focused && crate::poll::down(vk));
         WITHHELD_KEYS.store(mask, Ordering::Relaxed);
         WITHHELD_PAD.store(
-            if open { crate::input::PAD_MENU } else { 0 },
+            if open {
+                crate::input::PAD_MENU
+            } else if pad & crate::input::PAD_SHOULDERS == crate::input::PAD_SHOULDERS {
+                crate::input::PAD_TOGGLE_KEPT
+            } else {
+                0
+            },
             Ordering::Relaxed,
         );
         if open {
