@@ -502,6 +502,7 @@ function switchArgs(s) {
   if (s.adapter.trim()) a.push("-Adapter", s.adapter.trim());
   if (s.capture) a.push("-Capture");
   if (s.log) a.push("-Log");
+  if (s.addons) a.push("-Addons");
   return a;
 }
 function localCommand(s) {
@@ -521,7 +522,7 @@ function facts(s) {
   const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", black bars") : "16:9";
   const start = s.precompile ? "Shaders prepared first" : "Starts at once";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
-          ["Window", shape], ["Start", start + (s.capture ? ", F9 captures" : "") + (s.log ? ", full log" : "")]];
+          ["Window", shape], ["Start", start + (s.capture ? ", F9 captures" : "") + (s.log ? ", full log" : "") + (s.addons ? ", Ultimate Edition extras" : "")]];
 }
 function notes(s, checks) {
   const n = [];
