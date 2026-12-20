@@ -63,6 +63,7 @@ DEFAULTS: dict = {
     "resolution": "",        # -Resolution <height>, empty = the default path
     "capture": False,        # -Capture
     "log": False,            # -Log
+    "addons": False,         # -Addons: Ultimate Edition extras answered owned
     "series_s": False,       # -SeriesS (the script's default is Series X)
     "dlss_mode": "",         # -Dlss <mode>, empty = the profile's own path
     "frame_gen": 0,          # -FrameGen <n>; 0 = the script's own choice (2x), -1 = -NoFrameGen
@@ -353,6 +354,8 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-Capture")
     if settings["log"]:
         args.append("-Log")
+    if settings["addons"]:
+        args.append("-Addons")
     return args
 
 

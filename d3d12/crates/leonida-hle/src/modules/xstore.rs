@@ -145,15 +145,15 @@ extern "system" fn license_for_package_async(
     }
     license_for(ours, block)
 }
-/// Whether the add-ons the game asks about (durables) are answered as owned: on by default in dev (owner's call,
-/// 19 Dec 2026); `LEONIDA_ADDONS_OWNED=0` answers not owned.
+/// Whether the add-ons the game asks about (durables) are answered as owned: off by default;
+/// `LEONIDA_ADDONS_OWNED=1` (the launcher's "Ultimate Edition extras", play-d3d12.ps1 -Addons) answers owned.
 ///
-/// BTA (19 Dec 2026), for the owner's own dev runs: the dump holds no add-on package and nothing that records a
-/// purchase, so this cannot be gated on ownership and stays a private test switch, never on in live. The game asks
-/// for two durables (9PLVSSH8849X, 9PN4LLBR8RCH; promo/storeask-1219).
+/// BTA (20 Dec 2026): for players who bought the Ultimate Edition. The dump holds no add-on package and nothing that
+/// records a purchase, so the player turns it on themselves. The game asks for two durables (9PLVSSH8849X,
+/// 9PN4LLBR8RCH), at startup only.
 fn addons_owned() -> bool {
     static OWNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OWNED.get_or_init(|| std::env::var_os("LEONIDA_ADDONS_OWNED").is_none_or(|v| v != "0"))
+    *OWNED.get_or_init(|| std::env::var_os("LEONIDA_ADDONS_OWNED").is_some_and(|v| v == "1"))
 }
 
 /// The user owns no durables: their licences are not valid (unless [`addons_owned`]).

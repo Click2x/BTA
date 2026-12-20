@@ -35,6 +35,7 @@
 #                Series X goes by that. Off by default here; on and off measured the same, standing still (2026-12-10).
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -Capture       F9 in the game saves that frame and the pictures it drew
+# -Addons        the game is told the Ultimate Edition extras are owned (LEONIDA_ADDONS_OWNED=1): for players who bought it
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
 #                made before the title starts (minutes the first time, seconds after)
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\BananaTheftAuto\logs
@@ -71,6 +72,7 @@ param(
     [switch]$RayTracing,
     [switch]$RealGpuTime,
     [switch]$Capture,
+    [switch]$Addons,
     [switch]$NoPrecompile,
     [int]$WarmFirst = -1,   # 0 = every known pipeline is made before the game shows (none beside it)
     [switch]$Log,
@@ -122,6 +124,7 @@ if (-not $SeriesS) {
     if (-not $Resolution -and -not $Lowest -and -not $Dlss) { $Lowest = '720' }
 }
 if ($RealGpuTime -and -not $More.ContainsKey('LEONIDA_REAL_GPU_TIME')) { $More.LEONIDA_REAL_GPU_TIME = '1' }
+if ($Addons -and -not $More.ContainsKey('LEONIDA_ADDONS_OWNED')) { $More.LEONIDA_ADDONS_OWNED = '1' }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }

@@ -70,11 +70,11 @@ class CommandTests(unittest.TestCase):
     def test_every_option_maps_to_its_switch(self):
         command = launcher.play_command(
             settings(data_dir="E:/d", dlss=False, ray_tracing=True, real_gpu_time=True, smooth_motion=True, precompile=False,
-                     series_x=True, quality=True, resolution="1440", capture=True, log=True),
+                     series_x=True, quality=True, resolution="1440", capture=True, log=True, addons=True),
             repo="R", windows=True)
         self.assertEqual(command[6:], ["-Game", "D:/Games/GTA", "-Data", "E:/d", "-NoDlss", "-RayTracing", "-RealGpuTime",
                                        "-SmoothMotion", "-NoPrecompile", "-SeriesX", "-Quality",
-                                       "-Resolution", "1440", "-Capture", "-Log"])
+                                       "-Resolution", "1440", "-Capture", "-Log", "-Addons"])
 
     def test_the_newer_switches(self):
         got = launcher.switch_args(settings(series_s=True, series_x=True, dlss_mode="balanced", frame_gen=3,
