@@ -93,10 +93,11 @@ extern "system" fn associated_products_async(
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
-    _kinds: u32,
+    kinds: u32,
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    tracing::info!(kinds, "store call: entitled products (none)");
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
@@ -139,6 +140,9 @@ extern "system" fn license_for_package_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
+    if !ours {
+        tracing::info!(package = text(package).unwrap_or_default(), "store call: licence for another package (not owned)");
+    }
     license_for(ours, block)
 }
 /// Whether the add-ons the game asks about (durables) are answered as owned: on by default in dev (owner's call,
