@@ -542,6 +542,24 @@ fn memory_is_read_and_written_through_the_checked_path() {
 }
 
 #[test]
+fn a_pass_without_a_new_frame_keeps_the_drawing() {
+    // BTA (20 Dec 2026): the thread also wakes every 16 ms without a present; such a pass published an empty list,
+    // which dropped the overlay before the present read it.
+    let (_d, fake, mut rt) = rig(&[(
+        "a",
+        r##"leonida.on("frame", function() leonida.rect(5, 6, 70, 8, {1, 2, 3, 255}) end)"##,
+    )]);
+    pass(&mut rt, 1);
+    let published = fake.overlay.borrow().len();
+    assert_eq!(fake.overlay.borrow().last().unwrap().len(), 1);
+    pass(&mut rt, 1);
+    pass(&mut rt, 1);
+    assert_eq!(fake.overlay.borrow().len(), published, "no publish between frames");
+    pass(&mut rt, 2);
+    assert_eq!(fake.overlay.borrow().last().unwrap().len(), 1);
+}
+
+#[test]
 fn drawing_is_a_list_cleared_every_frame_and_free_when_nothing_is_drawn() {
     let (_d, fake, mut rt) = rig(&[(
         "a",

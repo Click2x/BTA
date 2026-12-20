@@ -205,7 +205,7 @@ impl Runtime {
                 report.push(entry);
             }
         }
-        self.after_pass();
+        self.after_pass(true);
         report
     }
 
@@ -309,9 +309,15 @@ impl Runtime {
     /// they drew and added is handed to the host. `frame` counts presents.
     pub fn pass(&mut self, frame: u64, now: Instant) {
         self.platform.refresh_input();
+        // BTA (20 Dec 2026): the drawing is per frame, not per pass. The thread also wakes every 16 ms with no new
+        // present; clearing then published an empty list between presents, which dropped the overlay before the
+        // next present read it, so nothing a mod drew was ever seen in the running title.
+        let new_frame = frame != self.last_frame;
         {
             let mut s = self.shared.borrow_mut();
-            s.draw.clear();
+            if new_frame {
+                s.draw.clear();
+            }
             s.frame = frame;
         }
         let key_handlers = self.handlers(Event::Key);
@@ -359,7 +365,7 @@ impl Runtime {
                 self.call(idx, &f, dt);
             }
         }
-        self.after_pass();
+        self.after_pass(new_frame);
     }
 
     fn menu_event(&mut self, uid: u64, item: usize, value: MenuValue) {
@@ -388,10 +394,10 @@ impl Runtime {
     }
 
     /// Hands the host what a pass produced.
-    fn after_pass(&mut self) {
+    fn after_pass(&mut self, new_frame: bool) {
         let (draw, pages, held) = {
             let mut s = self.shared.borrow_mut();
-            let draw = if s.draw.is_empty() && !self.drew {
+            let draw = if !new_frame || (s.draw.is_empty() && !self.drew) {
                 None
             } else {
                 Some(std::mem::take(&mut s.draw))
@@ -449,7 +455,7 @@ impl Runtime {
             s.held_dirty = true;
         }
         self.drew = true;
-        self.after_pass();
+        self.after_pass(true);
     }
 
     /// The time `leonida.time()` counts from.
