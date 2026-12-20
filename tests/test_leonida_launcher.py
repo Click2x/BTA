@@ -126,6 +126,13 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.play_command(settings(game_dir="  "), windows=True)
 
+    def test_crash_note(self):
+        lines = launcher.crash_note(3221225477)
+        self.assertIn("0xC0000005", lines[0])
+        self.assertIn("not allowed", lines[0])
+        self.assertTrue(any("Discord" in line for line in lines))
+        self.assertIn("0x00000001).", launcher.crash_note(1)[0])
+
     def test_update_tool(self):
         command = launcher.tool_command("update", repo="R", windows=False)
         self.assertEqual(command[-2:], [os.path.join("R", "bta_update.py"), "--keep-local"])

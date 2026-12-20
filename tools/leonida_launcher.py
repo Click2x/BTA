@@ -522,6 +522,26 @@ def logs_dir() -> str:
     return os.path.join(local_data_dir(), "BananaTheftAuto", "logs")
 
 
+# 20 Dec 2026: what a player is told when the game stops by itself (the launcher's log, and the Play page's state).
+CRASH_CODES = {0xC0000005: "a memory access the game was not allowed", 0xC0000094: "a division by zero in the game",
+               0xC0000409: "the game stopped itself (a check failed)", 0xC00000FD: "the game ran out of stack",
+               0xC0000017: "the PC ran out of memory", 0x887A0005: "the graphics card was removed or its driver reset",
+               0x887A0006: "the graphics card stopped answering"}
+
+
+def crash_note(code: int) -> list[str]:
+    """Lines for the launcher's log when the game ended with `code` (not 0, not a Stop): what it means where it is
+    known, and what to send."""
+    unsigned = code & 0xFFFFFFFF
+    known = CRASH_CODES.get(unsigned)
+    lines = [f"The game stopped by itself (code 0x{unsigned:08X}" + (f": {known})." if known else ").")]
+    if unsigned == 0xC0000017:
+        lines.append("Close other programs, and let Windows manage the page file size (System > About > Advanced system settings).")
+    lines.append(f"Its log is the newest file in {logs_dir()} (Tools > Logs opens the folder).")
+    lines.append("To get help, post that file in the BTA Discord with your graphics card, processor and RAM.")
+    return lines
+
+
 def captures_dir() -> str:
     return os.path.join(local_data_dir(), "Leonida", "captures")
 

@@ -514,10 +514,14 @@ class Launcher:
         code = process.wait()
         stopped = self.stopped is process
         self.say("Stopped." if stopped else f"Exited with code {code}.")
+        if kind == "play" and code != 0 and not stopped:
+            for line in core.crash_note(code):
+                self.say(line)
         with self.lock:
             self.kind = ""
             self.progress = ""
-        self.set_state("Ready" if code == 0 or stopped else f"Exited with code {code}")
+        self.set_state("Ready" if code == 0 or stopped else
+                       "The game stopped by itself: the log says what to send" if kind == "play" else f"Exited with code {code}")
         self._send("state", None)
 
     def play(self, start: object = "continue", checkpoint: object = "") -> str:
