@@ -7,6 +7,14 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 20 Dec 2026 (evening): what we are working on
+
+- 🎛️ **The in-game menu (F4)** now wears BTA's colours and is being filled out
+- 🚗 **Spawning vehicles by name** from that menu, with a picture of each one
+- 🚀 **Launcher:** an Update button, plain help when the game stops by itself, and a cleaner banner
+
+---
+
 ## 20 Dec 2026: the full build is done
 
 - 🏁 **This is the final full-resource build.** On a high-end PC the game now runs about as fast as our layer can make it, so from here the work moves to lower-end PCs
