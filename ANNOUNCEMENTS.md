@@ -7,6 +7,16 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 19 Dec 2026 (evening): faster on weaker processors
+
+- ✅ **About 11% more fps on a weaker processor** (live now): with the game held to 6 processor threads, a boat drive went from about 17.8 to 19.8 fps, and the slowest frames got shorter (100 ms down to 83 ms)
+- 📍 On a fast PC nothing is lost: without ray tracing it's the same or about 1 fps better, with ray tracing it's even
+- ℹ️ What changed: some of the game's own threads ask for top priority and keep the processor busy while they wait. We now run them at normal priority, so the rest of the game and our translation get their turn
+- ℹ️ Faces in cutscenes checked, with and without ray tracing: they look the same
+- 🧠 Next: more of the low-end plan. On a weak processor the frame mostly waits on the game's own threads, so that's where we're looking
+
+---
+
 ## 19 Dec 2026 (morning): less processor work per frame
 
 - ✅ **Our translation work is about 9% lighter** (live now): the threads that turn the game's drawing commands into PC ones use about 15 ms less processor time per frame

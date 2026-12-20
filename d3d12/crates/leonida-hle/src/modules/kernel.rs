@@ -426,7 +426,10 @@ fn title_priority(asked: i32) -> i32 {
 }
 
 /// BTA (2026-12-07): the title's "above normal" and "highest" job threads held at the cap
-/// (`LEONIDA_TITLE_PRIORITY_MAX=<n>`, unset: as asked); time critical (audio) kept. They spin while
+/// (`LEONIDA_TITLE_PRIORITY_MAX=<n>`; since 19 Dec 2026 held at normal, 0, unless set: `=none` leaves them
+/// as asked); time critical (audio) kept. 19 Dec, game held to 6 logical processors (a weaker processor's
+/// stand-in), boat, off/on/on/off: driving 17.9/17.6 -> 19.7/19.8 fps, p99 100 -> 83 ms; on the free
+/// i7-12700K 32.1/31.7 -> 32.4/33.6 (no loss). They spin while
 /// they wait, and at "highest" their `Sleep(0)` never gives a processor to our list translators at
 /// normal. The idea is upstream Darner's and JustNowaa/JustCity's (GPL-3.0-or-later, as this):
 /// 44.7 -> 40.8 ms on an RTX 5070 with a Ryzen 5 7500X3D; 28.1-28.7 -> 29.4-29.7 fps on an i5-13500H.
@@ -434,7 +437,10 @@ fn capped(priority: i32) -> i32 {
     const HIGHEST: i32 = 2;
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| {
-        let max = std::env::var("LEONIDA_TITLE_PRIORITY_MAX").ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let max = match std::env::var("LEONIDA_TITLE_PRIORITY_MAX") {
+            Ok(v) => v.trim().parse::<i32>().ok(),
+            Err(_) => Some(0),
+        };
         if let Some(max) = max {
             tracing::info!(max, "the title's threads above this priority are held at it, time critical kept (LEONIDA_TITLE_PRIORITY_MAX)");
         }
