@@ -174,3 +174,39 @@ def update(root, keep_local=False):
         note = (" Your changes were put back." if code == 0 else
                 " Your changes clash with the update; they are kept safe in 'git stash list' (BTA updater).")
     return True, "Updated." + note
+
+
+def main(argv=None):
+    """`python -I bta_update.py`: the launcher's Update button (Tools). Checks GitHub, lists what is new, and moves this
+    folder forward the safe way (fast-forward only; your own changes and commits are never thrown away)."""
+    import sys
+    root = os.path.dirname(os.path.abspath(__file__))
+    print("Checking GitHub for a newer BTA...", flush=True)
+    s = scan(root)
+    if s["kind"] == "no-git":
+        print("Git is not installed, so this folder cannot update itself. Get the latest ZIP from " + REPO_PAGE + ".")
+        return 1
+    if s["kind"] == "no-checkout":
+        print("This folder is not a git clone. Get the latest ZIP from " + REPO_PAGE + ", or clone it once:")
+        print("  git clone --recursive " + REPO_URL)
+        return 1
+    if s["error"]:
+        print("Could not reach GitHub: " + s["error"])
+        return 1
+    if not s["behind"]:
+        print("Already up to date (" + build_id(root) + ").")
+        return 0
+    print("%d new change(s) on GitHub:" % s["behind"])
+    for short, date, subject in s["new_commits"][:20]:
+        print("  %s  %s" % (date, subject))
+    if len(s["new_commits"]) > 20:
+        print("  ...and %d more" % (len(s["new_commits"]) - 20))
+    ok, msg = update(root, keep_local="--keep-local" in (argv if argv is not None else sys.argv[1:]))
+    print(msg)
+    if ok:
+        print("Now " + build_id(root) + ". Close the launcher and open it again; Play rebuilds what changed.")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

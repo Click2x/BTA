@@ -978,6 +978,7 @@ function renderCaptures() {
 }
 let confirming = "";   // the tool waiting for a second click
 const TOOLS = [
+  { id: "update", name: "Update BTA", text: "Gets the newest BTA from GitHub, the safe way: your own changes are never thrown away. Close and reopen the launcher afterwards.", button: "Update" },
   { id: "dry_run", name: "Check this start", text: "Prints the settings Play would run with, and stops. Nothing is built or started.", button: "Check" },
   { id: "get_dlss", name: "NVIDIA's DLSS files", text: "The sharp picture on Series S, and frame generation on RTX cards. About 70 MB from NVIDIA's GitHub, once.", button: "Fetch", confirm: "This downloads about 70 MB from NVIDIA's GitHub." },
   { id: "get_dlssg", name: "Frame generation for RTX 20 and 30", built: true, text: "RTX 40 and 50 have it built in. These cards need sdli1995's dlssg_for_sm86 (a mod, MIT), checked against the release this was tested with. After the first build.", button: "Fetch", confirm: "This downloads about 60 MB from the mod author's GitHub." },

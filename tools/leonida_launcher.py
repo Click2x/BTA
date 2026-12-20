@@ -416,7 +416,9 @@ def start_command(settings: dict, start: str = "continue", checkpoint: str = "",
 
 
 def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
-    """The command of a Tools button: one of FETCH, or `build`. All are Windows scripts."""
+    """The command of a Tools button: one of FETCH, `update` or `build`. All but `update` are Windows scripts."""
+    if name == "update":   # 20 Dec 2026: bta_update.py, fast-forward only
+        return [sys.executable, "-I", "-X", "utf8", "-u", os.path.join(repo, "bta_update.py"), "--keep-local"]   # mod toggles edit mod.json
     if not windows:
         raise ValueError("This tool is a Windows script; on Linux see docs/linux.md.")
     runtime = os.path.join(repo, "d3d12")

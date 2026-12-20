@@ -126,6 +126,10 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.play_command(settings(game_dir="  "), windows=True)
 
+    def test_update_tool(self):
+        command = launcher.tool_command("update", repo="R", windows=False)
+        self.assertEqual(command[-2:], [os.path.join("R", "bta_update.py"), "--keep-local"])
+
     def test_tools(self):
         for name, script in launcher.FETCH.items():
             command = launcher.tool_command(name, repo=str(ROOT), windows=True)
