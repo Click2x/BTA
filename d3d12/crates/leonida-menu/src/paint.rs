@@ -1,8 +1,8 @@
-//! The menu as pixels, painted on the CPU when it changes. The look is the
-//! classic single-player trainer's: a blue banner with the title in a
-//! script face, a black bar with the page's caption and `n / N`, the rows
-//! (dark with light text; the selected one light with dark text), a bar
-//! with the scroll arrows and a box with the selected item's help.
+//! The menu as pixels, painted on the CPU when it changes. BTA's look (20 Dec 2026, as the launcher and the
+//! spec sheet): a sunset banner (pink, orange, yellow) with "BTA" in a heavy face, a deep purple bar with the
+//! page's caption and `n / N`, purple rows with cream text (the selected one a pink-to-orange bar with dark
+//! purple text), a bar with the scroll arrows and a box with the selected item's help under a pink line.
+//! The layout is the classic single-player trainer's.
 //!
 //! Two layers are painted side by side: every row as unselected, and every
 //! row as selected. The overlay shows the second inside the highlight band
@@ -32,19 +32,33 @@ const HELP_LINES: usize = 3;
 /// Straight RGBA.
 pub(crate) type Colour = [u8; 4];
 
-const BANNER_TOP: Colour = [44, 112, 222, 255];
-const BANNER_BOTTOM: Colour = [10, 38, 118, 255];
-const BAR: Colour = [0, 0, 0, 240];
-const CAPTION: Colour = [112, 192, 255, 255];
-const WHITE: Colour = [255, 255, 255, 255];
-const ROW_DARK: Colour = [14, 17, 24, 205];
-const ROW_LIGHT: Colour = [238, 238, 238, 255];
-const TEXT_DARK: Colour = [12, 12, 14, 255];
-const DIM_ON_DARK: Colour = [128, 132, 140, 255];
-const DIM_ON_LIGHT: Colour = [120, 120, 124, 255];
-const TOGGLE_ON: Colour = [84, 200, 120, 255];
-const HELP_BOX: Colour = [0, 0, 0, 205];
-const WARN: Colour = [255, 192, 84, 255];
+// BTA's palette (launcher/index.html, the spec sheet).
+const SUNSET: [Colour; 3] = [[255, 79, 163, 255], [255, 154, 82, 255], [255, 225, 77, 255]];
+const PINK: Colour = SUNSET[0];
+const BAR: Colour = [27, 6, 56, 245];
+const CAPTION: Colour = [255, 225, 77, 255];
+const WHITE: Colour = [255, 246, 214, 255];
+const SOFT: Colour = [217, 198, 240, 255];
+const ROW_DARK: Colour = [42, 11, 74, 215];
+const TEXT_DARK: Colour = [27, 6, 56, 255];
+const DIM_ON_DARK: Colour = [140, 118, 170, 255];
+const DIM_ON_LIGHT: Colour = [96, 40, 90, 255];
+const TOGGLE_ON: Colour = [94, 200, 255, 255];
+const HELP_BOX: Colour = [27, 6, 56, 220];
+const WARN: Colour = [255, 225, 77, 255];
+const UNLIT: Colour = [107, 90, 133, 255];
+
+/// A point of the sunset at `u` (0 left, 1 right).
+fn sunset(u: f32) -> Colour {
+    let u = u.clamp(0.0, 1.0) * 2.0;
+    let (a, b, t) = if u < 1.0 { (SUNSET[0], SUNSET[1], u) } else { (SUNSET[1], SUNSET[2], u - 1.0) };
+    let mut c = [0u8; 4];
+    for i in 0..3 {
+        c[i] = (f32::from(a[i]) * (1.0 - t) + f32::from(b[i]) * t).round() as u8;
+    }
+    c[3] = 255;
+    c
+}
 
 /// The faces at one scale.
 pub struct Fonts {
@@ -167,25 +181,30 @@ impl Canvas {
 
     /// The banner: a vertical gradient, lit from the upper left, with a
     /// faint diagonal grain.
+    /// The sunset across, a little darker towards the bottom.
     fn banner(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let (w, h) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
         for y in y0..y1 {
             let t = (y - y0) as f32 / h;
             for x in x0..x1 {
-                let u = (x - x0) as f32 / w;
-                let glow = (1.0 - ((u * 0.8).powi(2) + (t * 1.3).powi(2)).sqrt()).max(0.0) * 0.35;
-                let grain = if (x - x0 + y - y0).rem_euclid(6) < 3 {
-                    0.02
-                } else {
-                    0.0
-                };
-                let mut c = [0u8; 4];
-                for i in 0..3 {
-                    let base =
-                        f32::from(BANNER_TOP[i]) * (1.0 - t) + f32::from(BANNER_BOTTOM[i]) * t;
-                    c[i] = (base * (1.0 + glow + grain) + 255.0 * glow * 0.15).min(255.0) as u8;
+                // A slight slant, as the launcher's sky.
+                let u = ((x - x0) as f32 / w) * 0.85 + t * 0.15;
+                let mut c = sunset(u);
+                for v in c.iter_mut().take(3) {
+                    *v = (f32::from(*v) * (1.0 - 0.18 * t)) as u8;
                 }
-                c[3] = 255;
+                self.blend(x, y, c, 255);
+            }
+        }
+    }
+
+    /// The sunset across one band (the selected row).
+    fn sunset_band(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let w = (x1 - x0).max(1) as f32;
+        for x in x0..x1 {
+            // Pink to orange only: the yellow end would wash out the text.
+            let c = sunset((x - x0) as f32 / w * 0.55);
+            for y in y0..y1 {
                 self.blend(x, y, c, 255);
             }
         }
@@ -301,7 +320,7 @@ pub fn paint(view: &View, fonts: &Fonts) -> Layers {
         c.banner(0, 0, width, header);
         // A darker line under the banner.
         c.fill(0, header - px(2.0).max(1), width, header, [0, 0, 0, 90]);
-        let title = "Leonida";
+        let title = "BTA";
         let tw = fonts.script.measure(title);
         let ty = baseline(&fonts.script, 0, header) + px(2.0);
         let shadow = px(2.0).max(1);
@@ -310,25 +329,29 @@ pub fn paint(view: &View, fonts: &Fonts) -> Layers {
             (width - tw) / 2 + shadow,
             ty + shadow,
             title,
-            [0, 0, 20, 140],
+            [255, 246, 214, 150],
         );
-        c.text(&fonts.script, (width - tw) / 2, ty, title, WHITE);
+        c.text(&fonts.script, (width - tw) / 2, ty, title, TEXT_DARK);
 
         c.fill(0, header, width, rows_top, BAR);
         let by = baseline(&fonts.bold, header, subtitle);
         c.text(&fonts.bold, pad, by, &view.caption, CAPTION);
         let cw = fonts.bold.measure(&view.counter);
-        c.text(&fonts.bold, width - pad - cw, by, &view.counter, WHITE);
+        c.text(&fonts.bold, width - pad - cw, by, &view.counter, SOFT);
 
         for (i, r) in view.rows.iter().enumerate() {
             let top = rows_top + i as i32 * row;
-            let (bg, fg, dim) = if selected {
-                (ROW_LIGHT, TEXT_DARK, DIM_ON_LIGHT)
+            let (fg, dim) = if selected {
+                (TEXT_DARK, DIM_ON_LIGHT)
             } else {
-                (ROW_DARK, WHITE, DIM_ON_DARK)
+                (WHITE, DIM_ON_DARK)
             };
             let fg = if r.enabled { fg } else { dim };
-            c.fill(0, top, width, top + row, bg);
+            if selected {
+                c.sunset_band(0, top, width, top + row);
+            } else {
+                c.fill(0, top, width, top + row, ROW_DARK);
+            }
             let y = baseline(&fonts.body, top, row);
             c.text(&fonts.body, pad, y, &r.label, fg);
             let right = width - pad;
@@ -372,13 +395,13 @@ pub fn paint(view: &View, fonts: &Fonts) -> Layers {
         let size = px(12.0) as f32;
         let mid = (width / 2) as f32;
         let ay = rows_bottom as f32 + arrows as f32 / 2.0;
-        let lit = |more: bool| if more { WHITE } else { [150, 150, 150, 255] };
+        let lit = |more: bool| if more { WHITE } else { UNLIT };
         c.arrow(mid, ay - size * 0.36, size, true, lit(view.more_above));
         c.arrow(mid, ay + size * 0.36, size, false, lit(view.more_below));
 
         if help_height > 0 {
             let top = rows_bottom + arrows + gap;
-            c.fill(0, top, width, top + line, BANNER_TOP);
+            c.fill(0, top, width, top + line, PINK);
             c.fill(0, top + line, width, top + help_height, HELP_BOX);
             let colour = if view.footer_warns { WARN } else { WHITE };
             for (i, text) in help_lines.iter().enumerate() {
@@ -475,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_dark_unselected_and_light_selected() {
+    fn rows_are_dark_unselected_and_sunset_selected() {
         let l = paint(&view(), &Fonts::new(&Dots, 1.0));
         // Near the right edge of the first row, where there is no text.
         let (x, y) = (200, l.rows_top + 4);
@@ -485,10 +508,12 @@ mod tests {
         assert!(light[0] > 200 && light[3] == 255, "{light:?}");
         // The banner and the bar are the same in both layers.
         assert_eq!(at(&l, 0, 5, 5), at(&l, 1, 5, 5));
-        assert_eq!(at(&l, 0, 5, l.rows_top - 3), [0, 0, 0, 240]);
-        // The banner is blue.
+        let bar = at(&l, 0, 5, l.rows_top - 3);
+        assert_eq!(bar[3], BAR[3]);
+        assert!(bar[2] > bar[0], "{bar:?}");   // deep purple
+        // The banner is the sunset: warm, not blue.
         let b = at(&l, 0, 400, 100);
-        assert!(b[2] > b[0] + 40, "{b:?}");
+        assert!(b[0] > b[2] + 40, "{b:?}");
     }
 
     #[test]

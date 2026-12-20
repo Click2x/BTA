@@ -27,7 +27,7 @@ fn wide(s: &str) -> Vec<u16> {
 impl FontSource for Gdi {
     fn atlas(&self, face: Face, px: u32) -> Atlas {
         let (name, weight) = match face {
-            Face::Script => ("Segoe Script", FW_BOLD),
+            Face::Script => ("Impact", FW_NORMAL),   // BTA (20 Dec 2026): the launcher's Anton is not on every PC
             Face::Body => ("Segoe UI", FW_NORMAL),
             Face::Bold => ("Segoe UI Semibold", FW_SEMIBOLD),
         };
