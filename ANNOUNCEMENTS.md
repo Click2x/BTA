@@ -7,6 +7,19 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 20 Dec 2026: the full build is done
+
+- 🏁 **This is the final full-resource build.** On a high-end PC the game now runs about as fast as our layer can make it, so from here the work moves to lower-end PCs
+- ✅ **Town street at noon, 720p lowest (RTX 3090, i7-12700K):** 29 fps rendered / 58 shown with 2x frame gen, up from 23 / 46 on 16 Dec. With ray tracing: 23 rendered on the street, 29-30 on the boat
+- 💾 **Smaller graphics cards are fine:** on a big card the game spreads out to 14-20 GB because the room is there, but on smaller cards it scales itself down. Simulated with the Low preset on a boat drive: an 8 GB card ran at 32.5 fps and a 6 GB card at 30.0, against 36.0 on the full 24 GB card
+- 💾 **16 GB of RAM works:** simulated 16 GB ran at 29.6 fps against 33.3 at 24 GB, with no long freezes, as long as Windows manages the page file and it sits on an SSD
+- 🖥️ **What you need, without ray tracing:** at least an 8 GB card (RTX 3060 Ti / 3070 class), 6 modern cores, 16 GB RAM with the page file set to system-managed, an NVMe SSD. Recommended: a 12 GB+ card (RTX 4070 Super / 3090 / 4080 / 4090), 8+ modern cores, 32 GB RAM
+- 🖥️ **With ray tracing:** an RTX 30 or newer with 12 GB or more, 8 modern cores, 32 GB RAM; recommended an RTX 4070 Super / 3090 / 4080 / 4090
+- ℹ️ Your processor matters more than your card. An older 8-thread chip (Ryzen 1000/2000, Intel 8th gen and before) holds the game in the low teens whatever the card. AMD and Intel graphics cards are still untested, so tell us what you get
+- 🧠 Next: lower-end PCs. Hitching, weaker processors, a Low preset, then an in-game overlay
+
+---
+
 ## 19 Dec 2026 (evening): faster on weaker processors
 
 - ✅ **About 11% more fps on a weaker processor** (live now): with the game held to 6 processor threads, a boat drive went from about 17.8 to 19.8 fps, and the slowest frames got shorter (100 ms down to 83 ms)
