@@ -197,6 +197,7 @@ class Launcher:
         self.may_fetch = False      # the key art, when Settings asks for it (main: not with --no-art or --no-run)
         self.cards = core.graphics_cards()
         self.ram_gb = core.memory_gb()
+        self.commit_gb = core.commit_limit_gb()
         self.cpu = core.processor()
 
     # ---- what the page shows
@@ -398,7 +399,7 @@ class Launcher:
     def pc(self, settings: dict) -> dict:
         return {"cards": self.cards, "ram_gb": self.ram_gb, "kind": core.card_kind(self.cards),
                 "cpu": self.cpu,
-                "suggest": core.suggest_preset(self.cards, self.ram_gb, settings["adapter"], self.cpu)}
+                "suggest": core.suggest_preset(self.cards, self.ram_gb, settings["adapter"], self.cpu, self.commit_gb)}
 
     def state(self, with_log: bool = True) -> dict:
         settings = self.settings()

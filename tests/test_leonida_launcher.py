@@ -198,6 +198,13 @@ class PresetTests(unittest.TestCase):
         self.assertEqual((old_intel["id"], old_intel["ray_tracing"]), ("low", False))
         new_intel = launcher.suggest_preset(rtx, 63.7, cpu={"name": "Intel(R) Core(TM) i7-12700K", "threads": 20})
         self.assertEqual((new_intel["id"], new_intel["ray_tracing"]), ("medium", True))
+
+    def test_page_file_note(self):
+        rtx = [{"name": "NVIDIA GeForce RTX 3070", "memory_gb": 7.99}]
+        short = launcher.suggest_preset(rtx, 31.9, commit_gb=36.0)
+        self.assertIn("page file", short["why"])
+        self.assertNotIn("page file", launcher.suggest_preset(rtx, 31.9, commit_gb=70.0)["why"])
+        self.assertNotIn("page file", launcher.suggest_preset(rtx, 31.9)["why"])
         few = launcher.suggest_preset(rtx, 63.7, cpu={"name": "Some CPU", "threads": 8})
         self.assertEqual(few["id"], "low")
         self.assertEqual(launcher.suggest_preset(rtx, 63.7)["ray_tracing"], False)    # no processor read: no ray tracing

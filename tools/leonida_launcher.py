@@ -133,11 +133,12 @@ def processor_tier(cpu: dict | None) -> str:
     return "strong" if threads >= 12 else "mid"
 
 
-def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "", cpu: dict | None = None) -> dict:
+def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "", cpu: dict | None = None,
+                   commit_gb: float | None = None) -> dict:
     """{id, why, warn, ray_tracing, frames} for this PC: cards as graphics_cards() gives them, cpu as processor() does. A
     rule of thumb after README.md's table of what to expect (the game wants about 14 GB of card memory, and more further
     in) and two PCs measured (an RTX 3090 with a 16-thread processor; a Ryzen 7 1700X with an RTX 3070), not a
-    measurement of this one."""
+    measurement of this one. commit_gb is what Windows can hand out in all, RAM and page file (commit_limit_gb)."""
     chosen = [c for c in cards if adapter and adapter.lower() in c["name"].lower()] or cards
     tier = processor_tier(cpu)
     cpu_text = ""
@@ -163,6 +164,12 @@ def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "", c
     if memory < 9.5 or (ram_gb and ram_gb < 17):
         warn = ("This PC is under what the game needs to run well: 10 GB or more on the graphics card and more than "
                 "16 GB of RAM. It may start, but expect it to be slow.")
+    # Hitches on a tester's PC (17 Dec 2026, 32 GB of RAM) came with 4-6 GB left to hand out: the game holds about
+    # 26 GB, so RAM and page file together under ~40 GB leave it short. A page file Windows grows fixes that.
+    if commit_gb and commit_gb < COMMIT_WANTED_GB:
+        notes.append(f"Windows can hand out {commit_gb:.0f} GB in all (RAM and page file), under the {COMMIT_WANTED_GB:.0f} GB the game "
+                     "is happy with: expect hitches. Let Windows manage the page file size (System, About, Advanced system "
+                     "settings, Performance, Virtual memory), and close browsers and other big apps while playing.")
     # Ray tracing: an RTX 30 or newer with room for it, and a processor that keeps up (it costs processor time too).
     rtx_new = bool(re.search(r"RTX\s*[3-9]0\d\d", card["name"].upper()))
     rt = rtx_new and memory >= 11.5 and ram >= 22 and tier == "strong"
@@ -175,6 +182,23 @@ def suggest_preset(cards: list[dict], ram_gb: float | None, adapter: str = "", c
               "other": "Frame generation needs an RTX card: on this one the game shows the frames it draws."}.get(kind, "")
     why = pc + ("." if pc else "") + ("" if not notes else " " + " ".join(notes))
     return {"id": pick, "why": why, "warn": warn, "ray_tracing": rt, "frames": frames}
+
+
+COMMIT_WANTED_GB = 40.0
+
+
+def commit_limit_gb() -> float | None:
+    """What Windows can hand out in all, RAM and page file, in GB (the commit limit); None where it is not read."""
+    if not WINDOWS:
+        return None
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(f"f{i}", ctypes.c_ulonglong) for i in range(7)]
+    status = Status()
+    status.length = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status.f2 / 2**30
 
 
 def memory_gb() -> float | None:
