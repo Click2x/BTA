@@ -141,18 +141,31 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Whether the add-ons the game asks about (durables) are answered as owned: `LEONIDA_ADDONS_OWNED=1`, off by
+/// default.
+///
+/// BTA (19 Dec 2026), for the owner's own dev runs: the dump holds no add-on package and nothing that records a
+/// purchase, so this cannot be gated on ownership and stays a private test switch, never on in live. The game asks
+/// for two durables (9PLVSSH8849X, 9PN4LLBR8RCH; promo/storeask-1219).
+fn addons_owned() -> bool {
+    static OWNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWNED.get_or_init(|| std::env::var_os("LEONIDA_ADDONS_OWNED").is_some_and(|v| v == "1"))
+}
+
+/// The user owns no durables: their licences are not valid (unless [`addons_owned`]).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let owned = addons_owned();
+    if owned {
+        tracing::info!(store_id = text(store_id).unwrap_or_default(), "durable answered owned (LEONIDA_ADDONS_OWNED)");
+    } else {
+        tracing::debug!(store_id = text(store_id).unwrap_or_default(), "durable not owned");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
