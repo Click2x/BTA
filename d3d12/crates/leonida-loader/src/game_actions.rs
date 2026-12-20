@@ -69,10 +69,19 @@ pub enum Site {
     /// that is the player is taken out of a vehicle, and with what the title's own "the vehicle this ped is in"
     /// gives when the player's ped is set (`docs/gameinput.md`).
     PlayerVehicle,
+    /// BTA: spawns a vehicle beside the player: `(model id: u64)`, the 64-bit id the title looks models up by.
+    /// What the title's vehicle cheats call, each with its own id.
+    VehicleSpawn,
+    /// BTA: the title's table of model ids: at +4 the number of buckets (`u32`), then buckets of
+    /// [`MODEL_BUCKET_STRIDE`] bytes from +8; a bucket has at +4 its count (`u32`), at +8 its ids (`*const u64`)
+    /// and at +18h their model indices (`*const u32`, low 22 bits; all set for none).
+    ModelTable,
 }
 
 /// How many [`Site`]s there are.
-pub const SITES: usize = Site::PlayerVehicle as usize + 1;
+pub const SITES: usize = Site::ModelTable as usize + 1;
+/// BTA: the size of a bucket of [`Site::ModelTable`] (`imul rdx, rdx, 58h` in its pattern).
+pub const MODEL_BUCKET_STRIDE: usize = 0x58;
 
 /// The queue the title's own cheats are deferred to (`mov ecx, 4` in the pattern of [`Site::Defer`], whose
 /// stores are the closure's four words).
@@ -204,6 +213,20 @@ const PLACES: &[Place] = &[
         pattern: "56 57 48 83 EC 38 48 89 CE 48 8D 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? \
                   48 89 F1 E8 ?? ?? ?? ?? 84 C0 0F 85",
         takes: &[(Site::PlayerVehicle, Take::Rel { at: 12, next: 16 })],
+    },
+    Place {
+        what: "a vehicle cheat (BTA)",
+        // sub rsp, 28h; mov rcx, (model id); call (spawn); mov ecx, 8; mov edx, -1; add rsp, 28h; jmp
+        pattern: "48 83 EC 28 48 B9 ?? ?? ?? ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? B9 08 00 00 00 BA FF FF FF FF 48 83 C4 28 E9",
+        takes: &[(Site::VehicleSpawn, Take::Rel { at: 15, next: 19 })],
+    },
+    Place {
+        what: "the lookup of a model by its id (BTA)",
+        // test rcx, rcx; je; mov r10d, [buckets]; test r10, r10; je; mov r9, rdx; mov rax, rcx; xor edx, edx;
+        // div r10; lea r10, [table]; imul rdx, rdx, 58h
+        pattern: "48 85 C9 74 ?? 44 8B 15 ?? ?? ?? ?? 4D 85 D2 74 ?? 49 89 D1 48 89 C8 31 D2 49 F7 F2 4C 8D 15 ?? ?? ?? ?? \
+                  48 6B D2 58",
+        takes: &[(Site::ModelTable, Take::Rel { at: 31, next: 35 })],
     },
 ];
 

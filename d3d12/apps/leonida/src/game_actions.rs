@@ -82,6 +82,10 @@ pub enum Request {
     Pos,
     /// BTA: a marker into the log, done in order with what was asked before it: a test script waits for it.
     Mark(String),
+    /// BTA: a vehicle of this model id beside the player, by the function the title's vehicle cheats call.
+    Spawn(u64),
+    /// BTA: every model id of the title's table with its model index, into `models.csv`.
+    Models,
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -265,6 +269,13 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "pos" => Request::Pos,
         "stats" => Request::Info,
         "mark" => Request::Mark(rest.join(" ")),
+        // BTA: `spawn <model id>`, the 64-bit id in hexadecimal (0x optional).
+        "spawn" => {
+            let word = rest.first().ok_or("spawn: a model id")?;
+            let hex = word.trim_start_matches("0x");
+            Request::Spawn(u64::from_str_radix(hex, 16).map_err(|_| format!("spawn: {word} is not a hex id"))?)
+        }
+        "models" => Request::Models,
         "nudge" => Request::Warp {
             to: [float(0)?, float(1)?, float(2)?],
             relative: true,
@@ -710,7 +721,83 @@ impl Game {
                 ))
             }
             Request::Mark(ref text) => Ok(format!("mark {text}")),
+            Request::Spawn(id) => {
+                if self.ped().is_none() {
+                    return Err("no player".into());
+                }
+                // SAFETY: forwarded from this function's contract.
+                if unsafe { self.model_index(id) }.is_none() {
+                    return Err(format!("spawn {id:#018x}: not a model id of the title's table"));
+                }
+                let Some(spawn) = self.at(Site::VehicleSpawn) else { return Err(missing.into()) };
+                let spawn: unsafe extern "win64" fn(u64) =
+                    // SAFETY: the address of the title's function, found by its pattern.
+                    unsafe { std::mem::transmute(spawn) };
+                // SAFETY: what the title's vehicle cheats do, with another id of its table.
+                unsafe { spawn(id) };
+                Ok(format!("spawn {id:#018x} asked of the title"))
+            }
+            Request::Models => {
+                let models = self.models().ok_or(missing)?;
+                let path = out_dir().join("models.csv");
+                let mut text = String::from("id,index\n");
+                for (id, index) in &models {
+                    text.push_str(&format!("{id:016x},{index}\n"));
+                }
+                std::fs::create_dir_all(out_dir()).map_err(|e| e.to_string())?;
+                std::fs::write(&path, text).map_err(|e| e.to_string())?;
+                Ok(format!("models {} written to {}", models.len(), path.display()))
+            }
         }
+    }
+
+    /// BTA: every (model id, model index) of the title's table, read as its lookup reads it.
+    fn models(&self) -> Option<Vec<(u64, u32)>> {
+        let table = self.at(Site::ModelTable)?;
+        let buckets = read_u32(table + 4)? as usize;
+        if buckets == 0 || buckets > 1 << 20 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for b in 0..buckets {
+            let at = table + 8 + b * places::MODEL_BUCKET_STRIDE;
+            let count = read_u32(at + 4)? as usize;
+            if count == 0 {
+                continue;
+            }
+            if count > 1 << 16 {
+                return None;
+            }
+            let ids = mem::read_u64(at + 8)? as usize;
+            let indices = mem::read_u64(at + 0x18)? as usize;
+            for i in 0..count {
+                let id = mem::read_u64(ids + i * 8)?;
+                let index = read_u32(indices + i * 4)? & 0x3f_ffff;
+                out.push((id, index));
+            }
+        }
+        Some(out)
+    }
+
+    /// BTA: the model index of `id`, as the title's lookup finds it; `None` when the table has no such id.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn model_index(&self, id: u64) -> Option<u32> {
+        let table = self.at(Site::ModelTable)?;
+        let buckets = u64::from(read_u32(table + 4)?);
+        if buckets == 0 {
+            return None;
+        }
+        let at = table + 8 + (id % buckets) as usize * places::MODEL_BUCKET_STRIDE;
+        let count = read_u32(at + 4)? as usize;
+        let ids = mem::read_u64(at + 8)? as usize;
+        let indices = mem::read_u64(at + 0x18)? as usize;
+        (0..count.min(1 << 16))
+            .find(|i| mem::read_u64(ids + i * 8) == Some(id))
+            .and_then(|i| read_u32(indices + i * 4))
+            .map(|index| index & 0x3f_ffff)
+            .filter(|index| *index != 0x3f_ffff)
     }
 
     /// What the runtime sees of the title now.
