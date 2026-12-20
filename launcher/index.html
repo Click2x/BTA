@@ -596,7 +596,7 @@ function readiness() {
   if (S.job.running) return { tone: "run", label: S.job.state + (S.job.progress ? ": " + S.job.progress : ""), detail: S.job.kind === "play" ? "The first start after an update prepares more. The log has the details." : "Play is back when this is done." };
   if (!game || game.state !== "ok") return { tone: "todo", label: "Choose the game folder first", detail: "" };
   if (rust) return { tone: "todo", label: "Rust is needed once", detail: rust.detail + "." };
-  if (/^Exited with code [^0]/.test(S.job.state)) return { tone: "bad", label: S.job.state, detail: "The log has the last lines." };
+  if (/^Exited with code [^0]|^The game stopped by itself/.test(S.job.state)) return { tone: "bad", label: S.job.state, detail: "The log has the last lines, the code's meaning and what to send." };
   return { tone: "ok", label: "Ready to play", detail: "" };
 }
 function renderStarts() {
