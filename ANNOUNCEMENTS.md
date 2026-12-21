@@ -7,6 +7,13 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 20 Dec 2026 (night): working on a character creator
+
+- 🧍 **A character creator** is in the works: new faces, hair, clothes and full outfits, picked from the in-game menu, with a picture of each choice
+- 📸 Posted a first look at some of the faces in the Discord
+
+---
+
 ## 20 Dec 2026 (evening): what we are working on
 
 - 🎛️ **The in-game menu (F4)** now wears BTA's colours and is being filled out
