@@ -7,6 +7,14 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 22 Dec 2026: a freeze during long sessions, fixed
+
+- ❄️ **Fixed:** in longer sessions the game could freeze for several seconds while it saved its prepared shaders. On a tester's PC one save took almost 11 seconds. The saves made while you play now take a few milliseconds
+- 💾 **New shaders survive a crash**, so they don't have to be prepared again
+- ℹ️ This is about freezes, not a higher frame rate. Shorter stutters while driving have other causes, and we're still on those
+
+---
+
 ## 20 Dec 2026 (night): working on a character creator
 
 - 🧍 **A character creator** is in the works: new faces, hair, clothes and full outfits, picked from the in-game menu, with a picture of each choice
