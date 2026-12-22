@@ -48,6 +48,13 @@
 //! with a 64 MB file written past the system's cache, mapped and replaced:
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
+//!
+//! BTA (2026-12-21): the host can only write a library whole, and a large one held up play each time (3.4 GB every ten
+//! minutes, in line with bursts of frames over 100 ms). Pipelines made in a run are therefore also stored in a second,
+//! small library ([`added`]), and while the title runs only that one is written ([`ADDED_FILE`]). The end of the run
+//! writes the large one, which holds them too, and removes the small file. After a crash, a kill or a full disk the
+//! small file is still there: the next start looks in it for what the large one does not have.
+//! `LEONIDA_LIBRARY_ADDED=0`: no second library, as before.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -460,6 +467,8 @@ const NEXT_FILE: &str = "host-pipelines.next";
 const BACKUP_FILE: &str = "host-pipelines.bak";
 /// A library file the host rejected, kept until the next one it rejects.
 const REJECTED_FILE: &str = "host-pipelines.rejected";
+/// The pipelines made since the library was last written whole ([`added`]).
+const ADDED_FILE: &str = "host-pipelines.added";
 /// A library too large to be written at every new pipeline is written at least this much new apart.
 const NOW_AND_THEN_LEAST: u64 = 25;
 const EARLY_FILE: &str = "early-pipelines.txt";
@@ -478,13 +487,13 @@ impl Library {
     pub(super) fn load(
         &self,
         name: &str,
-        load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+        load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Option<ID3D12PipelineState> {
         let wide = HSTRING::from(name);
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        let loaded = load(&self.library, PCWSTR(wide.as_ptr())).ok();
+        let loaded = load(&self.library, PCWSTR(wide.as_ptr())).ok().or_else(|| self.load_added(name, &load));
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         TRIMMED.store(false, Ordering::Relaxed);
@@ -507,8 +516,133 @@ impl Library {
         if stored {
             IN_LIBRARY.with(|k| k.set(true));
             self.added.fetch_add(1, Ordering::Relaxed);
+            if let Some(added) = added() {
+                added.put(name, pso);
+            }
         }
         stored
+    }
+
+    /// The pipeline named `name` from the library of added ones ([`added`]), if it is there; it is then stored in
+    /// this one too, so that the next whole write holds it.
+    fn load_added(
+        &self,
+        name: &str,
+        load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        // One made anew this run is in both: only what an earlier run left can be here alone.
+        let added = added().filter(|a| !matches!(a._blob, Blob::None))?;
+        let wide = HSTRING::from(name);
+        let pso = load(&added.library, PCWSTR(wide.as_ptr())).ok()?;
+        self.put(name, &pso);
+        Some(pso)
+    }
+
+    /// Stores `pso` in this library alone and counts it.
+    fn put(&self, name: &str, pso: &ID3D12PipelineState) {
+        let wide = HSTRING::from(name);
+        let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live pipeline; a name already stored is refused, which leaves the library as it was.
+        if unsafe { self.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+            self.added.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// This library's bytes. Stores wait for it; loads go on.
+    fn serialised(&self) -> windows::core::Result<Vec<u8>> {
+        let _alone = self.saving.write().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a plain query, then a buffer of the size the library asks for.
+        unsafe {
+            let mut bytes = vec![0u8; self.library.GetSerializedSize()];
+            self.library.Serialize(&mut bytes)?;
+            self.added.store(0, Ordering::Relaxed);
+            Ok(bytes)
+        }
+    }
+}
+
+/// `LEONIDA_LIBRARY_ADDED=0`: no library of added pipelines.
+fn added_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_LIBRARY_ADDED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The small library of the pipelines made since the large one was last written whole (see the module's notes).
+fn added() -> Option<&'static Library> {
+    static ADDED: OnceLock<Option<Library>> = OnceLock::new();
+    ADDED
+        .get_or_init(|| {
+            let dir = DIR.get().filter(|_| added_on())?;
+            open_added(&crate::host::host()?.device.cast::<ID3D12Device1>().ok()?, dir)
+        })
+        .as_ref()
+}
+
+/// The library in `dir`'s [`ADDED_FILE`], or an empty one. Read into memory, not mapped: it is small, and it is
+/// written over while this run has it.
+fn open_added(device: &ID3D12Device1, dir: &std::path::Path) -> Option<Library> {
+    let kept = std::fs::read(dir.join(ADDED_FILE)).ok().filter(|b| !b.is_empty());
+    if let Some(bytes) = kept {
+        match make_library(device, &bytes) {
+            Ok(library) => {
+                tracing::info!(bytes = bytes.len(), "pipelines an earlier run added are taken up");
+                // The vector's bytes stay where they are when it moves.
+                let blob = Blob::Held(bytes);
+                return Some(Library { library, _blob: blob, added: AtomicU64::new(0), saving: RwLock::new(()) });
+            }
+            Err(e) => tracing::info!(error = %e, "the pipelines an earlier run added are rejected"),
+        }
+    }
+    let library = make_library(device, &[]).ok()?;
+    Some(Library { library, _blob: Blob::None, added: AtomicU64::new(0), saving: RwLock::new(()) })
+}
+
+/// Whether the library of added pipelines may be written again: `since` its last write, of `bytes`. At most every
+/// 20 s, and at most 2 MB a second on average as it grows.
+fn added_due(since: std::time::Duration, bytes: u64) -> bool {
+    since.as_secs() >= (bytes >> 21).max(20)
+}
+
+/// Writes the library of added pipelines to `dir`, if any were added and it is due ([`added_due`]) or `now`.
+pub(super) fn save_added(dir: &std::path::Path, now: bool) {
+    /// When it was last written or tried, and its bytes then.
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let Some(added) = added().filter(|a| a.added.load(Ordering::Relaxed) > 0) else { return };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !now && last.is_some_and(|(at, bytes)| !added_due(at.elapsed(), bytes)) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let count = added.added.load(Ordering::Relaxed);
+    let written = added
+        .serialised()
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|bytes| write_atomically(&dir.join(ADDED_FILE), &bytes).map(|()| bytes.len() as u64));
+    let before = last.map_or(0, |(_, bytes)| bytes);
+    *last = Some((std::time::Instant::now(), *written.as_ref().unwrap_or(&before)));
+    match written {
+        Ok(bytes) => {
+            SAVED.store(bytes, Ordering::Relaxed);
+            tracing::info!(bytes, new = count, ms = began.elapsed().as_millis() as u64, "added pipelines saved");
+        }
+        Err(e) => {
+            // Still to be written.
+            added.added.fetch_add(count, Ordering::Relaxed);
+            tracing::warn!(error = %e, "added pipelines not saved");
+        }
+    }
+}
+
+/// The large library was written whole and holds everything the small one does: its file goes.
+fn forget_added(dir: &std::path::Path) {
+    if let Some(added) = added() {
+        added.added.store(0, Ordering::Relaxed);
+    }
+    match std::fs::remove_file(dir.join(ADDED_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(error = %e, "the file of added pipelines stays")
+        }
+        _ => {}
     }
 }
 
@@ -610,7 +744,7 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// no name it is made by `create` alone, outside the library.
 pub(crate) fn pipeline(
     name: Option<&str>,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
@@ -623,7 +757,7 @@ pub(crate) fn pipeline(
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        load(&library.library, PCWSTR(wide.as_ptr())).or_else(|e| library.load_added(name, &load).ok_or(e))
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -661,6 +795,9 @@ pub(crate) fn pipeline(
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
         IN_LIBRARY.with(|k| k.set(true));
+        if let Some(added) = added() {
+            added.put(name, &pso);
+        }
     }
     Ok(pso)
 }
@@ -696,12 +833,12 @@ fn in_play_most() -> u64 {
 }
 
 /// Seconds between writes of a library larger than [`in_play_most`] while the title runs
-/// (`LEONIDA_LIBRARY_PLAY_SAVE_SECS`, 600 when unset; 0: only the end of the run writes it, as before). A crash or a
+/// (`LEONIDA_LIBRARY_PLAY_SAVE_SECS`; unset: 0 with a library of added pipelines ([`added`]), else 600; 0: only the end of the run writes it, as before). A crash or a
 /// kill then loses at most about this much of what was made.
 fn now_and_then_secs() -> u64 {
     static SECS: OnceLock<u64> = OnceLock::new();
     *SECS.get_or_init(|| {
-        std::env::var("LEONIDA_LIBRARY_PLAY_SAVE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600)
+        std::env::var("LEONIDA_LIBRARY_PLAY_SAVE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if added_on() { 0 } else { 600 })
     })
 }
 
@@ -721,13 +858,14 @@ fn due_now(library: &Library) -> bool {
 
 /// Asks every half minute whether the large library is due: after a wave of new pipelines nothing else would.
 fn save_now_and_then() {
-    if now_and_then_secs() == 0 {
+    if now_and_then_secs() == 0 && !added_on() {
         return;
     }
     let spawned = std::thread::Builder::new().name("leonida-library".into()).spawn(|| {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            if library().is_some_and(due_now) {
+            let waits = added().is_some_and(|a| a.added.load(Ordering::Relaxed) > 0);
+            if waits || library().is_some_and(due_now) {
                 save(false);
             }
         }
@@ -766,11 +904,23 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // Known to be too large to write in play: not even asked for its size, which stores would wait for.
+    static LARGE: AtomicBool = AtomicBool::new(false);
+    let large = LARGE.load(Ordering::Relaxed) || BLOB.load(Ordering::Relaxed) > in_play_most();
+    let aside = !now && !periodic && large && added_on();
+    if aside {
+        save_added(dir, false);
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+    }
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let bytes = if aside {
+        0
+    } else {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -789,6 +939,7 @@ pub(crate) fn save(now: bool) {
             // was made stays counted, and the end of the run writes it ([`super::save_pipeline_cache`]); the
             // driver's own cache on disk keeps those pipelines meanwhile. The list of pipelines to start early
             // is still written below (it is small).
+            LARGE.store(true, Ordering::Relaxed);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -803,6 +954,10 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
+                // The next try waits its turn (on a full disk it came back every half minute), and what was made
+                // goes to the small file.
+                *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                save_added(dir, true);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
@@ -826,6 +981,9 @@ pub(crate) fn save(now: bool) {
         used().iter().flat_map(|u| u.order.iter()).cloned().collect()
     };
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if bytes > 0 {
+        if library_written.is_ok() { forget_added(dir) } else { save_added(dir, true) }
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
@@ -1133,6 +1291,32 @@ mod tests {
         assert!(!due(s(600), 600, NOW_AND_THEN_LEAST - 1, 0));
         assert!(!due(s(600), 600, NOW_AND_THEN_LEAST, 1));
         assert!(!due(s(6000), 0, 1000, 0));
+    }
+
+    #[test]
+    fn added_pipelines_are_written_less_often_as_they_grow() {
+        let s = std::time::Duration::from_secs;
+        assert!(!added_due(s(19), 0));
+        assert!(added_due(s(20), 40 << 20));
+        assert!(!added_due(s(99), 200 << 20));
+        assert!(added_due(s(100), 200 << 20));
+    }
+
+    #[test]
+    fn a_missing_or_rejected_file_of_added_pipelines_gives_an_empty_library() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let empty = open_added(&device, dir.path()).expect("an empty library");
+        assert!(matches!(empty._blob, Blob::None));
+        std::fs::write(dir.path().join(ADDED_FILE), b"not a pipeline library".repeat(16)).unwrap();
+        assert!(matches!(open_added(&device, dir.path()).expect("an empty library")._blob, Blob::None));
+        // What one run writes the next takes up, and it can be written over meanwhile.
+        write_atomically(&dir.path().join(ADDED_FILE), &empty.serialised().unwrap()).unwrap();
+        let kept = open_added(&device, dir.path()).expect("the library written");
+        assert!(matches!(kept._blob, Blob::Held(_)));
+        write_atomically(&dir.path().join(ADDED_FILE), &kept.serialised().unwrap()).unwrap();
     }
 
     #[test]

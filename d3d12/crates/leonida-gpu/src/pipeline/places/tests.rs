@@ -495,6 +495,7 @@ fn draw(probe: &Probe, root: &ID3D12RootSignature, pso: &ID3D12PipelineState) ->
 ///   whatever its use: what a later run then loads tells whether the
 ///   samplers have their places of this run there.
 /// - `save`: the library saved, as at the end of a run.
+/// - `added`: only the small library of added pipelines saved, as while the title runs.
 #[test]
 #[ignore = "the processes of the tests beside it; alone it does nothing"]
 fn a_run() {
@@ -618,6 +619,7 @@ fn a_run() {
             }
             "number" => number = value.parse().unwrap(),
             "save" => library::save(true),
+            "added" => library::save_added(Path::new(&dir), true),
             "pipe" => {
                 let host = host.expect("host before pipe");
                 let (kind, names) = value.split_once(':').unwrap();
@@ -813,6 +815,24 @@ fn fresh() -> u32 {
 
 fn read(ran: &Ran) -> Vec<&[i32]> {
     ran.pipes.iter().map(|p| &p.read[..]).collect()
+}
+
+/// BTA: a run that ends without its last save (a crash) leaves its pipelines in the small file; the next loads them
+/// from there, and its last save puts them in the large library and removes the small file.
+#[test]
+#[ignore = "on the card, in processes of its own; see the module's notes"]
+fn pipelines_added_before_a_crash_are_loaded_and_then_kept_in_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let (large, small) = (dir.path().join("host-pipelines.bin"), dir.path().join("host-pipelines.added"));
+    let steps = |last: &str| format!("host;number={};pipe=c:1,2p;pipe=g:4,5p;{last}", 7);
+    let Some(first) = run(dir.path(), Some("1"), &steps("added")) else { return };
+    assert!(first.pipes.iter().all(|p| !p.loaded));
+    assert!(small.exists() && !large.exists());
+    let second = run(dir.path(), Some("1"), &steps("save")).expect("the card again");
+    assert!(second.pipes.iter().all(|p| p.loaded && p.wrong == 0), "loaded from the small file: {second:?}");
+    assert!(large.exists() && !small.exists());
+    let third = run(dir.path(), Some("1"), &steps("")).expect("the card again");
+    assert!(third.pipes.iter().all(|p| p.loaded && p.wrong == 0), "loaded from the library: {third:?}");
 }
 
 /// The fault. A run stores three pipelines with static samplers; the next
