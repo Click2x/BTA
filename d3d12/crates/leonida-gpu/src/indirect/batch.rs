@@ -35,7 +35,9 @@ fn wide() -> bool {
     if let Some(on) = crate::ab::pick("LEONIDA_BATCH_WIDE") {
         return on;
     }
-    crate::switch::on("LEONIDA_BATCH_WIDE")
+    // Read once: asking Windows for a variable takes a lock of the whole process, and this runs for every batch.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_BATCH_WIDE"))
 }
 
 /// The source buffers a new pass takes.

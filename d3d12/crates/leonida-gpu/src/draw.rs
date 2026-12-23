@@ -8491,7 +8491,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             crate::list::ensure_state(list, *resource as This, state);
             // BTA (17 Dec, diagnostics): `LEONIDA_DUMP_READS=1`: textures shaders read are saved with the targets.
             #[cfg(feature = "diagnostics")]
-            if crate::switch::on("LEONIDA_DUMP_READS") {
+            if crate::asked!("LEONIDA_DUMP_READS") {
                 crate::capture::note_target(*resource as This);
             }
             #[cfg(feature = "diagnostics")]

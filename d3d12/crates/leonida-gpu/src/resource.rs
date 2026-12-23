@@ -1645,7 +1645,7 @@ fn alias_source<T>(this: This, found: impl FnOnce(This) -> Option<T>) -> Option<
             && d.sample_count <= 1
     };
     #[cfg(feature = "diagnostics")]
-    if r.desc.width == 2560 && r.desc.height == 1440 && std::env::var_os("LEONIDA_ALIAS_NEAR").is_some_and(|v| v == "1") {
+    if r.desc.width == 2560 && r.desc.height == 1440 && crate::asked!("LEONIDA_ALIAS_NEAR") {
         let data = r.data() as u64;
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let near = targets.range(..=data).next_back().map(|(&at, &n)| {
@@ -1687,7 +1687,7 @@ fn alias_source<T>(this: This, found: impl FnOnce(This) -> Option<T>) -> Option<
         // BTA (17 Dec, diagnostics): `LEONIDA_ALIAS_NEAR=1`: a placed texture of 2560 or more wide that no target
         // starts at: the nearest target below it and the offset, once per pair of kinds (the Series X ghosting).
         #[cfg(feature = "diagnostics")]
-        if r.desc.width >= 2560 && std::env::var_os("LEONIDA_ALIAS_NEAR").is_some_and(|v| v == "1")
+        if r.desc.width >= 2560 && crate::asked!("LEONIDA_ALIAS_NEAR")
             && let Some((&at, &near)) = targets.range(..key.1).next_back()
         {
             let n = resource(near as This);
@@ -3568,7 +3568,7 @@ fn hand_out_resource(
             #[cfg(feature = "diagnostics")]
             if let Some(before) = before
                 && before != at
-                && std::env::var_os("LEONIDA_ALIAS_NEAR").is_some_and(|v| v == "1")
+                && crate::asked!("LEONIDA_ALIAS_NEAR")
             {
                 let b = &self::resource(before as This).desc;
                 if (b.width, b.height, b.format) != (desc.width, desc.height, desc.format) {
