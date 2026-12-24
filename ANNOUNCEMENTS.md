@@ -7,6 +7,15 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 23 Dec 2026: faster on older processors
+
+- 🚀 **Fixed a slowdown we caused ourselves on 18 December.** On ras's PC (Ryzen 7 1700X, RTX 3070) the same spot went from about 10 to 15-16 fps
+- 🖥️ **Who gains:** most likely PCs with older processors. Newer ones may see little change
+- 🔄 **How to get it:** press Update in the launcher
+- 🙏 Thanks to **ras**, whose test runs found it and proved the fix
+
+---
+
 ## 22 Dec 2026: a freeze during long sessions, fixed
 
 - ❄️ **Fixed:** in longer sessions the game could freeze for several seconds while it saved its prepared shaders. On a tester's PC one save took almost 11 seconds. The saves made while you play now take a few milliseconds
