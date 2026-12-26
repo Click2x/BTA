@@ -76,6 +76,10 @@ mod smooth;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod hot;
+#[cfg(windows)]
+mod hang;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port_journal;
@@ -148,6 +152,8 @@ mod loopreport;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+#[cfg(feature = "diagnostics")]
+mod taa;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]

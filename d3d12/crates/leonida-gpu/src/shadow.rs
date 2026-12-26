@@ -372,6 +372,10 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// For `crate::hot`: asks of a window since they were last counted, its heat, and what moves its memory.
+    pub(crate) asks: AtomicU64,
+    pub(crate) heat: AtomicU64,
+    movable: Option<crate::hot::Movable>,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -652,6 +656,7 @@ pub(crate) fn card_room_kept() -> u64 {
         windows,
         WINDOW_CARD_BYTES.load(Ordering::Relaxed),
     )
+    .saturating_add(crate::hot::room_kept())
 }
 
 /// Whether the texture queue keeps the card room of the budgets as they are
@@ -1037,8 +1042,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`LEONIDA_CARD_WINDOWS_MB`; 0: none). Unset: [`WINDOWS_MOST`] on a card with [`WINDOWS_FROM`] of memory to
-/// use, none on a smaller one.
+/// memory (`LEONIDA_CARD_WINDOWS_MB`; 0: none). Unset: [`windows_by_card`].
 ///
 /// BTA (2026-12-09): on by itself on a 24 GB RTX 3090, where it is the largest gain measured: the balcony 22.1 to
 /// 24.4 fps and a boat drive 23.3 to 27.4 (8 Dec), and 30.7 to 38.3 shown at 720p with frame generation (9 Dec), for
@@ -1087,9 +1091,19 @@ fn window_card_most() -> u64 {
 /// The memory a card lets us use from which windows go to it by themselves, and how much of them then.
 const WINDOWS_FROM: u64 = 20 << 30;
 const WINDOWS_MOST: u64 = 4096 << 20;
+/// BTA (24 Dec): on a card of [`WINDOWS_FROM`] and more, twice that. The windows over 4 MiB lines ([`reaching`]) take the
+/// street scene to 4.0-5.3 GB of windows, busy starts reach that without them, and every window over the limit lies in the
+/// PC's memory for good, read over the bus.
+const WINDOWS_MOST_LARGE: u64 = 8192 << 20;
+/// How far below an address the asks that look through the windows begin: no window is longer.
+const LONGEST: u64 = 4096 << 20;
 
 fn windows_by_card(budget: u64) -> u64 {
-    if budget >= WINDOWS_FROM || small_card_windows() { WINDOWS_MOST } else { 0 }
+    match budget {
+        WINDOWS_FROM.. => WINDOWS_MOST_LARGE,
+        _ if small_card_windows() => WINDOWS_MOST,
+        _ => 0,
+    }
 }
 
 /// BTA (2026-12-13): windows on cards under [`WINDOWS_FROM`] too (on by default since 13 Dec 16:35;
@@ -1105,7 +1119,7 @@ fn small_card_windows() -> bool {
 #[test]
 fn windows_go_to_large_cards_by_themselves() {
     // What Windows lets one program use of an 8, 12, 16 and 24 GB card.
-    for (gb, most) in [(7u64, WINDOWS_MOST), (11, WINDOWS_MOST), (15, WINDOWS_MOST), (23, WINDOWS_MOST)] {
+    for (gb, most) in [(7u64, WINDOWS_MOST), (11, WINDOWS_MOST), (15, WINDOWS_MOST), (23, WINDOWS_MOST_LARGE)] {
         assert_eq!(windows_by_card(gb << 30), most);
     }
 }
@@ -1192,7 +1206,8 @@ fn windows_own() -> bool {
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
-    if most == 0 || !cards() {
+    // (With `crate::hot` the card's room goes to the busy ones.)
+    if most == 0 || !cards() || crate::hot::most() != 0 {
         return None;
     }
     let host = host()?;
@@ -4685,6 +4700,9 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            asks: AtomicU64::new(0),
+            heat: AtomicU64::new(0),
+            movable: None,
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -6161,7 +6179,21 @@ impl Shadow {
                 }
             }
         }
+        // A window in the PC's memory: the CPU's side is what shaders read, nothing goes up. (Said under the lock: a move
+        // to the card notes all of it here after it put the state up, `send_all_up`.)
+        if let Some(movable) = &self.movable
+            && movable.state() == crate::hot::PC
+        {
+            dirty.clear();
+            c.has_dirty.store(false, Ordering::Release);
+            return Vec::new();
+        }
         let ranges = joined(std::mem::take(&mut *dirty));
+        if let Some(movable) = &self.movable
+            && ranges.first() == Some(&(0, self.len as usize))
+        {
+            movable.filled();
+        }
         if FED_FILLED.load(Ordering::Relaxed) && is_fed(self) && crate::host::fed::direct() && crate::host::fed::started() {
             FED_STAGED.fetch_add(ranges.iter().map(|&(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
         }
@@ -6175,6 +6207,30 @@ impl Shadow {
         }
         c.has_dirty.store(false, Ordering::Release);
         ranges
+    }
+
+    /// What moves a window's memory (`crate::hot`).
+    pub(crate) fn movable(&self) -> Option<&crate::hot::Movable> {
+        self.movable.as_ref()
+    }
+
+    /// The buffer sends write this copy's changes to: its own, or the one over a window's memory on the card while the
+    /// window itself lies in the PC's.
+    pub(crate) fn sent_to(&self) -> ID3D12Resource {
+        self.movable.as_ref().and_then(|m| m.side()).unwrap_or_else(|| self.buffer.clone())
+    }
+
+    /// For `crate::hot`: everything the CPU's side holds goes to the window's memory on the card with the next send, and
+    /// every change after it.
+    pub(crate) fn send_all_up(&self) {
+        let (Some(card), Some(movable)) = (&self.card, &self.movable) else {
+            return;
+        };
+        {
+            let _taking = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            movable.set(crate::hot::FILL);
+        }
+        self.card_changed(0, self.len as usize);
     }
 
     /// Whether shaders were ever declared to write it.
@@ -6903,12 +6959,34 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
 /// ([`BUFFERS_CHANGED`], [`LOOSE_CHANGED`]), by the same rule.
 /// Measure it with `LEONIDA_AB=<seconds>,LEONIDA_QUICK_FIND_WINDOWS`.
 fn quick_windows() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("LEONIDA_QUICK_FIND_WINDOWS") {
-        return on && !fine();
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_QUICK_FIND_WINDOWS").is_some_and(|v| v == "1")) && !fine()
+    crate::asked!("LEONIDA_QUICK_FIND_WINDOWS") && !fine()
+}
+
+/// Whether the window that answers an ask of `len` bytes at `address` follows from the ask and the two tables alone,
+/// so that it may be remembered. Not an ask without a length in the upper half of a cell with [`staggered`] windows:
+/// which window that is depends on whether the title has memory over the cell's end now ([`goes_on`]), and one kept
+/// from before would end a mesh's vertices at the line again.
+fn window_follows(address: u64, len: u64, staggered: bool) -> bool {
+    len > 1 || !staggered || address & (WINDOW / 2) == 0
+}
+
+#[cfg(test)]
+#[test]
+fn only_asks_near_a_line_reach_over_it() {
+    let cell = WINDOW * 9;
+    // By default the upper half of the cell, as the window that begins in its middle.
+    assert!(near_line(cell + WINDOW / 2, WINDOW / 2) && !near_line(cell + WINDOW / 2 - 1, WINDOW / 2));
+    assert!(near_line(cell + WINDOW - (512 << 10), 512 << 10) && !near_line(cell + WINDOW - (512 << 10) - 1, 512 << 10));
+    assert!(near_line(cell + WINDOW - 1, 1) && !near_line(cell, WINDOW / 2));
+}
+
+#[cfg(test)]
+#[test]
+fn an_ask_whose_window_may_change_is_not_remembered() {
+    let (low, high) = (WINDOW * 5 + 64, WINDOW * 5 + WINDOW / 2 + 64);
+    // Without a length, over a line another window may reach: never.
+    assert!(!window_follows(high, 0, true) && !window_follows(high, 1, true));
+    assert!(window_follows(low, 1, true) && window_follows(high, 1, false) && window_follows(high, 256, true));
 }
 
 /// How often [`LOOSE`] was taken to lose a window (before it is looked at).
@@ -7128,7 +7206,7 @@ pub(crate) fn peek_held(address: u64, len: u64) -> Result<Arc<Shadow>, Unheld> {
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut any = false;
     let mut best: Option<&Arc<Shadow>> = None;
-    for (key, shadow) in map.range((address.saturating_sub(WINDOWS_MOST), 0)..(end, 0)) {
+    for (key, shadow) in map.range((address.saturating_sub(LONGEST), 0)..(end, 0)) {
         if key.0 + key.1 <= address {
             continue;
         }
@@ -7177,7 +7255,7 @@ pub(crate) fn peek_held_filled(address: u64, len: u64) -> Result<Held, Unheld> {
     let holding: Vec<Arc<Shadow>> = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let mut holding = Vec::new();
-        for (key, shadow) in map.range((address.saturating_sub(WINDOWS_MOST), 0)..(end, 0)) {
+        for (key, shadow) in map.range((address.saturating_sub(LONGEST), 0)..(end, 0)) {
             if key.0 + key.1 <= address {
                 continue;
             }
@@ -7218,7 +7296,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Read before either table is (a change since makes the answer old).
-    let counts = (quick && quick_windows()).then(table_counts);
+    let counts = (quick && quick_windows() && window_follows(address, len, staggered())).then(table_counts);
     if let Some(counts) = counts
         && let Some(shadow) = found_window(address, len, counts)
     {
@@ -7375,6 +7453,91 @@ fn grid(kb: Option<u64>) -> u64 {
 fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     let start = address & !(grid - 1);
     (start, end.next_multiple_of(grid) - start)
+}
+
+/// BTA (22 Dec): whether an ask without a length in the upper half of its 4 MiB cell takes the window that begins in
+/// the middle of the cell ([`reaching`]). On unless `LEONIDA_WINDOW_STAGGER=0` (the cell's own window, as before).
+fn staggered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_WINDOW_STAGGER").is_none_or(|v| v != "0"))
+}
+
+/// How far below a 4 MiB line an ask without a length takes the window that lies over the line
+/// (`LEONIDA_WINDOW_STAGGER_KB`; 2048 by default: the whole upper half of a cell). Every such window is a second copy
+/// of memory the cell's own window holds as well, and what the title writes there goes up twice, in twice as many
+/// pieces: 1,137 -> 2,339 a frame and 4 ms of the card's time in the shop street (24 Dec, RTX 3090).
+fn stagger_reach() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let kb = std::env::var("LEONIDA_WINDOW_STAGGER_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        kb.map_or(WINDOW / 2, |kb| (kb << 10).min(WINDOW / 2))
+    })
+}
+
+/// Whether shaders were ever declared to write the window that `address`'s 4 MiB cell has of its own.
+pub(crate) fn cell_written(address: u64) -> bool {
+    let cell = address & !(WINDOW - 1);
+    LOOSE.read().unwrap_or_else(|e| e.into_inner()).get(&(cell, WINDOW)).is_some_and(|s| s.written())
+}
+
+/// Of the window at `start`, for the log: whether it is alive, asked without a length, and written by shaders.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_state(start: u64) -> (bool, u64, bool) {
+    let all = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    all.get(&(start, WINDOW)).map_or((false, 0, false), |s| (true, s.unsized_asks.load(Ordering::Relaxed), s.written()))
+}
+
+/// Whether the copy of `span` (start, bytes) is a window that lies over a 4 MiB line ([`reaching`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn over_line(span: (u64, u64)) -> bool {
+    span.1 == WINDOW && span.0 & (WINDOW - 1) == WINDOW / 2
+}
+
+/// Whether less than `reach` bytes (at most half a window) are left from `address` to the 4 MiB line above it.
+fn near_line(address: u64, reach: u64) -> bool {
+    WINDOW - (address & (WINDOW - 1)) <= reach
+}
+
+/// The window (start, bytes) of an ask without a length at `address`: 4 MiB from the last multiple of 2 MiB, so that
+/// at least 2 MiB can be read from any address. Such an ask is a root view, which has no size: the console reads on
+/// over any line, the host to the end of the window and then something else. With the windows on the 4 MiB grid
+/// alone, a mesh that lay over a line had the rest of its vertex streams from there on (colours, places in textures,
+/// or whole clusters): cars with a black body and coloured doors, or with parts of the body missing, all cars of a
+/// model until the title loaded it to another place. Eleven of the thirteen car models looked at have such a mesh in their middle detail, when loaded on the grid.
+/// shortcut: a mesh of more than 2 MiB may still reach past its window (the largest car body has 2.7 MB, in one
+/// piece of the resource's start, where it lies well).
+fn reaching(address: u64) -> (u64, u64) {
+    (address & !(WINDOW / 2 - 1), WINDOW)
+}
+
+/// Whether title memory goes on over the 4 MiB line above `address`: what lies on both sides is mapped pages of
+/// sections, as the title's streamed resources are. Over any other line a window ends as before: the one below the
+/// title's 1.1 GiB allocation (0xd00000000), of which a question takes milliseconds, was asked for by a view in the
+/// gap before it and took 276 ms a frame. An answer is kept for a second: asked for windows not remembered
+/// ([`found_window`]) only, but a kernel call each.
+fn goes_on(address: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    type Lines = std::collections::HashMap<u64, (bool, std::time::Instant)>;
+    static LINES: Mutex<Option<Lines>> = Mutex::new(None);
+    let line = (address & !(WINDOW - 1)) + WINDOW;
+    let now = std::time::Instant::now();
+    let known = |lines: &Option<Lines>| lines.as_ref()?.get(&line).copied();
+    if let Some((goes, at)) = known(&LINES.lock().unwrap_or_else(|e| e.into_inner()))
+        && (now - at).as_millis() < 1000
+    {
+        return goes;
+    }
+    let mapped = |at: u64| {
+        // SAFETY: asks about an address, whatever is there; the answer is a plain struct of ours.
+        unsafe {
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && m.State == MEM_COMMIT && m.Type == MEM_MAPPED
+        }
+    };
+    // (The ask's own page and the last one before the line first: the slow question is the other side's.)
+    let goes = mapped(address) && mapped(line - 1) && mapped(line);
+    LINES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(line, (goes, now));
+    goes
 }
 
 /// Whether the window of an ask without a length begins at the ask instead
@@ -7539,6 +7702,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// For `crate::hot`: the windows alive whose memory moves.
+pub(crate) fn movable_windows() -> Vec<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    map.values().filter(|s| s.movable.is_some()).cloned().collect()
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
@@ -7554,7 +7723,7 @@ thread_local! {
 /// (not those in place), for `crate::remapup`.
 pub(crate) fn loose_over(at: u64, end: u64) -> Vec<Arc<Shadow>> {
     let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    map.range((at.saturating_sub(WINDOWS_MOST), 0)..(end, 0))
+    map.range((at.saturating_sub(LONGEST), 0)..(end, 0))
         .filter(|(key, shadow)| key.0 + key.1 > at && shadow.place.is_none())
         .map(|(_, shadow)| shadow.clone())
         .collect()
@@ -7577,11 +7746,18 @@ fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
     if unsized_ask {
         shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
     }
+    if shadow.movable.is_some() {
+        shadow.asks.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = match unsized_ask {
+        true if staggered() && !tails() && near_line(address, stagger_reach()) && goes_on(address) => reaching(address),
+        true => window_of(address, end, WINDOW),
+        false => window_of(address, end, window()),
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
@@ -7629,6 +7805,35 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.mapped = true;
         window_made(1, len);
         let shadow = Arc::new(shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        drop(map);
+        elide::made(&shadow);
+        return Some(shadow);
+    }
+    // One whose memory moves between the PC's and the card's (`crate::hot`).
+    if let Some((buffer, staging, data, movable)) = crate::hot::make(len) {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, moving"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.movable = Some(movable);
+        shadow.card = Some(Card {
+            staging,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            has_dirty: Default::default(),
+            has_sent: Default::default(),
+            size: len,
+        });
+        // (Counted down when it goes, as any window's with a card side.)
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+        window_made(2, len);
+        let shadow = Arc::new(shadow);
+        note_carded(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         drop(map);
@@ -7958,6 +8163,20 @@ mod window_tests {
 
     /// A window holds its ask and is cut on the grid; on the default grid
     /// it is the window there always was.
+    /// A mesh over a 4 MiB line, as the car bodies that were drawn black: all of it is in the window of its start.
+    #[test]
+    fn a_window_without_a_length_reaches_two_mebibytes_from_any_ask() {
+        assert_eq!(super::reaching(0x1_0080_0000), (0x1_0080_0000, WINDOW));
+        let (at, bytes) = (0x1_00bf_2de0u64, 0x674d8u64);
+        let (start, len) = super::reaching(at);
+        assert_eq!((start, len), (0x1_00a0_0000, WINDOW));
+        assert!(start <= at && at + bytes <= start + len);
+        for at in (0x1_0000_0000u64..0x1_0100_0000).step_by(0x1_1110) {
+            let (start, len) = super::reaching(at);
+            assert!(start <= at && start + len - at >= 2 << 20, "{at:#x}");
+        }
+    }
+
     #[test]
     fn windows_hold_their_ask_on_the_grid() {
         let (address, end) = (0xd_1234_5678u64, 0xd_1234_5678u64 + 0x9000);

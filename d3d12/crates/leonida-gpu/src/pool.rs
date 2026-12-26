@@ -35,6 +35,11 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// How long (ms) a block of textures past those kept stays empty before it is let go ([`hold`]). With the card at the
+/// line of [`spares`] some ten blocks went and came again every few seconds (the drive of 23 Dec 2026 that lost the card:
+/// 650 MB up and down for its last ninety seconds), and memory just given back is what a read through a stale slot faults
+/// on. `LEONIDA_SPARE_HOLD_MS` (0: at once, as before).
+const HOLD: u64 = 10_000;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -49,6 +54,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.hold = hold(memory);
         pool.reclaim(tick, limit, true);
         TEXTURE_BLOCKS.store(pool.blocks(), Ordering::Relaxed);
     }
@@ -82,6 +88,16 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+/// [`HOLD`], unless the card is all but full (97 % of its budget): then what is empty goes at once.
+fn hold(memory: Option<[u64; 4]>) -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let full = memory.is_some_and(|[budget, used, ..]| u128::from(used) * 100 >= u128::from(budget) * 97);
+    if full {
+        return 0;
+    }
+    *MS.get_or_init(|| std::env::var("LEONIDA_SPARE_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(HOLD))
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -142,19 +158,28 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(BTreeMap<u64, u64>, [Option<(u64, u64)>; 2]);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), [None; 2])
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        // What did not fit still does not, nor does more, until something is given back (taking only makes gaps
+        // smaller): most blocks are full, and each was looked through for each texture.
+        if quick() && self.1.iter().flatten().any(|&(l, a)| len >= l && align.is_multiple_of(a)) {
+            return None;
+        }
+        let found = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        });
+        let Some((start, size, at)) = found else {
+            self.1[usize::from(align > 4096)] = Some((len, align));
+            return None;
+        };
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -166,6 +191,7 @@ impl Ranges {
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 = [None; 2];
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -199,6 +225,8 @@ struct Block<B> {
     used_to: u64,
     /// The newest submission begun when it was made ([`Ripe`]).
     made: u64,
+    /// Since when nothing lies in it, as [`Pool::reclaim`] saw it.
+    empty: Option<u64>,
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
@@ -212,6 +240,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// How long an empty block past those stays ([`hold`]).
+    hold: u64,
     retry_growth_at: u64,
     /// Blocks being made with the lock not held ([`take_unlocked`]).
     growing: usize,
@@ -229,9 +259,9 @@ enum Taken<B> {
     Refused,
 }
 
-impl<B: Clone> Pool<B> {
+impl<B: Clone + 'static> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, growing: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, hold: 0, retry_growth_at: 0, growing: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -314,6 +344,7 @@ impl<B: Clone> Pool<B> {
         let Some(block) = self.blocks[i].as_mut() else { return Taken::Refused };
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.empty = None;
         Taken::Piece(Piece { block: i, start, len }, block.memory.clone(), again, ahead)
     }
 
@@ -342,7 +373,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, empty: None, since: crate::host::now_ms() });
         i
     }
 
@@ -379,11 +410,17 @@ impl<B: Clone> Pool<B> {
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+            for place in &mut self.blocks {
+                if let Some(block) = place
+                    && block.free.whole(BLOCK)
+                {
+                    let since = *block.empty.get_or_insert(now);
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most && now.saturating_sub(since) >= self.hold {
+                        // (Behind the lists that run and those recorded and not sent: they may still read it.)
+                        if let Some(block) = place.take() {
+                            crate::host::retire(block.memory);
+                        }
                     }
                 }
             }
@@ -392,6 +429,20 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    /// Blocks and the bytes free in them, by how much of each is taken: nothing, up to a quarter, a half,
+    /// three quarters, more. (Pieces that still rest count as taken.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn census(&self) -> [(usize, u64); 5] {
+        let mut by = [(0, 0); 5];
+        for block in self.blocks.iter().flatten() {
+            let free: u64 = block.free.0.values().sum();
+            let (n, bytes) = &mut by[(BLOCK - free).div_ceil(BLOCK / 4) as usize];
+            *n += 1;
+            *bytes += free;
+        }
+        by
     }
 }
 
@@ -488,7 +539,7 @@ fn grow_unlocked() -> bool {
 /// ([`grow_unlocked`]). One block at a time is made for want of room: a
 /// thread that needs one while another makes it waits for that one
 /// (`grown`). `blocks` is set to the pool's blocks after each change.
-fn take_unlocked<B: Clone>(
+fn take_unlocked<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     grown: &Condvar,
     blocks: &AtomicUsize,
@@ -534,7 +585,7 @@ fn take_unlocked<B: Clone>(
 /// Makes a block of `pool` with its lock not held, the maker counted in
 /// [`Pool::growing`] by the caller, and adds it. Gives back the lock, held
 /// since then, and whether a block was made.
-fn grow_outside<B: Clone>(
+fn grow_outside<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     grown: &Condvar,
     blocks: &AtomicUsize,
@@ -599,6 +650,69 @@ fn take_staging(len: u64, make: impl FnMut() -> Option<Upload>) -> Option<(Piece
     taken
 }
 
+/// Diagnostics: nanoseconds of the parts of making a texture's host copy, all threads, since the start; the last
+/// counts the copies made ([`part`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) static MAKING: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Their names.
+#[cfg(feature = "diagnostics")]
+pub(crate) const MAKING_NAMES: [&str; 9] =
+    ["its levels and source", "its description", "asking its size", "its place", "the driver", "its way back", "noting it", "the rest", "this build's counters"];
+
+/// Whether what making a texture asks again and again is remembered (`LEONIDA_TEXTURE_MAKE_QUICK`, on): the driver's
+/// answer for a description ([`allocation`]), and what found no place in a block ([`Ranges::take`]). Every texture
+/// lies where it would without.
+pub(crate) fn quick() -> bool {
+    crate::toggled!("LEONIDA_TEXTURE_MAKE_QUICK")
+}
+
+/// Bytes and alignment `device` says a resource of `desc` takes (bytes `u64::MAX`: refused). The answer depends on the
+/// description alone, of which the title has a few hundred.
+pub(crate) fn allocation(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> (u64, u64) {
+    type Sizes = std::collections::HashMap<[u64; 7], (u64, u64)>;
+    static SIZES: std::sync::LazyLock<Mutex<Sizes>> = std::sync::LazyLock::new(Default::default);
+    let ask = || {
+        // SAFETY: a plain query.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+        (info.SizeInBytes, info.Alignment)
+    };
+    if !quick() {
+        return ask();
+    }
+    let two = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
+    let key = [
+        device.as_raw() as u64,
+        desc.Alignment,
+        desc.Width,
+        two(desc.Height, u32::from(desc.DepthOrArraySize) << 16 | u32::from(desc.MipLevels)),
+        two(desc.Format.0 as u32, desc.Dimension.0 as u32),
+        two(desc.SampleDesc.Count, desc.SampleDesc.Quality),
+        two(desc.Layout.0 as u32, desc.Flags.0 as u32),
+    ];
+    if let Some(&known) = SIZES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return known;
+    }
+    let answer = ask();
+    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    // (Never near this many; a title that made them up would not fill the memory.)
+    if sizes.len() >= 1 << 16 {
+        sizes.clear();
+    }
+    sizes.insert(key, answer);
+    answer
+}
+
+/// The part of the making `which` of [`MAKING`] ends here, the next begins.
+#[inline]
+pub(crate) fn part(_which: usize, _since: &mut std::time::Instant) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let now = std::time::Instant::now();
+        MAKING[_which].fetch_add((now - *_since).as_nanos() as u64, Ordering::Relaxed);
+        *_since = now;
+    }
+}
+
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 /// Blocks of textures now, kept beside the pool so that [`texture_room`]
@@ -615,6 +729,13 @@ pub(crate) fn texture_room() -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
     [&TEXTURE_BLOCKS, &STAGING_BLOCKS].map(|blocks| blocks.load(Ordering::Relaxed) as u64 * (BLOCK >> 20))
+}
+
+/// For the memory line: [`Pool::census`] of the blocks of textures, and the bytes resting in them.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> ([(usize, u64); 5], u64) {
+    let pool = lock(&TEXTURES);
+    (pool.census(), pool.resting.iter().map(|(_, piece)| piece.len).sum())
 }
 
 /// For the memory line: blocks made (times, ms in all, longest ms) and the
@@ -817,19 +938,20 @@ pub(crate) unsafe fn texture(
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
+    let mut since = std::time::Instant::now();
     let mut d = unsafe { *desc };
     d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    let (mut bytes, mut alignment) = allocation(device, &d);
+    if bytes == u64::MAX || alignment != d.Alignment {
         d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        (bytes, alignment) = allocation(device, &d);
     }
-    if info.SizeInBytes == u64::MAX {
+    if bytes == u64::MAX {
         return None;
     }
+    part(2, &mut since);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_texture(info.SizeInBytes, info.Alignment.max(1), || {
+    let (piece, heap, again) = take_texture(bytes, alignment.max(1), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -854,15 +976,19 @@ pub(crate) unsafe fn texture(
         }
         heap
     })?;
+    part(3, &mut since);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    part(4, &mut since);
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
+            part(5, &mut since);
             made_now(&made);
+            part(6, &mut since);
             #[cfg(feature = "diagnostics")]
             {
                 crate::census::placed(&made, "textures in blocks");
@@ -882,6 +1008,7 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
+            part(8, &mut since);
             Some(made)
         }
         _ => {
@@ -907,6 +1034,68 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// What is remembered of a block ([`quick`]) changes no place: against a plain look through the gaps.
+    #[test]
+    fn a_place_is_the_lowest_whatever_was_refused_before() {
+        let mut r = Ranges::new(1 << 20);
+        let (mut held, mut seed, mut refused) = (Vec::new(), 88172645463325252u64, 0);
+        for _ in 0..40_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed % 5 < 2 && !held.is_empty() {
+                let (start, len) = held.swap_remove((seed >> 8) as usize % held.len());
+                r.give(start, len);
+                continue;
+            }
+            let align = [1, 512, 4096, 65536][(seed >> 8) as usize % 4];
+            let len = 1 + (seed >> 16) % 60_000;
+            let lowest = r.0.iter().find_map(|(&s, &n)| {
+                let at = s.next_multiple_of(align);
+                (at + len <= s + n).then_some(at)
+            });
+            assert_eq!(r.take(len, align), lowest);
+            match lowest {
+                Some(at) => held.push((at, len)),
+                None => refused += 1,
+            }
+        }
+        assert!(refused > 1000, "{refused}");
+    }
+
+    /// A remembered answer is the driver's, for descriptions that differ in one field each.
+    #[test]
+    fn remembered_sizes_are_the_drivers() {
+        let Some(host) = crate::host::host() else { return };
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let all = [
+            base,
+            D3D12_RESOURCE_DESC { Width: 512, ..base },
+            D3D12_RESOURCE_DESC { Height: 1024, ..base },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..base },
+            D3D12_RESOURCE_DESC { MipLevels: 5, ..base },
+            D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28), ..base },
+            D3D12_RESOURCE_DESC { Alignment: 4096, ..base },
+            D3D12_RESOURCE_DESC { Alignment: 4096, Width: 64, Height: 64, ..base },
+        ];
+        for _ in 0..2 {
+            for d in &all {
+                // SAFETY: a plain query.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*d]) };
+                assert_eq!(allocation(&host.device, d), (info.SizeInBytes, info.Alignment));
+            }
+        }
     }
 
     #[test]
@@ -949,6 +1138,41 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn the_census_puts_blocks_where_they_are_filled_to() {
+        let mut pool = Pool::new(SPARE_KEPT);
+        pool.add(0, 0);
+        for len in [BLOCK / 4, BLOCK / 2, BLOCK / 2 + 4096, BLOCK] {
+            let i = pool.add(1, 0);
+            assert_eq!(pool.blocks[i].as_mut().unwrap().free.take(len, 1), Some(0));
+        }
+        let quarter = BLOCK / 4;
+        assert_eq!(pool.census(), [(1, BLOCK), (1, 3 * quarter), (1, 2 * quarter), (1, 2 * quarter - 4096), (1, 0)]);
+    }
+
+    #[test]
+    fn an_empty_block_past_those_kept_stays_a_while() {
+        let mut pool = Pool::new(SPARE_KEPT);
+        pool.hold = 100;
+        for i in 0..3 {
+            pool.add(i, 0);
+        }
+        pool.reclaim(1000, 1, true);
+        assert_eq!(pool.blocks(), 3);
+        pool.reclaim(1099, 1, true);
+        assert_eq!(pool.blocks(), 3);
+        // One used meanwhile starts anew; the other past those kept goes.
+        let (p, _, _) = pool.take(BLOCK / 2, 1, 1099, || None).unwrap();
+        pool.give_at(p, 1100);
+        pool.reclaim(1100, 0, true);
+        assert_eq!(pool.blocks(), 1);
+        pool.reclaim(1200, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        // Hardly any room: at once.
+        assert_eq!(hold(Some([100, 97, 0, 0])), 0);
+        assert_ne!(hold(Some([100, 96, 0, 0])), 0);
     }
 
     #[test]

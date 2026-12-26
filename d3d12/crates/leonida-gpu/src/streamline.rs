@@ -2012,13 +2012,18 @@ impl Sl {
     }
 
     /// `slDLSSGGetState(viewport, state, options)`. Pass `None` for the cheap per-frame query.
-    pub fn dlssg_get_state(&self, viewport: &ViewportHandle, options: Option<&DLSSGOptions>) -> Result<DLSSGState, SlResult> {
+    /// `eWarnOutOfVRAM` is a warning (the process is over the budget the system gives it), not a
+    /// failure: the state comes with it, as far as Streamline filled it.
+    pub fn dlssg_get_state(&self, viewport: &ViewportHandle, options: Option<&DLSSGOptions>) -> Result<(DLSSGState, SlResult), SlResult> {
         let f = self.slDLSSGGetState.ok_or(MISSING_FUNCTION)?;
         let mut state = DLSSGState::default();
         let opts = options.map_or(ptr::null(), |o| o as *const DLSSGOptions);
         // SAFETY: valid references / out struct.
-        unsafe { f(viewport, &mut state, opts) }.ok()?;
-        Ok(state)
+        let result = unsafe { f(viewport, &mut state, opts) };
+        if result != SlResult::eWarnOutOfVRAM {
+            result.ok()?;
+        }
+        Ok((state, result))
     }
 
     // ---- Reflex -----------------------------------------------------------------------------

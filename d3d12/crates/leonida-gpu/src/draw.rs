@@ -444,6 +444,292 @@ pub(crate) fn view_heap_gone(at: usize) {
     drop(AHEAD_RECORDING.write().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// That many slots due are a backlog of the texture pass ([`State::heap_textures`]).
+const BACKLOG: usize = 1024;
+
+/// A backlog that lasts this long is a scene's first minutes or a loading screen, not a cut or a turn of the camera:
+/// only then does the pass get the long time it had always.
+const BACKLOG_LASTS_MS: u64 = 1000;
+
+/// The milliseconds a frame's texture pass may take in play (`LEONIDA_TEXTURE_PLAY_SPAN=1`; off: 250, and 750 with a
+/// backlog, as before). A cut of the camera makes 1,000 to 4,000 slots due at once, some 40 us each: done in one frame
+/// they hold it up by 70 to 220 ms. Off, because it only moved that work (25 Dec 2026, three starts with a limit and two
+/// without): what was left waiting, the pass before a bake had to do whole, up to 390 ms in one frame, and frames over
+/// 100 ms came as often. To be worth it the work itself must cost less there.
+const PLAY_SPAN_MS: u64 = 25;
+
+/// Slots of the texture pass whose work is prepared at a time ([`beforehand`]), the fewest worth it, and the bytes of
+/// title memory whose textures are made for one such group at most (the pass asks for room that often).
+const GROUP: usize = 256;
+const GROUP_LEAST: usize = 48;
+const GROUP_BYTES: u64 = 32 << 20;
+
+/// Threads that prepare a group, the one that asks among them: a quarter of the PC's, four at most (1: none help).
+fn helpers() -> usize {
+    static HELPERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HELPERS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 4)))
+}
+
+/// The helpers of [`shared_out`]: threads that stay, as ones started for each group came late on a busy PC (4 ms a group
+/// with next to nothing to do, 25 Dec 2026).
+mod helping {
+    use std::sync::{Condvar, Mutex, MutexGuard, Once};
+
+    /// The work under way, called by each helper that comes in time.
+    #[derive(Clone, Copy)]
+    struct Work(*const (dyn Fn() + Sync));
+    // SAFETY: what it points to may be called from any thread, and lives until [`with`] has seen every helper leave.
+    unsafe impl Send for Work {}
+
+    struct Now {
+        work: Option<Work>,
+        /// Counts the works, so that a helper takes part in each once.
+        count: u64,
+        inside: usize,
+        panicked: bool,
+    }
+
+    static NOW: Mutex<Now> = Mutex::new(Now { work: None, count: 0, inside: 0, panicked: false });
+    static COME: Condvar = Condvar::new();
+    static GONE: Condvar = Condvar::new();
+
+    fn now() -> MutexGuard<'static, Now> {
+        NOW.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn helper() {
+        crate::cores::keep_helper_on_fast_cores("texture helpers");
+        let mut done = 0;
+        let mut at = now();
+        loop {
+            let Some(work) = at.work.filter(|_| at.count != done) else {
+                at = COME.wait(at).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            done = at.count;
+            at.inside += 1;
+            drop(at);
+            // SAFETY: counted as inside while the work was there: [`with`] waits for this call to end.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)() }));
+            at = now();
+            at.panicked |= ended.is_err();
+            at.inside -= 1;
+            if at.inside == 0 {
+                GONE.notify_all();
+            }
+        }
+    }
+
+    /// Calls `work` here, and at the same time in each of `others` helpers that comes before this call is done; one that
+    /// comes later is not waited for. While another thread has them, here alone.
+    pub(super) fn with(others: usize, work: &(dyn Fn() + Sync)) {
+        /// Takes the work away and waits for those inside, also when `work` panics here.
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                let mut at = now();
+                at.work = None;
+                while at.inside > 0 {
+                    at = GONE.wait(at).unwrap_or_else(|e| e.into_inner());
+                }
+                let panicked = std::mem::take(&mut at.panicked);
+                drop(at);
+                if panicked && !std::thread::panicking() {
+                    panic!("a texture helper panicked");
+                }
+            }
+        }
+        static BUSY: Mutex<()> = Mutex::new(());
+        let busy = match BUSY.try_lock() {
+            Ok(busy) => Some(busy),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if others == 0 || busy.is_none() {
+            return work();
+        }
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            for n in 0..others {
+                let _ = std::thread::Builder::new().name(format!("texture helper {n}")).spawn(helper);
+            }
+        });
+        let shared: *const (dyn Fn() + Sync + '_) = work;
+        // SAFETY: the lifetime alone is left out; `Over` ends every use before `work` does.
+        let shared: *const (dyn Fn() + Sync + 'static) = unsafe { std::mem::transmute(shared) };
+        {
+            let mut at = now();
+            at.work = Some(Work(shared));
+            at.count += 1;
+        }
+        let over = Over;
+        COME.notify_all();
+        work();
+        drop(over);
+        drop(busy);
+    }
+}
+
+/// Calls `f` with each of `0..n` once, from this thread and `threads - 1` helpers ([`helping`]); what it gave, in no
+/// order.
+fn shared_out<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> Option<T> + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let all = std::sync::Mutex::new(Vec::new());
+    helping::with(threads - 1, &|| {
+        let mut out = Vec::new();
+        loop {
+            let from = next.fetch_add(4, Ordering::Relaxed);
+            if from >= n {
+                break;
+            }
+            out.extend((from..(from + 4).min(n)).filter_map(&f));
+        }
+        all.lock().unwrap_or_else(|e| e.into_inner()).append(&mut out);
+    });
+    all.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What [`beforehand`] found out for a slot.
+struct Prepared {
+    resource: usize,
+    first: u32,
+    /// Its memory's place and look, read before `same` was: what the title writes later is a change to the next look.
+    look: Option<((u64, u64), u64)>,
+    /// [`crate::texture::unchanged`].
+    same: bool,
+}
+
+/// The dear parts of the texture pass for a group of its slots, by several threads (`LEONIDA_TEXTURE_HELPERS`): the host
+/// copies of placed textures that have none are made, the looks of their memory taken, and those the host copy holds
+/// already read whole. The pass then does all it did, in its order, and finds these done. Placed textures alone: their
+/// resources stay, a texture object may be released meanwhile.
+///
+/// Three street starts on a stand-in 8 GB card, switched every 7 s (25 Dec 2026): passes that make 300 textures or more
+/// 93 -> 68 ms per 1,000, passes over 100 ms 28 -> 6, frames over 100 ms 62 -> 35, over 150 ms 14 -> 2.
+fn beforehand(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[(u32, u64)],
+    bytes: u64,
+) -> std::collections::HashMap<u32, Prepared> {
+    let threads = helpers();
+    // (Read here: the title's heap is not for several threads.)
+    let slots: Vec<(u32, Option<u64>)> = slots.iter().map(|&(index, _)| (index, heap.handle(index))).collect();
+    // First every slot says from which level on it shows its texture, so that each is made once, with all of them.
+    let found = shared_out(slots.len(), threads, |n| {
+        let (index, handle) = slots[n];
+        // (Looked at again, most of them unchanged: the pass's own look is less.)
+        if host.texture_slot_checked(index).is_some() {
+            return None;
+        }
+        let view = handle.and_then(crate::descriptor::view)?;
+        let View::Placed(false, desc, shown) = &view else { return None };
+        let address = u64::from(shown[10]) | u64::from(shown[11]) << 32;
+        let first = crate::resource::first_mip(shown);
+        let len = crate::resource::placed_bytes_from(desc, first).unwrap_or(1);
+        let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+        if mapped == 0 || mapped < len && mapped <= host.texture_slot_mapped(index) {
+            return None;
+        }
+        match crate::descriptor::host::placed_texture(&view)? {
+            View::Shader(resource, _) => Some((index, resource, first, mapped)),
+            _ => None,
+        }
+    });
+    let taken = AtomicU64::new(0);
+    shared_out(found.len(), threads, |n| {
+        let (index, resource, first, mapped) = found[n];
+        let this = resource as This;
+        if crate::resource::host_waits(this)
+            && (taken.fetch_add(mapped, Ordering::Relaxed) >= bytes || crate::residency::upload_refused())
+        {
+            return None;
+        }
+        let texture = crate::resource::host_resource(this)?;
+        if !crate::texture::title_written(texture) {
+            return None;
+        }
+        let look = if heap_recheck() && print_first() {
+            crate::texture::title_span(this, first).map(|(at, len)| ((at, len), crate::texture::fingerprint(at, len)))
+        } else {
+            None
+        };
+        let same = !crate::texture::is_staged(this) && crate::texture::unchanged(this, first);
+        Some((index, Prepared { resource, first, look, same }))
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Diagnostics: where a pass over the textures picked by index spends its time, told when one took 20 ms or more
+/// (one of 194 ms held up a frame of 315 ms at a cut of the camera, 25 Dec 2026).
+struct Laps {
+    #[cfg(feature = "diagnostics")]
+    began: std::time::Instant,
+    #[cfg(feature = "diagnostics")]
+    last: (usize, std::time::Instant),
+    #[cfg(feature = "diagnostics")]
+    parts: [(u32, u64); 11],
+    /// [`crate::pool::MAKING`] when it began.
+    #[cfg(feature = "diagnostics")]
+    making: [u64; 10],
+    bytes: u64,
+}
+
+impl Laps {
+    fn new() -> Self {
+        #[cfg(feature = "diagnostics")]
+        let now = std::time::Instant::now();
+        Laps {
+            #[cfg(feature = "diagnostics")]
+            began: now,
+            #[cfg(feature = "diagnostics")]
+            last: (0, now),
+            #[cfg(feature = "diagnostics")]
+            parts: [(0, 0); 11],
+            #[cfg(feature = "diagnostics")]
+            making: crate::pool::MAKING.each_ref().map(|n| n.load(Ordering::Relaxed)),
+            bytes: 0,
+        }
+    }
+
+    /// The part under way ends and `part` begins.
+    #[inline]
+    fn at(&mut self, _part: usize) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = std::time::Instant::now();
+            let sum = &mut self.parts[self.last.0];
+            *sum = (sum.0 + 1, sum.1 + (now - self.last.1).as_nanos() as u64);
+            self.last = (_part, now);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Laps {
+    fn drop(&mut self) {
+        let took = self.began.elapsed().as_secs_f64() * 1e3;
+        if took < 20.0 {
+            return;
+        }
+        self.at(0);
+        const NAMES: [&str; 11] = [
+            "before the slots", "looks again", "what is mapped", "the slot's view", "its look", "the whole read",
+            "taken for ahead", "recorded here", "after", "the host texture", "by several threads",
+        ];
+        let text: Vec<String> =
+            NAMES.iter().zip(self.parts).map(|(name, (n, ns))| format!("{name} {:.1} ({n})", ns as f64 / 1e6)).collect();
+        tracing::info!("a long pass over textures picked by index: {took:.1} ms, {:.1} MB uploaded; ms (times): {}", self.bytes as f64 / 1e6, text.join(", "));
+        let mut spent: [u64; 10] = std::array::from_fn(|i| crate::pool::MAKING[i].load(Ordering::Relaxed) - self.making[i]);
+        // (The description's holds the pool's six.)
+        spent[1] = spent[1].saturating_sub(spent[2..7].iter().sum::<u64>() + spent[8]);
+        let text: Vec<String> =
+            crate::pool::MAKING_NAMES.iter().zip(spent).map(|(name, ns)| format!("{name} {:.1}", ns as f64 / 1e6)).collect();
+        tracing::info!("in it, by all threads, host copies made: {}; ms: {}; quick {}; helpers {}", spent[9], text.join(", "), crate::pool::quick(), crate::toggled!("LEONIDA_TEXTURE_HELPERS"));
+    }
+}
+
 /// Which passes a list ahead of a frame records ([`record_passes_ahead_part`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AheadPart {
@@ -1956,6 +2242,50 @@ impl<T> HeapRanges<T> {
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.0.iter().flatten()
+    }
+}
+
+#[cfg(test)]
+mod shared_out_tests {
+    /// Asked by several threads at once, over and over: each gets all of its own.
+    #[test]
+    fn several_ask_at_once() {
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                s.spawn(move || {
+                    for round in 0..2000 {
+                        let mut out = super::shared_out(40, 4, |i| Some(i * 4 + k + round * 1000));
+                        out.sort_unstable();
+                        assert_eq!(out, (0..40).map(|i| i * 4 + k + round * 1000).collect::<Vec<_>>());
+                    }
+                });
+            }
+        });
+    }
+
+    /// A panic in the work comes out of the call, and the next work is done.
+    #[test]
+    fn a_panic_comes_out() {
+        let ended = std::panic::catch_unwind(|| super::shared_out(64, 4, |i| if i == 40 { panic!("meant") } else { Some(i) }));
+        assert!(ended.is_err());
+        assert_eq!(super::shared_out(64, 4, Some).len(), 64);
+    }
+
+    /// Every number once, what is refused left out, by any count of threads.
+    #[test]
+    fn each_is_done_once() {
+        for threads in 1..=4 {
+            for n in [0, 1, 3, 4, 5, 257] {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let mut out = super::shared_out(n, threads, |i| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (i % 3 != 1).then_some(i)
+                });
+                out.sort_unstable();
+                assert_eq!(out, (0..n).filter(|i| i % 3 != 1).collect::<Vec<_>>());
+                assert_eq!(calls.into_inner(), n);
+            }
+        }
     }
 }
 
@@ -4495,6 +4825,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        let mut laps = Laps::new();
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `LEONIDA_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -4619,16 +4950,32 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("LEONIDA_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let span_asked = *SPAN_MS
+            .get_or_init(|| std::env::var("LEONIDA_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()));
+        // How long there has been a backlog, in milliseconds (none: `None`).
+        static BACKLOG_SINCE: AtomicU64 = AtomicU64::new(0);
+        let backlog = if on_time < BACKLOG {
+            BACKLOG_SINCE.store(0, Ordering::Relaxed);
+            None
+        } else {
+            let since = match BACKLOG_SINCE.load(Ordering::Relaxed) {
+                0 => {
+                    BACKLOG_SINCE.store(now.max(1), Ordering::Relaxed);
+                    now
+                }
+                since => since,
+            };
+            Some(now.saturating_sub(since))
+        };
+        let in_play = span_asked.is_none() && crate::asked!("LEONIDA_TEXTURE_PLAY_SPAN") && backlog.unwrap_or(0) < BACKLOG_LASTS_MS;
+        let span = std::time::Duration::from_millis(span_asked.unwrap_or(if in_play { PLAY_SPAN_MS } else { 250 }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `LEONIDA_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= BACKLOG && !in_play { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -4657,10 +5004,29 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        let help = helpers() > 1
+            && crate::toggled!("LEONIDA_TEXTURE_HELPERS")
+            // (Not `limited_host_ram`: that is every PC our start script starts, and a group takes little.)
+            && !crate::residency::pressured();
+        let mut prepared = std::collections::HashMap::new();
+        // Textures of the group uploaded since it was prepared: what was found of their contents is past.
+        let mut brought = std::collections::HashSet::new();
+        for (n, &(index, write)) in due.iter().enumerate() {
+            laps.at(1);
+            let spent = SPENT.load(Ordering::Relaxed);
+            if spent >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
+            }
+            if help && n % GROUP == 0 {
+                prepared.clear();
+                brought.clear();
+                let group = &due[n..due.len().min(n + GROUP)];
+                if room && group.len() >= GROUP_LEAST && !crate::residency::upload_refused() {
+                    laps.at(10);
+                    prepared = beforehand(heap, host, group, GROUP_BYTES.min(bytes_at_most - spent));
+                    laps.at(1);
+                }
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -4820,6 +5186,7 @@ impl State {
                     );
                 }
             }
+            laps.at(2);
             let mut partly = None;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
@@ -4913,6 +5280,7 @@ impl State {
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
+            laps.at(3);
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
@@ -4947,6 +5315,7 @@ impl State {
                 served = false;
                 break;
             }
+            laps.at(9);
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -4980,6 +5349,7 @@ impl State {
             // through a table: they upload it, and check it at every
             // submission that samples it.
             let tabled = crate::texture::is_staged(resource);
+            laps.at(4);
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
@@ -4987,7 +5357,11 @@ impl State {
             };
             // What the memory looks like, read before the upload reads it (`LEONIDA_HEAP_PRINT_FIRST=0`: after it, as
             // before): what the title writes meanwhile is then a change to the next look.
-            let before = if heap_recheck() && print_first() {
+            let ready: Option<&Prepared> =
+                prepared.get(&index).filter(|p| p.resource == resource as usize && p.first == first);
+            let before = if let Some(look) = ready.and_then(|p| p.look) {
+                Some(look)
+            } else if heap_recheck() && print_first() {
                 crate::texture::title_span(resource, first).map(|(at, len)| ((at, len), crate::texture::fingerprint(at, len)))
             } else {
                 None
@@ -4996,7 +5370,12 @@ impl State {
                 Some((span, print)) if span == (at, len) => print,
                 _ => crate::texture::fingerprint(at, len),
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            laps.at(5);
+            let same = !tabled
+                && match ready.filter(|p| p.look.is_some() && !brought.contains(&p.resource)) {
+                    Some(p) => p.same,
+                    None => crate::texture::unchanged(resource, first),
+                };
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), upload_key, heap.handle(index)) {
@@ -5029,8 +5408,10 @@ impl State {
                 }
                 continue;
             }
+            brought.insert(resource as usize);
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
+            laps.at(6);
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
@@ -5046,6 +5427,7 @@ impl State {
                     crate::texture::ahead::send(job);
                 }
             }
+            laps.at(7);
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -5110,6 +5492,7 @@ impl State {
                 crate::host::log_removal_context();
                 return false;
             }
+            laps.at(8);
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
@@ -5143,6 +5526,7 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            laps.bytes += bytes;
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
@@ -5258,6 +5642,8 @@ impl State {
             // (Copies only: nothing bound changes.)
             crate::xworld::before_dispatch(list, &p.name, [x, y, z]);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::taa::note(&p.name);
         crate::drops::begin();
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5334,8 +5720,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let timed = crate::host::progtime::begin(list);
+        let marked = crate::hang::begin(&list.list, crate::hang::Kind::Dispatch, [x, y, z], &p.name);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::hang::end(&list.list, marked);
         #[cfg(feature = "diagnostics")]
         if let Some(stage) = p.stages.first() {
             crate::host::progtime::end(list, timed, &stage.shader.hash);
@@ -5771,8 +6159,10 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    let marked = self.marked(list, crate::hang::Kind::Mesh, [x, 1, 1]);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    crate::hang::end(&list.list, marked);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false, mode);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5786,6 +6176,15 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// `crate::hang::begin` for a draw with the bound pipeline.
+    fn marked(&self, list: &HostList, kind: crate::hang::Kind, size: [u32; 3]) -> Option<u32> {
+        if !crate::hang::on() {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+        crate::hang::begin(&list.list, kind, size, pipeline.as_ref().map_or("", |p| &p.name))
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -6253,8 +6652,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _span_new = dprof::span(13);
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false, title: title_first });
+            // (Noted only in a run that asks for the experiment: a hashed insert for every table made.)
             #[cfg(feature = "diagnostics")]
-            self.stale_tables.insert((std::ptr::from_ref(plan) as usize, slot), first);
+            if crate::ab::bit("LEONIDA_EXP_STALE_TABLES").is_some() {
+                self.stale_tables.insert((std::ptr::from_ref(plan) as usize, slot), first);
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -6351,6 +6753,17 @@ impl State {
                     Some(View::Constant(address, size)) => {
                         #[cfg(feature = "diagnostics")]
                         let _span_c = dprof::span(16);
+                        // The upscaler's settings with some words changed (`crate::taa`).
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let changes = crate::taa::changes(size);
+                            if !changes.is_empty()
+                                && let Some((buffer, gpu)) = list.constants_changed(address as *const u8, size as usize, &changes)
+                            {
+                                host.constant_at(index, &buffer, gpu, size);
+                                continue;
+                            }
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -6545,11 +6958,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances} topology {}", self.topology), false));
+            let marked = self.marked(list, crate::hang::Kind::Draw, [count, instances, 0]);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::hang::end(&list.list, marked);
             // BTA (17 Dec): Series X full detail: the tonemap again at the output size (crate::xworld).
             #[cfg(windows)]
             if crate::xworld::on()
@@ -6688,11 +7103,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let marked = self.marked(list, crate::hang::Kind::Indexed, [indices, instances, 0]);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::hang::end(&list.list, marked);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -7379,6 +7796,7 @@ impl State {
         let emptied = false;
         #[cfg(feature = "diagnostics")]
         let timed = if kind == DISPATCH { crate::host::progtime::begin(list) } else { None };
+        let marked = crate::hang::begin(&list.list, crate::hang::Kind::Indirect, [kind, max, 0], &p.name);
         if !emptied {
             // SAFETY: an open list with everything set; the scratch buffer and
             // host copies are kept alive by the list, and the signature is cached.
@@ -7393,6 +7811,7 @@ impl State {
                 )
             };
         }
+        crate::hang::end(&list.list, marked);
         #[cfg(feature = "diagnostics")]
         if let Some(stage) = p.stages.first() {
             crate::host::progtime::end(list, timed, &stage.shader.hash);
@@ -8049,7 +8468,7 @@ fn table_recheck_skip() -> bool {
 }
 
 /// Since the last line, with [`table_recheck_skip`]: entries left as the list had them, entries brought
-/// up to date and noted so.
+/// up to date and noted so (added 256 at a time per thread).
 pub(crate) static RECHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// With [`table_recheck_skip`]: the entry at `handle`, read by a shader, as the tables made afresh have
@@ -8066,7 +8485,7 @@ fn rechecked(list: &HostList, recording: u64, handle: u64) -> Option<bool> {
         if listed.ready.2 {
             TESTED_DEPTH.set((tested.0, true));
         }
-        RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+        rechecked_counted(false);
         return Some(listed.aliased);
     }
     let view = crate::descriptor::view(handle)?;
@@ -8079,7 +8498,7 @@ fn rechecked(list: &HostList, recording: u64, handle: u64) -> Option<bool> {
         listed.ready = (list.epoch(), tested.0, depth);
         listed.aliased = aliased;
         crate::descriptor::host::note_listed(recording, words, listed);
-        RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+        rechecked_counted(true);
     }
     Some(aliased)
 }
@@ -8388,22 +8807,43 @@ pub(crate) static ENTRY_ONCE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::ne
 
 fn entry_once_counted(known: bool) {
     thread_local! {
-        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+        static LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
     }
-    LOCAL.with(|local| {
-        let (mut done, mut found) = local.get();
-        if known {
-            found += 1;
-        } else {
-            done += 1;
+    LOCAL.with(|local| tally(local, &ENTRY_ONCE, usize::from(known)));
+}
+
+/// One more of `which` of `to`, by this thread's own counts, which go there 256 at a time: a count every translating
+/// thread writes at every entry moves its cache line between them each time.
+fn tally(local: &std::cell::Cell<[u32; 2]>, to: &[AtomicU64; 2], which: usize) {
+    let mut n = local.get();
+    n[which] += 1;
+    if n[0] + n[1] >= 256 {
+        for (to, n) in to.iter().zip(&mut n) {
+            to.fetch_add(u64::from(std::mem::take(n)), Ordering::Relaxed);
         }
-        if done + found >= 256 {
-            ENTRY_ONCE[0].fetch_add(u64::from(done), Ordering::Relaxed);
-            ENTRY_ONCE[1].fetch_add(u64::from(found), Ordering::Relaxed);
-            (done, found) = (0, 0);
-        }
-        local.set((done, found));
-    });
+    }
+    local.set(n);
+}
+
+#[cfg(test)]
+#[test]
+fn a_threads_own_counts_reach_the_shared_ones() {
+    let (local, to) = (std::cell::Cell::new([0; 2]), [AtomicU64::new(0), AtomicU64::new(0)]);
+    for i in 0..256 * 3 + 5 {
+        tally(&local, &to, usize::from(i % 4 == 0));
+    }
+    let [a, b] = local.get();
+    assert_eq!(a + b, 5);
+    assert_eq!(to[0].load(Ordering::Relaxed) + u64::from(a), 579);
+    assert_eq!(to[1].load(Ordering::Relaxed) + u64::from(b), 194);
+}
+
+/// See [`RECHECKED`].
+fn rechecked_counted(made: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    LOCAL.with(|local| tally(local, &RECHECKED, usize::from(made)));
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

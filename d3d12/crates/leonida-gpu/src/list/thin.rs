@@ -322,8 +322,13 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let took = began.elapsed();
+            #[cfg(feature = "diagnostics")]
+            if timed_by_chunk() {
+                crate::copystat::recorded_many(took, calls);
+            }
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(took.as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -400,12 +405,26 @@ fn parked(i: usize, threads: usize) -> bool {
     n > 0 && n < threads && i + n >= threads && crate::asked!("LEONIDA_THIN_PARK")
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static BY_CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread translates recordings, whose list calls are timed a chunk at a time and not one by one (one by
+/// one for a timeline, which shows each).
+#[cfg(feature = "diagnostics")]
+pub(super) fn timed_by_chunk() -> bool {
+    BY_CHUNK.get()
+}
+
 fn start() {
     let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");
             crate::queue::no_drain_here();
+            #[cfg(feature = "diagnostics")]
+            BY_CHUNK.set(!crate::timeline::on());
             loop {
                 if parked(i, threads) {
                     std::thread::sleep(std::time::Duration::from_millis(2));

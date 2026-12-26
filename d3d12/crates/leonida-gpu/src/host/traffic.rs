@@ -13,6 +13,8 @@ use std::sync::Mutex;
 struct Moved {
     bytes: [u64; 2],
     pieces: [HashSet<u32>; 2],
+    /// Ranges sent up.
+    ranges: u64,
 }
 
 pub(super) const UP: usize = 0;
@@ -31,6 +33,7 @@ pub(super) fn moved(way: usize, span: (u64, u64), ranges: impl Iterator<Item = (
     let mut last = u32::MAX;
     for (from, to) in ranges.filter(|r| r.0 < r.1) {
         m.bytes[way] += (to - from) as u64;
+        m.ranges += u64::from(way == UP);
         let (first, end) = ((from >> 16) as u32, ((to - 1) >> 16) as u32);
         if (first, end) != (last, last) {
             m.pieces[way].extend(first..=end);
@@ -66,6 +69,36 @@ pub(super) fn line(frames: f64) {
                 d[2] as f64 / frames.max(1.0),
                 d[3] as f64 / frames.max(1.0),
                 100.0 * d[3] as f64 / d[2].max(1) as f64,
+            );
+        }
+    }
+    {
+        // Windows over a 4 MiB line, and of them those whose lower half shaders write in the cell's own window.
+        let mut sums = [(0u64, 0u64, 0u64); 3];
+        for (span, m) in &all {
+            let kind = match crate::shadow::over_line(*span) {
+                false => 0,
+                true => 1 + usize::from(crate::shadow::cell_written(span.0)),
+            };
+            let s = &mut sums[kind];
+            *s = (s.0 + 1, s.1 + m.ranges, s.2 + m.bytes[UP]);
+        }
+        let f = frames.max(1.0);
+        tracing::info!(
+            "sent up per frame by kind of copy: over no line {} copies {:.0} ranges {:.2} MB; over a 4 MiB line, still {} copies \
+             {:.0} ranges {:.2} MB, written by shaders {} copies {:.0} ranges {:.2} MB",
+            sums[0].0, sums[0].1 as f64 / f, mb(sums[0].2), sums[1].0, sums[1].1 as f64 / f, mb(sums[1].2), sums[2].0,
+            sums[2].1 as f64 / f, mb(sums[2].2),
+        );
+        // The windows over a line that take the most ranges, and the cells' own windows below and above that line.
+        let mut over: Vec<_> = all.iter().filter(|(span, _)| crate::shadow::over_line(*span)).collect();
+        over.sort_by_key(|(_, m)| std::cmp::Reverse(m.ranges));
+        for ((start, len), m) in over.into_iter().take(6) {
+            let own = crate::shadow::window_state(*start);
+            let (below, above) = (crate::shadow::window_state(start - len / 2), crate::shadow::window_state(start + len / 2));
+            tracing::info!(
+                "  over a line {start:#x}: {:.0} ranges {:.3} MB in {} pieces a frame; (alive, asks, written) own {own:?} below {below:?} above {above:?}",
+                m.ranges as f64 / f, mb(m.bytes[UP]), m.pieces[UP].len(),
             );
         }
     }

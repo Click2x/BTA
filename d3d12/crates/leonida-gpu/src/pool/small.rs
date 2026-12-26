@@ -94,7 +94,7 @@ impl Small {
     }
 }
 
-fn returned<'a, B: Clone>(
+fn returned<'a, B: Clone + 'static>(
     pool: &'a Mutex<Pool<B>>,
     back: &Mutex<Vec<Piece>>,
 ) -> std::sync::MutexGuard<'a, Pool<B>> {
@@ -108,7 +108,7 @@ fn returned<'a, B: Clone>(
 
 /// Driver work happens under `grow` alone. A waiter checks again because
 /// the previous grower may have supplied enough memory for both requests.
-fn take_with<B: Clone>(
+fn take_with<B: Clone + 'static>(
     pool: &Mutex<Pool<B>>,
     back: &Mutex<Vec<Piece>>,
     grow: &Mutex<()>,

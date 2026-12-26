@@ -286,6 +286,24 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// BTA (22 Dec): the places replaced so far. Two threads can fault at one place: the second one's exception comes
+/// here when the first has replaced the instruction, and what stands there now is none of ours to emulate. It was
+/// handed on as an unknown illegal instruction, which ended the title (play-1222-194552, at the start). It is to run
+/// again instead ([`replaced`]).
+static REPLACED: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+/// Notes a place before its bytes change, so that no thread finds them changed and the place unknown.
+fn note_replaced(at: usize) {
+    let mut places = REPLACED.write().unwrap_or_else(|e| e.into_inner());
+    if !places.contains(&at) {
+        places.push(at);
+    }
+}
+
+fn replaced(at: usize) -> bool {
+    REPLACED.read().unwrap_or_else(|e| e.into_inner()).contains(&at)
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -321,6 +339,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
             let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
                 break false;
             };
+            note_replaced(at);
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
             if there == now {
                 break true;
@@ -488,9 +507,28 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // SAFETY: `n` bytes at `rip` are readable.
-    let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    // (A copy, taken again while it changes: another thread may be replacing these bytes.)
+    let take = || {
+        let mut bytes = [0u8; 16];
+        for (k, b) in bytes[..n].iter_mut().enumerate() {
+            // SAFETY: `n` bytes at `rip` are readable.
+            *b = unsafe { (rip as *const u8).add(k).read_volatile() };
+        }
+        bytes
+    };
+    let mut copy = take();
+    for _ in 0..16 {
+        let again = take();
+        if again == copy {
+            break;
+        }
+        copy = again;
+    }
+    let code = &copy[..n];
+    let Some((what, len)) = decode::decode(code) else {
+        // Replaced by another thread since this one faulted: what stands there now runs.
+        return if replaced(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     let len_of_insn = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -515,6 +553,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // SAFETY: the instruction's own bytes, made writable for the patch and restored.
             unsafe {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                    note_replaced(rip);
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
                     VirtualProtect(rip as *const _, len, old, &mut old);
                 }
@@ -767,6 +806,11 @@ mod tests {
                 run();
                 // A second thread that faulted at the same place meanwhile.
                 assert!(patch(at + 6, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
+                context.Rip = at as u64 + 6;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION, "replaced meanwhile: it runs again");
+                assert_eq!(context.Rip, at as u64 + 6);
+                context.Rip = at as u64 + 12;
+                assert_eq!(emulate(&mut context), 0, "never replaced: not ours");
                 assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
             }
             assert_eq!(std::slice::from_raw_parts(page.add(46), 3), [0x0f, 0x01, 0xfa]);

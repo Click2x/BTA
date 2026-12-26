@@ -1319,6 +1319,9 @@ struct Hosted {
     /// How many times its host copy was made again after it was let go
     /// ([`favour_reused`]).
     remade: std::sync::atomic::AtomicU32,
+    /// When the sweep last found its idle host copy held by a list or a slot (`crate::host::moment`;
+    /// 0: never, [`ask_again`]).
+    found_held: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -2095,6 +2098,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
+        let mut since = std::time::Instant::now();
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
@@ -2180,6 +2184,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
+        crate::pool::part(0, &mut since);
         let texture = match texture {
             Some(texture) => Ok(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
@@ -2201,6 +2206,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 return None;
             }
         };
+        crate::pool::part(1, &mut since);
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
@@ -2243,6 +2249,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+        crate::pool::part(7, &mut since);
+        #[cfg(feature = "diagnostics")]
+        crate::pool::MAKING[9].fetch_add(1, Relaxed);
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -2701,21 +2710,43 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let gathering = std::time::Instant::now();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    // (Not those just found held, `LEONIDA_SWEEP_HELD_REST`: they are the longest idle, so all of them were
+    // asked again, each under its lock, at every look.)
+    let rest = crate::toggled!("LEONIDA_SWEEP_HELD_REST");
+    let (mut resting, mut held) = (0u64, 0u64);
     if most != u64::MAX {
-        for &at in all.iter() {
+        // Their places first, so that each one's lines are on their way before it is looked at: nearly all of
+        // this walk was waiting for memory (80,000 textures in 7 ms).
+        const AHEAD: usize = 12;
+        let places: Vec<usize> = all.iter().copied().collect();
+        for (i, &at) in places.iter().enumerate() {
+            if rest && let Some(&next) = places.get(i + AHEAD) {
+                // SAFETY: a texture in the table is alive while its lock is held; nothing is read here.
+                unsafe {
+                    let next = next as *const Resource;
+                    fetch_ahead(&raw const (*next).host.used);
+                    fetch_ahead(&raw const (*next).desc);
+                }
+            }
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                if rest && !ask_again(r.host.found_held.load(Relaxed), used, at) {
+                    resting += 1;
+                    continue;
+                }
                 let remade = if favour_reused() { r.host.remade.load(Relaxed) } else { 0 };
                 by_age.push((idle_rank(used, remade), at));
             }
         }
         by_age.sort_unstable();
     }
+    let gathered = gathering.elapsed();
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`LEONIDA_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2736,7 +2767,7 @@ pub(crate) fn let_go_idle() {
     // Lets go of the host copy of the texture at `at` if it has been out of
     // use for `ms` and `frames` and only its title texture holds it: its
     // bytes, if it went.
-    let let_go = |at: usize, ms: u64, frames: u64| -> Option<u64> {
+    let mut let_go = |at: usize, ms: u64, frames: u64| -> Option<u64> {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -2757,8 +2788,19 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                if rest {
+                    r.host.used.store(0, Relaxed);
+                }
                 made.take()
             } else {
+                if made.is_some() {
+                    held += 1;
+                    r.host.found_held.store(crate::host::moment(), Relaxed);
+                } else if rest {
+                    // Nothing to let go until its next use, which says when that was (under this lock). Most of
+                    // the textures asked had long lost their copy: 41,000 of 48,000 a look (25 Dec 2026).
+                    r.host.used.store(0, Relaxed);
+                }
                 None
             }
         };
@@ -2805,6 +2847,13 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if most != u64::MAX {
+        let us = |t: std::time::Duration| t.as_micros() as u64;
+        let counts = [1, us(gathered), us(began.elapsed()), all.len() as u64, by_age.len() as u64, resting, held, went];
+        for (sum, n) in SWEPT_FULL[usize::from(rest)].iter().zip(counts) {
+            sum.fetch_add(n, Relaxed);
+        }
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2913,6 +2962,29 @@ fn favour_reused() -> bool {
 fn idle_rank(used: u64, remade: u32) -> u64 {
     (used & 0xffff_ffff) + u64::from(remade.min(8)) * 200
 }
+
+/// Has the processor fetch the line at `at`, which may be anywhere: nothing is read.
+#[cfg(windows)]
+#[inline]
+fn fetch_ahead<T>(at: *const T) {
+    // SAFETY: a hint only; it never faults.
+    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast()) }
+}
+
+/// Whether the sweep asks an idle texture again that it found held at `found_held` (0: never): once it was
+/// used since (`used`), else after four to seven seconds, by its address, so that they do not all come due at one look.
+#[cfg(any(windows, test))]
+fn ask_again(found_held: u64, used: u64, at: usize) -> bool {
+    found_held == 0
+        || (used & 0xffff_ffff) > (found_held & 0xffff_ffff)
+        || crate::host::long_ago(found_held, 4000 + (at >> 8) as u64 % 4 * 1000, 0)
+}
+
+/// Since the start, looks with the card near its budget, without and with `LEONIDA_SWEEP_HELD_REST`: how many,
+/// microseconds gathering and asking, textures alive, idle ones asked, idle ones left resting, found held, let go.
+#[cfg(windows)]
+pub(crate) static SWEPT_FULL: [[std::sync::atomic::AtomicU64; 8]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
@@ -3047,7 +3119,7 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     // SAFETY: plain queries on a live resource and device.
     unsafe {
         let desc = texture.GetDesc();
-        host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes
+        crate::pool::allocation(&host.device, &desc).0
     }
 }
 
@@ -3549,6 +3621,7 @@ fn hand_out_resource(
             no_room: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             remade: std::sync::atomic::AtomicU32::new(0),
+            found_held: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -4253,6 +4326,17 @@ mod idle_rank_tests {
     /// A texture made again after it was let go stands behind one idle as
     /// long that was not, 20 seconds for each time and 160 at most; the
     /// frame in the moment does not count.
+    #[test]
+    fn a_texture_found_held_rests_until_it_is_used_or_some_seconds_pass() {
+        let now = crate::host::moment();
+        for at in [0usize, 0x100, 0x200, 0x300] {
+            assert!(super::ask_again(0, 5, at));
+            assert!(!super::ask_again(now | 1 << 40, now & 0xffff_ffff, at));
+            // Used after it was found held: idle anew since.
+            assert!(super::ask_again(now | 1 << 40, (now & 0xffff_ffff) + 1, at));
+        }
+    }
+
     #[test]
     fn textures_made_again_are_let_go_later() {
         let moment = |frame: u64, tenths: u64| frame << 32 | tenths;

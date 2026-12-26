@@ -1074,12 +1074,12 @@ mod tests {
                 if i == 1 {
                     assert_eq!(pixel(left + 300, top - 1), behind(left + 300, top - 1));
                 }
-                // The banner is blue, the selected row light, an unselected
+                // The banner is banana yellow, the selected row pink to orange, an unselected
                 // one dark, and outside the menu the backdrop is untouched.
                 let banner = pixel(left + 400, top + 100);
-                assert!(banner[2] > banner[0] + 40, "{i}: {banner:?}");
+                assert!(banner[0] > banner[2] + 40, "{i}: {banner:?}");
                 let selected = pixel(left + 300, top + l.band_top() + 4);
-                assert!(selected[0] > 200 && selected[2] > 200, "{i}: {selected:?}");
+                assert!(selected[0] > 200 && selected[0] > selected[2] + 40, "{i}: {selected:?}");
                 let other = pixel(left + 300, top + l.rows_top + 4);
                 assert!(other[0] < 80, "{i}: {other:?}");
                 assert_eq!(pixel(1500, 900), behind(1500, 900));

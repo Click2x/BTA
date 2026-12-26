@@ -830,6 +830,24 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
+/// For `crate::hang`: what the submitting thread is doing and since when.
+pub(crate) fn submitting_now() -> String {
+    let [phase, lists, since] = [0, 1, 2].map(|i| SUBMITTING[i].load(Ordering::Relaxed));
+    format!(
+        "the submitting thread {} {lists} lists for {} ms; submissions started {} finished {}; gate waited for {}",
+        match phase {
+            0 => "is between submissions, the last of",
+            1 => "prepares",
+            2 => "waits for the card to run",
+            _ => "copies back what was written by",
+        },
+        now_us().saturating_sub(since) / 1000,
+        STARTED.load(Ordering::Relaxed),
+        FINISHED.load(Ordering::Relaxed),
+        gate_pending(),
+    )
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline library's state and the calls running in it,
 /// and the trail.
@@ -1436,6 +1454,69 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A recycled record of a list holds nothing, keeps its memory, and not the memory of a recording far longer.
+    #[test]
+    fn a_recycled_record_is_empty() {
+        let mut d = super::Deferred::default();
+        let fill = |d: &mut super::Deferred, n: usize| {
+            for i in 0..n {
+                d.copies.push(super::Step::Copy(i, i, 4));
+                d.kept_once.insert(i * 64);
+                d.bound.insert(i * 64);
+                d.refreshed.insert((1, i * 64, 64));
+                d.gpu_written.insert((1, i * 64, 64));
+                d.filled.insert((i * 64, 64), 7);
+                d.textures.insert(i * 64);
+            }
+        };
+        fill(&mut d, 1000);
+        (d.budget_zeroed, d.indirect_readable) = (true, 5);
+        d.shader_spans.add(16, 32);
+        d.writes.clear();
+        let room = d.copies.capacity();
+        d.recycle();
+        assert!(d.copies.is_empty() && d.kept.is_empty() && d.declared.is_empty() && d.constants.is_empty());
+        assert!(d.kept_once.is_empty() && d.bound.is_empty() && d.refreshed.is_empty() && d.gpu_written.is_empty());
+        assert!(d.filled.is_empty() && d.textures.is_empty() && !d.shader_spans.touches(0, 64));
+        assert!(!d.budget_zeroed && d.indirect_readable == 0);
+        assert_eq!(d.copies.capacity(), room);
+        // A short recording after it: the long one's memory goes.
+        fill(&mut d, 3);
+        d.recycle();
+        assert!(d.copies.capacity() <= 256 && d.refreshed.capacity() <= 256);
+    }
+
+    /// No two epochs are the same, whatever threads take them, and none is 0 (what no list has).
+    #[test]
+    fn epochs_of_several_threads_differ() {
+        let taken: Vec<u64> = std::thread::scope(|scope| {
+            // (More than one block a thread.)
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| (0..70_000).map(|_| super::next_epoch()).collect::<Vec<_>>())).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(!taken.contains(&0));
+        assert_eq!(taken.iter().collect::<std::collections::HashSet<_>>().len(), taken.len());
+    }
+
+    /// Addresses as COM objects have them (blocks of like size, one after another): the low bits a table picks its
+    /// place with and the top seven it tells neighbours apart by are both spread.
+    #[test]
+    fn object_addresses_are_spread() {
+        use std::hash::{Hash, Hasher};
+        for step in [16usize, 64, 0x340, 0x1000, 0x10000] {
+            let (mut low, mut top) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+            for k in 0..4096usize {
+                let mut h = super::ObjectHash::default();
+                (0x1b6_0000_0000usize + k * step).hash(&mut h);
+                low.insert(h.finish() & 0xFFFF);
+                top.insert(h.finish() >> 57);
+            }
+            // (4,096 thrown into 65,536 places at random fill about 3,970.)
+            assert!(low.len() > 3850, "step {step:#x}: {} places", low.len());
+            assert_eq!(top.len(), 128, "step {step:#x}");
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3344,9 +3425,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// The resources [`HostList::keep_once`] kept, by address (the standard hash: COM objects' addresses are spread
+    /// The resources [`HostList::keep_once`] kept, by address (its own hash: COM objects' addresses are spread
     /// badly by [`AddressHash`]).
-    kept_once: std::collections::HashSet<usize>,
+    kept_once: ObjectSet,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3419,7 +3500,42 @@ struct Deferred {
     fronts: Option<Box<Fronts>>,
 }
 
+/// `old`'s memory with nothing in it, for the next recording ([`Deferred::recycle`]), unless it is far more than what
+/// was in it filled: an emptied table costs by its size, and one long recording must not leave every later one that.
+macro_rules! emptied {
+    ($old:expr) => {{
+        let mut old = std::mem::take(&mut $old);
+        if old.capacity() > old.len().saturating_mul(8).max(256) {
+            Default::default()
+        } else {
+            old.clear();
+            old
+        }
+    }};
+}
+
 impl Deferred {
+    /// As a new one, with the memory of the containers a recording fills most (`LEONIDA_LIST_RECYCLE`): each list
+    /// grew them from nothing at every recording. What is not named here is made anew.
+    fn recycle(&mut self) {
+        let mut old = std::mem::take(self);
+        self.copies = emptied!(old.copies);
+        self.kept = emptied!(old.kept);
+        self.kept_once = emptied!(old.kept_once);
+        self.bound = emptied!(old.bound);
+        self.refreshed = emptied!(old.refreshed);
+        self.gpu_written = emptied!(old.gpu_written);
+        self.declared = emptied!(old.declared);
+        self.filled = emptied!(old.filled);
+        self.constants = emptied!(old.constants);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.constants_seen = emptied!(old.constants_seen);
+        }
+        self.textures = emptied!(old.textures);
+        // (The rest goes with `old`, which gives back and counts what it held.)
+    }
+
     /// Title memory updated when these texture readbacks land.
     fn readback_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.backs
@@ -6064,6 +6180,11 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            crate::hang::watch(move || {
+                let sent = clock.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+                // SAFETY: a plain query.
+                (sent, unsafe { clock.fence.GetCompletedValue() })
+            });
             if let Err(e) = std::thread::Builder::new().name("leonida-card-clock".into()).spawn(move || card_clock_watch(clock)) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
@@ -6278,7 +6399,7 @@ impl Host {
                         };
                         if own.is_none() {
                             for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(&shadow.sent_to(), a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -8867,7 +8988,11 @@ impl HostList {
         *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.gate.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        if crate::asked!("LEONIDA_LIST_RECYCLE") {
+            self.deferred().recycle();
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9557,6 +9682,23 @@ impl HostList {
         if once {
             let step = deferred.copies.len() - 1;
             deferred.constants.insert(key, (buffer.clone(), gpu, step));
+        }
+        Some((buffer, gpu))
+    }
+
+    /// As [`HostList::constants`], a copy of its own with other words at `changes`' bytes (`crate::taa`, diagnostics
+    /// builds).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn constants_changed(
+        &self,
+        src: *const u8,
+        len: usize,
+        changes: &[(usize, &'static u32)],
+    ) -> Option<(ID3D12Resource, u64)> {
+        let (buffer, gpu, dst) = self.scratch_held(len as u64)?;
+        let mut deferred = self.deferred();
+        for (at, from, len) in crate::taa::pieces(src as usize, len, changes) {
+            deferred.copies.push(Step::Fill(dst as usize + at, from, len, None));
         }
         Some((buffer, gpu))
     }
@@ -10355,12 +10497,54 @@ impl HostList {
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
+    /// The next block of numbers. (0 is no list's epoch.)
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    const BLOCK: u64 = 1 << 16;
+    thread_local! {
+        /// This thread's own numbers: the next, and the end of its block. Every change of a list takes one, on
+        /// several threads at once; they are only ever compared for being the same.
+        static OWN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let (mut next, mut end) = OWN.get();
+    if next == end {
+        next = NEXT.fetch_add(1, Ordering::Relaxed) * BLOCK;
+        end = next + BLOCK;
+    }
+    OWN.set((next + 1, end));
+    next
 }
 
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// The hash of one COM object's address, for sets asked once a descriptor slot: every bit of the address reaches every
+/// bit of the hash (the last steps of MurmurHash3), as the standard hash has it and [`AddressHash`] does not, at two
+/// multiplications. Not for keys of several words.
+#[derive(Default)]
+pub(crate) struct ObjectHash(u64);
+
+impl std::hash::Hasher for ObjectHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        let mut h = self.0 ^ n;
+        h = (h ^ (h >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h = (h ^ (h >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        self.0 = h ^ (h >> 33);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// A set of COM objects by address ([`ObjectHash`]).
+pub(crate) type ObjectSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<ObjectHash>>;
 
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys
@@ -13657,6 +13841,29 @@ impl Meter {
                     u8::from(crate::descriptor::host::show_new_later()),
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                 );
+                #[cfg(feature = "diagnostics")]
+                {
+                    let ([empty, quarter, half, most, full], resting) = crate::pool::census();
+                    let mb = |(n, free): (usize, u64)| format!("{n} ({} MB free)", free >> 20);
+                    tracing::info!(
+                        "texture blocks of 64 MB by how much of each is taken: nothing {}, up to a quarter {}, a half {}, \
+                         three quarters {}, more {}; {} MB given back and resting",
+                        mb(empty), mb(quarter), mb(half), mb(most), mb(full), resting >> 20
+                    );
+                }
+                for (rest, sums) in crate::resource::SWEPT_FULL.iter().enumerate() {
+                    let [looks, gather, ask, alive, asked, resting, held, went] = sums.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    if looks > 0 {
+                        tracing::info!(
+                            "looks for textures to let go with the card near its budget (LEONIDA_SWEEP_HELD_REST={rest}), since the \
+                             start: {looks}; each {:.2} ms gathering, {:.2} ms asking; of {} textures {} asked, {} left resting, \
+                             {} found held, {} let go",
+                            gather as f64 / 1e3 / looks as f64,
+                            ask as f64 / 1e3 / looks as f64,
+                            alive / looks, asked / looks, resting / looks, held / looks, went / looks
+                        );
+                    }
+                }
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));

@@ -1155,9 +1155,14 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
-    let ns = took.as_nanos() as u64;
     crate::timeline::called(took);
-    add(C::RecordCalls, 1);
+    recorded_many(took, 1);
+}
+
+/// This thread was `took` in `n` list calls that have returned.
+pub(crate) fn recorded_many(took: std::time::Duration, n: u64) {
+    let ns = took.as_nanos() as u64;
+    add(C::RecordCalls, n);
     add(C::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
@@ -1165,7 +1170,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
     }
     OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
-    let (unsent, calls) = (unsent + ns, calls + 1);
+    let (unsent, calls) = (unsent + ns, calls + n);
     // By thread, a couple of milliseconds at a time.
     if unsent < 2_000_000 {
         UNSENT.with(|u| u.set((unsent, calls)));

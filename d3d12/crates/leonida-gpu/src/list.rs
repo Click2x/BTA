@@ -152,8 +152,10 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     record_priority();
+    // (A thread that translates recordings is timed a chunk at a time, `thin::Recording::run`: the clock asked twice
+    // a call was 2 % of its time.)
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = (!thin::timed_by_chunk()).then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,7 +163,9 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     state.tick();
     f(list, &mut state);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    if let Some(started) = started {
+        crate::copystat::recorded(started);
+    }
 }
 
 /// With `LEONIDA_RECORD_PRIORITY=1` (off by default), a thread of the title's that records list calls is set to

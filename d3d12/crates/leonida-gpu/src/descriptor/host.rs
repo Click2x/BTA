@@ -2145,8 +2145,8 @@ thread_local! {
     /// The list that binds on this thread now ([`keeping`]); null: none.
     static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
     /// The resources this thread had a list keep: (the list, its resets), their addresses.
-    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
-        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), crate::host::ObjectSet)> =
+        std::cell::RefCell::new(((0, 0), crate::host::ObjectSet::default()));
     static KEEP_BY_LIST_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -8344,13 +8344,7 @@ thread_local! {
 /// threads have room. The copies are done right after the table's loop (`draw.rs`), and before a thread's
 /// views of a recording are made anew.
 pub(crate) fn batch_descriptors() -> bool {
-    const SWITCH: &str = "LEONIDA_BATCH_DESCRIPTORS";
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick(SWITCH) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(SWITCH))
+    crate::asked!("LEONIDA_BATCH_DESCRIPTORS")
 }
 
 /// Does the copies [`HostHeap::copy_listed`] noted on this thread, in one call.

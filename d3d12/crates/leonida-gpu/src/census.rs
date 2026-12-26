@@ -180,7 +180,7 @@ fn allocation(resource: &ID3D12Resource) -> u64 {
         let desc = resource.GetDesc();
         let mut device: Option<ID3D12Device> = None;
         let size = match (resource.GetDevice(&mut device), device) {
-            (Ok(()), Some(device)) => device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes,
+            (Ok(()), Some(device)) => crate::pool::allocation(&device, &desc).0,
             _ => u64::MAX,
         };
         if size != u64::MAX {

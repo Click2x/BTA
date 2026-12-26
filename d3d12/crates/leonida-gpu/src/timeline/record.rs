@@ -443,6 +443,8 @@ struct Asked {
     /// Seconds after which a recording begins, for each.
     after: Vec<f64>,
     frames: u64,
+    /// The frame before a recording took at least this long (milliseconds; 0: any).
+    long_ms: f64,
     started: std::time::Instant,
 }
 
@@ -479,6 +481,7 @@ fn asked() -> Option<&'static Asked> {
                 file: file.into(),
                 after,
                 frames: frames.clamp(1, 60),
+                long_ms: number("LEONIDA_TIMELINE_LONG_MS").unwrap_or(0.0),
                 started: std::time::Instant::now(),
             })
         })
@@ -499,6 +502,8 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// The present before.
+    last: Option<std::time::Instant>,
 }
 
 /// The title's present came back.
@@ -513,8 +518,10 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        last: None,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let gap = stage.last.replace(std::time::Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
@@ -530,6 +537,11 @@ pub(crate) fn presented() {
         return;
     }
     if !stage.began {
+        // `LEONIDA_TIMELINE_LONG_MS`: not before a frame that long. Hitches come some long frames together,
+        // the longest seldom first (25 Dec 2026), and at no time known before.
+        if gap < asked.long_ms {
+            return;
+        }
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
         tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (LEONIDA_TIMELINE)");

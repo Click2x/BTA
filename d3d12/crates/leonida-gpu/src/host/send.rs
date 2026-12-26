@@ -375,15 +375,17 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        // Asked once: a window that moves (`crate::hot`) may name another buffer the next time.
+        let targets: Vec<ID3D12Resource> = dirty.iter().map(|(shadow, _)| shadow.sent_to()).collect();
+        for (((shadow, _), copy), to) in dirty.iter().zip(&self.copies).zip(&targets) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(to, a as u64, &self.memory.buffer, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+                    first.push(transition(to, was, write));
                 }
                 state = Some(write);
             }
@@ -392,7 +394,7 @@ impl Own {
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
-                last.push(transition(&shadow.buffer, was, read));
+                last.push(transition(to, was, read));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -406,8 +408,8 @@ impl Own {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                for (copy, to) in self.copies.iter().zip(&targets).filter(|(c, _)| c.pairs.1 > 0) {
+                    list.SetComputeRootUnorderedAccessView(2, to.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;

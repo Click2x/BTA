@@ -970,7 +970,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
         // Asked once here (each question restarts Streamline's count of presented frames).
         if s.most == 0 {
             s.most = match fg.sl.dlssg_get_state(&VIEWPORT, None) {
-                Ok(st) if st.numFramesToGenerateMax > 0 => st.numFramesToGenerateMax,
+                Ok((st, _)) if st.numFramesToGenerateMax > 0 => st.numFramesToGenerateMax,
                 _ => 1,
             };
         }
@@ -1165,7 +1165,13 @@ pub(crate) fn present_end(frame: u64) {
     const POLL: u32 = 10;
     if index % POLL == 0 {
         match fg.sl.dlssg_get_state(&VIEWPORT, None) {
-            Ok(st) => {
+            // Over the budget and nothing filled in: not known, what was last said stays.
+            Ok((st, warned)) if !warned.is_ok() && st.numFramesActuallyPresented == 0 => {
+                if index % 600 == 0 {
+                    tracing::warn!(index, tagged, result = %warned, "frame generation: over the card's budget, no count given");
+                }
+            }
+            Ok((st, result)) => {
                 let per = if st.status.0 == 0 { st.numFramesActuallyPresented.clamp(1, 6) } else { 1 };
                 SHOWN.store(per, Ordering::Relaxed);
                 if index % 600 == 0 || (index / POLL).is_power_of_two() {
@@ -1176,6 +1182,7 @@ pub(crate) fn present_end(frame: u64) {
                         presented = st.numFramesActuallyPresented,
                         per,
                         max = st.numFramesToGenerateMax,
+                        result = %result,
                         "frame generation: state (status 0 = working; 2 Reflex, 8 constants)"
                     );
                 }
