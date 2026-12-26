@@ -7,6 +7,16 @@ What we've posted to the community, newest first. Status only: what changed and 
 
 ---
 
+## 26 Dec 2026: car panels fixed, fewer long stutters
+
+- 🚗 **Fixed: car panels that were black or missing.** Doors, hoods and other parts now show as they should
+- 🛠️ **Fixed: a rare crash while the game starts**
+- ⏱️ **Fewer long stutters**, such as when the view suddenly changes. In three test starts in the same street, set up like a PC with an 8 GB graphics card, stutters longer than a tenth of a second went from 62 to 35. Some are still there and we're still on them
+- ℹ️ The frame rate itself stays about the same
+- 🔄 **How to get it:** press Update in the launcher
+
+---
+
 ## 23 Dec 2026: faster on older processors
 
 - 🚀 **Fixed a slowdown we caused ourselves on 18 December.** On ras's PC (Ryzen 7 1700X, RTX 3070) the same spot went from about 10 to 15-16 fps
