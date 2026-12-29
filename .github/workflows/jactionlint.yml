@@ -27,6 +27,6 @@ jobs:
           persist-credentials: false
       # `correctness` checks workflow syntax, expressions, shellcheck, and dependabot.yml;
       # switch to `default` once all workflows declare timeouts and concurrency.
-      - uses: jdx/jactionlint@72c00452809bcca05b8bc12acdcf15dd7a9c1c5e # v2.6.0
+      - uses: jdx/jactionlint@5af0583c9b2d2fa84da88c0fa459e941abdee12b # v3.2.0
         with:
           profile: correctness
