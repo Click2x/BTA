@@ -98,6 +98,8 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    // The log's thread ends with the others.
+    leonida_core::logging::finish();
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before

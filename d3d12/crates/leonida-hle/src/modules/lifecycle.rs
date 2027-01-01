@@ -402,6 +402,7 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     leonida_gpu::pipeline::save_pipeline_cache();
+    leonida_loader::finish_log();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
